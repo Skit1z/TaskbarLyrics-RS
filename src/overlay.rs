@@ -261,6 +261,11 @@ pub fn taskbar_is_visible() -> bool {
     if matches!(String::from_utf16_lossy(&class[..len]).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd") {
         return true;
     }
+    // 开始菜单/搜索/操作中心等 XAML 弹层的宿主窗口是全屏透明表面，
+    // 会被下面的 covers_monitor 误判成全屏应用——按进程名豁免外壳层。
+    if is_shell_flyout(foreground) {
+        return true;
+    }
     if unsafe { MonitorFromWindow(foreground, MONITOR_DEFAULTTONEAREST) } != monitor {
         return true;
     }
@@ -287,6 +292,40 @@ fn covers_monitor(window: RECT, monitor: RECT) -> bool {
         && window.top <= monitor.top + TOLERANCE
         && window.right >= monitor.right - TOLERANCE
         && window.bottom >= monitor.bottom - TOLERANCE
+}
+
+/// 前台窗口是否为系统外壳弹出层（开始菜单/搜索/操作中心/输入面板）。
+/// 这些 XAML 宿主窗口常以全屏透明表面存在，不是媒体全屏应用。
+fn is_shell_flyout(hwnd: HWND) -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if pid == 0 {
+        return false;
+    }
+    let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+        return false;
+    };
+    let mut buf = [0u16; 260];
+    let mut len = buf.len() as u32;
+    let ok = unsafe {
+        QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len)
+    }
+    .is_ok();
+    let _ = unsafe { CloseHandle(handle) };
+    if !ok {
+        return false;
+    }
+    let exe = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase();
+    exe.ends_with("\\startmenuexperiencehost.exe")
+        || exe.ends_with("\\searchhost.exe")
+        || exe.ends_with("\\shellexperiencehost.exe")
+        || exe.ends_with("\\textinputhost.exe")
 }
 
 fn taskbar_on_screen(bar: RECT, monitor: RECT) -> bool {
