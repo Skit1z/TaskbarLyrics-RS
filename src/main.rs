@@ -1,0 +1,53 @@
+//! taskbar-lyrics-rs：任务栏歌词（GPUI 原生版）
+//!
+//! gpui-kit 0.11（gpui-pre 快照）为唯一 gpui 来源；窗口 PopUp 无边框置顶，
+//! 启动后由 overlay.rs 用 Win32 物理像素贴到任务栏左侧并设为点击穿透。
+
+mod lyrics;
+mod netease;
+mod overlay;
+mod smtc;
+mod ui;
+
+use gpui_kit::{
+    px, size, App, AppContext, Bounds, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
+    WindowKind, WindowOptions,
+};
+
+pub const OVERLAY_TITLE: &str = "taskbar-lyrics-rs-overlay-v1";
+pub const OVERLAY_WIDTH_PX: i32 = 420;
+
+fn main() {
+    gpui_kit::application().run(|cx: &mut App| {
+        // 不调 gpui_kit::init / open_window：它们挂 base::Root + WindowState 插件，
+        // 会往窗口表面刷主题背景色（白色圆角块）。歌词覆盖层是纯定制渲染，
+        // 直接用重导出的裸 gpui open_window；M5 设置窗口再走 kit 组件路线。
+
+        let bounds = Bounds::centered(None, size(px(420.0), px(48.0)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some(OVERLAY_TITLE.into()),
+                appears_transparent: true,
+                ..Default::default()
+            }),
+            focus: false,
+            kind: WindowKind::PopUp,
+            is_movable: false,
+            is_resizable: false,
+            window_background: WindowBackgroundAppearance::Transparent,
+            ..Default::default()
+        };
+
+        let opened = cx.open_window(options, |_window, cx| cx.new(|_| ui::LyricOverlay::new()));
+        let Ok(handle) = opened else {
+            eprintln!("failed to open overlay window");
+            return;
+        };
+
+        let _ = handle.update(cx, |overlay, _window, cx| overlay.start(cx));
+
+        // 立即尝试贴到任务栏（失败时轮询循环会持续重试）
+        let _ = overlay::apply_overlay(OVERLAY_TITLE, OVERLAY_WIDTH_PX);
+    });
+}
