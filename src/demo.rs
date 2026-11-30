@@ -1,0 +1,82 @@
+//! Original TaskbarLyrics GIFs, decoded sequentially so a demo never retains thousands of frames.
+use std::{io::Cursor, sync::{mpsc::{self, Sender, RecvTimeoutError}, Arc, Mutex}, time::Duration};
+use image::AnimationDecoder;
+use gpui_kit::RenderImage;
+
+pub struct DemoPlayer {
+    commands: Sender<Option<(bool, u64)>>,
+    latest: Arc<Mutex<Option<(u64, image::Frame)>>>,
+    pub image: Option<Arc<RenderImage>>,
+    expired: Vec<Arc<RenderImage>>,
+    active: Option<bool>,
+    generation: u64,
+}
+impl DemoPlayer {
+    pub fn new() -> Self {
+        let (commands, rx) = mpsc::channel();
+        let latest = Arc::new(Mutex::new(None));
+        let output = latest.clone();
+        std::thread::spawn(move || {
+            let mut pending = None;
+            'player: loop {
+                let command = match pending.take() { Some(cmd) => cmd, None => match rx.recv() { Ok(cmd) => cmd, Err(_) => break } };
+                let Some((floating, generation)) = command else { continue; };
+                let bytes: &[u8] = if floating { include_bytes!("../assets/demos/floating.gif") } else { include_bytes!("../assets/demos/embedded.gif") };
+                let Ok(decoder) = image::codecs::gif::GifDecoder::new(Cursor::new(bytes)) else { continue; };
+                for frame in decoder.into_frames() {
+                    let Ok(frame) = frame else { break; };
+                    let (num, den) = frame.delay().numer_denom_ms();
+                    let delay = Duration::from_millis((num as u64 / den.max(1) as u64).max(10));
+                    // RenderImage expects BGRA, while the image decoder emits RGBA.
+                    let mut buffer = frame.into_buffer();
+                    for pixel in buffer.pixels_mut() { pixel.0.swap(0, 2); }
+                    *output.lock().unwrap() = Some((generation, image::Frame::new(buffer)));
+                    match rx.recv_timeout(delay) {
+                        Ok(cmd) => { pending = Some(cmd); continue 'player; }
+                        Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+            }
+        });
+        Self { commands, latest, image: None, expired: Vec::new(), active: None, generation: 0 }
+    }
+    pub fn set_mode(&mut self, mode: Option<bool>) {
+        if self.active == mode { return; }
+        self.active = mode;
+        self.replay();
+    }
+    pub fn replay(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.latest.lock().unwrap().take();
+        if let Some(old) = self.image.take() { self.expired.push(old); }
+        let _ = self.commands.send(self.active.map(|mode| (mode, self.generation)));
+    }
+    pub fn release_expired(&mut self, window: &mut gpui_kit::Window) {
+        for old in self.expired.drain(..) { let _ = window.drop_image(old); }
+    }
+    pub fn poll(&self) -> bool {
+        self.latest.lock().unwrap().as_ref().is_some_and(|(generation, _)| *generation == self.generation)
+    }
+    pub fn present(&mut self, window: &mut gpui_kit::Window) {
+        if let Some((generation, frame)) = self.latest.lock().unwrap().take() {
+            if generation == self.generation {
+                if let Some(old) = self.image.replace(Arc::new(RenderImage::new(vec![frame]))) { let _ = window.drop_image(old); }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn original_gifs_decode_sequential_frames() {
+        for (bytes, size) in [(include_bytes!("../assets/demos/embedded.gif").as_slice(), (688,292)), (include_bytes!("../assets/demos/floating.gif").as_slice(), (766,332))] {
+            let decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes)).unwrap();
+            let mut frames = decoder.into_frames();
+            assert_eq!(frames.next().unwrap().unwrap().buffer().dimensions(), size);
+            assert!(frames.next().unwrap().is_ok());
+        }
+    }
+}

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use gpui_kit::component::input::Input;
 use gpui_kit::{
     div, px, rgb, rgba, AnyElement, Context, FontWeight, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, SharedString, Styled, Window,
+    MouseButton, ParentElement, SharedString, Styled, Window, StatefulInteractiveElement,
 };
 
 use crate::config::{TrackOffsetSort, TrackOffsetQuery};
@@ -75,7 +75,8 @@ fn row(label: &str, desc: &str, control: AnyElement) -> AnyElement {
         .flex()
         .flex_col()
         .gap_1()
-        .min_w_0()
+        .min_w(px(150.0))
+        .flex_1()
         .child(
             div()
                 .text_size(px(12.0))
@@ -94,6 +95,7 @@ fn row(label: &str, desc: &str, control: AnyElement) -> AnyElement {
     div()
         .flex()
         .flex_row()
+        .flex_wrap()
         .items_center()
         .justify_between()
         .gap_4()
@@ -101,7 +103,7 @@ fn row(label: &str, desc: &str, control: AnyElement) -> AnyElement {
         .px_4()
         .py_2()
         .child(copy)
-        .child(div().flex_none().child(control))
+        .child(div().max_w_full().child(control))
         .into_any_element()
 }
 
@@ -430,6 +432,7 @@ pub(crate) fn hotkeys_page(
         let mut controls = div()
             .flex()
             .flex_row()
+            .flex_wrap()
             .items_center()
             .gap_2()
             .child(div().w(px(180.0)).child(Input::new(&this.hotkey_inputs[index])))
@@ -684,7 +687,7 @@ pub(crate) fn offset_page(
                     )),
             );
 
-        let mut summary = div().flex().flex_row().items_center().gap_4();
+        let mut summary = div().flex().flex_row().flex_wrap().items_center().gap_4();
         summary = summary
             .child(offset_cell("播放器偏移", player_offset))
             .child(offset_cell("单曲偏移", track_offset))
@@ -845,11 +848,12 @@ pub(crate) fn offset_page(
     let toolbar = div()
         .flex()
         .flex_row()
+        .flex_wrap()
         .items_center()
         .gap_2()
         .px_4()
         .py_3()
-        .child(div().w(px(280.0)).child(Input::new(&this.offset_search)))
+        .child(div().w(px(280.0)).max_w_full().child(Input::new(&this.offset_search)))
         .child(
             dropdown("offset-source-dropdown", source_label.to_string())
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
@@ -1113,7 +1117,7 @@ pub(crate) fn offset_page(
             ))
             .into_any_element(),
     );
-    col = col.child(list_card);
+    col = col.child(div().id("offset-records-scroll").w_full().overflow_x_scroll().child(list_card.min_w(px(720.0))));
     col.into_any_element()
 }
 

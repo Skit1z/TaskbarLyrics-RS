@@ -1,6 +1,6 @@
 [package]
 name = "taskbar-lyrics-rs"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "任务栏歌词（GPUI 原生重写版）"
 
@@ -56,6 +56,9 @@ windows = { version = "0.61", features = [
 ] }
 # windows 以 default-features=false 依赖 windows-future；开 std 才有 IntoFuture/join
 windows-future = { version = "0.2.1", features = ["std"] }
+
+[build-dependencies]
+embed-resource = "=3.0.12"
 
 [profile.release]
 lto = "thin"

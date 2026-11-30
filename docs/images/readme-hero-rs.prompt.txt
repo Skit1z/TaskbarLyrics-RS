@@ -1,0 +1,3 @@
+Mode: built-in image_gen edit (precise-object-edit).
+Input: user-provided original TaskbarLyrics banner, codex-clipboard-06f71623-a0fd-487e-a990-1db5a3538409.png.
+Prompt: Keep the original wide TaskbarLyrics banner, blue/purple geometric background, left music player, Japanese/Chinese track labels, controls, timeline, bottom Windows taskbar, and large white/orange TaskbarLyrics title. Add a compact orange outlined RS badge beside the title and the exact signature “Rust + GPUI · 原生重写版” below the existing feature copy. Match the original flat UI typography, keep a balanced landscape composition, and add no watermarks or extra illustrations.

@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/images/settings-overview.png" alt="TaskbarLyrics RS — 设置窗口与播放器引导" width="100%">
+  <img src="docs/images/readme-hero-rs.png" alt="TaskbarLyrics RS — Rust + GPUI 原生重写版" width="100%">
 </p>
 
 <p align="center">

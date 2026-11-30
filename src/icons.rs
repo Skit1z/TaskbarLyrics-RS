@@ -89,3 +89,27 @@ impl AssetSource for PanelAssets {
         Ok(Vec::new())
     }
 }
+
+/// Set both caption and Alt-Tab/taskbar icons from the executable's embedded resource.
+pub fn apply_native_icon(title: &str) {
+    use std::sync::{Mutex, OnceLock};
+    use windows::core::PCWSTR;
+    use windows::Win32::{Foundation::*, System::LibraryLoader::GetModuleHandleW, UI::WindowsAndMessaging::*};
+    static ICONS: OnceLock<(isize, isize)> = OnceLock::new();
+    static ASSIGNED: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+    let Some(hwnd) = crate::overlay::own_window(title) else { return; };
+    let mut assigned = ASSIGNED.lock().unwrap();
+    if assigned.contains(&(hwnd.0 as isize)) { return; }
+    let (small, big) = *ICONS.get_or_init(|| unsafe {
+        let Ok(module) = GetModuleHandleW(None) else { return (0,0); };
+        let load = |size| LoadImageW(Some(module.into()), PCWSTR(1 as *const u16), IMAGE_ICON, size, size, LR_DEFAULTCOLOR)
+            .map(|handle| handle.0 as isize).unwrap_or(0);
+        (load(GetSystemMetrics(SM_CXSMICON)), load(GetSystemMetrics(SM_CXICON)))
+    });
+    if small == 0 || big == 0 { return; }
+    unsafe {
+        SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(small)));
+        SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(big)));
+    }
+    assigned.push(hwnd.0 as isize);
+}

@@ -4,7 +4,7 @@
 
 use std::sync::{Arc, Mutex, OnceLock};
 
-use gpui_kit::AppContext;
+use gpui_kit::{AppContext, StyledImage};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::prelude::FluentBuilder;
@@ -516,7 +516,7 @@ pub(crate) fn appearance_page(
     let c = settings::colors();
     let cfg = crate::config::peek(|c| c.clone());
     let local = local_read();
-    let narrow = this.content_narrow;
+    let narrow = this.content_narrow || this.content_width < 700.0;
     let sliders = page_sliders(this, cx);
     let scale_f = cfg.scale_percent as f32 / 100.0;
 
@@ -641,13 +641,15 @@ pub(crate) fn appearance_page(
             )
     };
 
-    let mut left_col = div().flex().flex_col().gap_3().flex_1().min_w_0();
+    let mut left_col = div().flex().flex_col().gap_3().min_w_0()
+        .when(narrow, |d| d.w_full()).when(!narrow, |d| d.flex_1());
 
-    left_col = left_col.child(
+    col = col.child(
         card_base().flex().flex_col().gap_3().child(
             div()
                 .flex()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap_3()
@@ -692,7 +694,7 @@ pub(crate) fn appearance_page(
         .child(
             div()
                 .flex()
-                .flex_row()
+                .when(narrow, |d| d.flex_col()).when(!narrow, |d| d.flex_row())
                 .gap_3()
                 .child(mode_card(
                     "任务栏嵌入",
@@ -1074,176 +1076,6 @@ pub(crate) fn appearance_page(
     ));
     left_col = left_col.child(panel_card);
 
-    // 模式演示（右栏）
-    let preview_lines = if local.demo_tick % 2 == 0 {
-        ["♪ 歌词第一行", "歌词第二行"]
-    } else {
-        ["♪ 歌词正在播放", "下一行即将出现"]
-    };
-    let preview = card_base()
-        .flex()
-        .flex_col()
-        .gap_2()
-        .when(!narrow, |d| d.w(px(270.0)))
-        .when(narrow, |d| d.w_full())
-        .flex_none()
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(div().text_size(px(12.5)).child("模式演示"))
-                .child(
-                    div()
-                        .px_2()
-                        .py_0p5()
-                        .rounded_full()
-                        .bg(rgb(0x3F3F46))
-                        .text_size(px(10.0))
-                        .text_color(rgb(c.text_sub))
-                        .child("固定示例"),
-                ),
-        )
-        .child(
-            div()
-                .h(px(170.0))
-                .rounded(px(7.0))
-                .bg(rgb(0x101013))
-                .border_1()
-                .border_color(rgba(c.card_border << 8 | 0xFF))
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .child(
-                    div()
-                        .w(px(160.0))
-                        .h(px(58.0))
-                        .rounded(px(6.0))
-                        .bg(rgb(0x2B2B30))
-                        .border_1()
-                        .border_color(rgba(c.card_border << 8 | 0xFF))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .px_2()
-                        .child(
-                            div()
-                                .w(px(34.0))
-                                .h(px(34.0))
-                                .rounded(px(5.0))
-                                .bg(rgb(0x3F3F46))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(px(13.0))
-                                .child("♪"),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_0p5()
-                                .child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .text_color(rgb(0xFFFFFF))
-                                        .child(preview_lines[0]),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(10.0))
-                                        .text_color(rgb(0xA1A1AA))
-                                        .child(preview_lines[1]),
-                                ),
-                        ),
-                )
-                .child(
-                    div()
-                        .w(px(220.0))
-                        .h(px(30.0))
-                        .rounded(px(4.0))
-                        .bg(rgb(0x27272A))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_size(px(9.0))
-                                .text_color(rgb(c.text_sub))
-                                .child("任务栏"),
-                        )
-                        .child(
-                            div()
-                                .w(px(70.0))
-                                .h(px(14.0))
-                                .rounded_full()
-                                .bg(rgb(0x3F3F46))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(px(8.0))
-                                .child("◀  ●  ▶"),
-                        ),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_0p5()
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .child(if cfg.floating_mode {
-                                    "悬浮窗口"
-                                } else {
-                                    "任务栏嵌入"
-                                }
-                                .to_string()),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(10.0))
-                                .text_color(rgb(c.text_sub))
-                                .child(if cfg.floating_mode {
-                                    "独立显示，自由摆放与调整"
-                                } else {
-                                    "歌词留在任务栏，控制面板就近展开"
-                                }
-                                .to_string()),
-                        ),
-                )
-                .child(ghost_button(
-                    "重播演示",
-                    cx,
-                    Arc::new(|| local_write(|l| l.demo_tick = l.demo_tick.wrapping_add(1))),
-                )),
-        );
-
-    col = col.child(
-        div()
-            .flex()
-            .when(narrow, |d| d.flex_col())
-            .when(!narrow, |d| d.flex_row())
-            .gap_3()
-            .items_start()
-            .child(left_col)
-            .child(preview),
-    );
-
     // 歌词背景与边框（折叠入口）
     let mut bg_card = card_base().flex().flex_col().gap_1();
     bg_card = bg_card.child(collapsed_header(
@@ -1284,7 +1116,37 @@ pub(crate) fn appearance_page(
                 }),
             ));
     }
-    col = col.child(bg_card);
+    left_col = left_col.child(bg_card);
+
+    // Stream the unmodified original GIF, then hold the final frame until replay.
+    let frame = this.demo.image.clone();
+    let aspect = if cfg.floating_mode { 766.0 / 332.0 } else { 688.0 / 292.0 };
+    let preview = card_base().flex().flex_col().gap_3()
+        .when(!narrow, |d| d.w(px(330.0)))
+        .when(narrow, |d| d.w_full())
+        .flex_none()
+        .child(div().text_size(px(13.0)).child("模式演示"))
+        .child(div().w_full().aspect_ratio(aspect).rounded(px(7.0)).overflow_hidden()
+            .bg(rgb(0x101013)).when_some(frame, |d, frame| d.child(gpui_kit::img(frame).w_full().h_full().object_fit(gpui_kit::ObjectFit::Contain))))
+        .child(div().flex().flex_wrap().justify_between().gap_2()
+            .child(div().text_size(px(12.0)).child(if cfg.floating_mode { "悬浮窗口" } else { "任务栏嵌入" }))
+            .child(div().id("demo-replay").cursor_pointer().px_2().py_1().rounded(px(6.0)).border_1()
+                .border_color(rgba(c.card_border << 8 | 0xFF)).text_size(px(11.0)).child("⟳ 重播演示")
+                .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|this, _, _, cx| { this.demo.replay(); cx.notify(); }))))
+        .child(div().text_size(px(11.0)).text_color(rgb(c.text_sub))
+            .child("打开页面或切换模式时播放一次；演示使用固定示例，实际效果请查看歌词窗口。"));
+    let section = std::rc::Rc::new(std::cell::Cell::new(None));
+    let measure = section.clone();
+    let preview = if narrow { preview.into_any_element() } else {
+        crate::sticky::Sticky { child: preview.into_any_element(), scroll: this.scroll.clone(), section }.into_any_element()
+    };
+    col = col.child(div().relative().flex()
+        .when(narrow, |d| d.flex_col()).when(!narrow, |d| d.flex_row())
+        .gap_3().items_start()
+        .child(gpui_kit::canvas(move |bounds, _, _| measure.set(Some(bounds)), |_, _, _, _| {}).absolute().inset_0())
+        .child(left_col).child(preview));
+
+
 
     // 歌词布局
     let mut layout_card = card_base()

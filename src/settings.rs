@@ -116,8 +116,11 @@ const PAGES: [&str; 15] = [
 
 pub struct SettingsWindow {
     pub(crate) page: usize,
+    pub(crate) demo: crate::demo::DemoPlayer,
+    pub(crate) scroll: gpui::ScrollHandle,
     pub(crate) sidebar_collapsed: bool,
     pub(crate) content_narrow: bool,
+    pub(crate) content_width: f32,
     pub(crate) appearance_sliders: Option<crate::settings_pages::appearance::PageSliders>,
     pub(crate) width_slider: Entity<SliderState>,
     pub(crate) scale_slider: Entity<SliderState>,
@@ -357,9 +360,16 @@ impl SettingsWindow {
             }
         })
         .detach();
+        cx.spawn(async move |entity, cx| loop {
+            cx.background_executor().timer(std::time::Duration::from_millis(20)).await;
+            if entity.update(cx, |this, cx| { if this.demo.poll() { cx.notify(); } }).is_err() { break; }
+        }).detach();
         Self {
+            demo: crate::demo::DemoPlayer::new(),
+            scroll: gpui::ScrollHandle::new(),
             sidebar_collapsed: false,
             content_narrow: false,
+            content_width: 900.0,
             appearance_sliders: None,
             page: 3, // 默认落在 显示与外观
             width_slider,
@@ -408,10 +418,15 @@ fn nav_icon(index: usize, color: u32) -> gpui::AnyElement {
 
 impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::icons::apply_native_icon("TaskbarLyrics 设置");
         let page = self.page;
+        self.demo.set_mode((page == 3).then(|| crate::config::peek(|c| c.floating_mode)));
+        self.demo.present(window);
+        self.demo.release_expired(window);
         let compact = self.sidebar_collapsed || f32::from(window.viewport_size().width) < 800.0;
         let narrow = f32::from(window.viewport_size().width) < 900.0;
         self.content_narrow = narrow;
+        self.content_width = f32::from(window.viewport_size().width) - if compact { 68.0 } else { SIDEBAR_W } - 48.0;
         let mut root = gpui::div()
             .flex()
             .flex_row()
@@ -591,6 +606,7 @@ impl Render for SettingsWindow {
         // ===== 内容区（p-6，可滚动） =====
         let mut main = gpui::div()
             .id(format!("settings-main-{page}"))
+            .track_scroll(&self.scroll)
             .flex()
             .flex_col()
             .flex_1()
@@ -603,7 +619,7 @@ impl Render for SettingsWindow {
 
         use crate::settings_pages as pages;
         match page {
-            0 => main = main.child(pages::onboarding::getting_started_page(cx)),
+            0 => main = main.child(pages::onboarding::getting_started_page(narrow, cx)),
             1 => main = main.child(pages::sources::sources_page(cx)),
             2 => main = main.child(pages::lyrics::lyrics_page(narrow, cx)),
             3 => main = main.child(pages::appearance::appearance_page(self, cx)),
@@ -612,7 +628,7 @@ impl Render for SettingsWindow {
             6 => main = main.child(pages::general::offset_page(self, cx)),
             7 => main = main.child(pages::general::advanced_page(cx)),
             8 => main = main.child(pages::lyrics::matching_page(cx)),
-            9 => main = main.child(pages::onboarding::about_page(cx)),
+            9 => main = main.child(pages::onboarding::about_page(narrow, cx)),
             10 => main = main.child(pages::sources::player_compat_page()),
             11 => main = main.child(pages::appearance::typography_page(self, cx)),
             12 => main = main.child(pages::appearance::theme_page(cx)),
