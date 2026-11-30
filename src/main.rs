@@ -13,6 +13,7 @@ mod netease;
 mod overlay;
 mod settings;
 mod smtc;
+mod spectrum;
 mod startup;
 mod tray;
 mod ui;
@@ -42,6 +43,8 @@ fn main() {
         gpui_kit::init(cx);
         // 配置先行：原子量的初值来自 %APPDATA%\taskbar-lyrics-rs\config.json
         config::load();
+        // 频谱采集线程（渲染按 SPECTRUM_MODE 门控；空条值自然隐藏）
+        spectrum::start();
         if std::env::args().any(|arg| arg == "--preview-panel") {
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(

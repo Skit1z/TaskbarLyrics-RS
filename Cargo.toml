@@ -31,6 +31,10 @@ windows = { version = "0.61", features = [
     "Win32_Security",
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_Media_Audio",
 ] }
 # windows 以 default-features=false 依赖 windows-future；开 std 才有 IntoFuture/join
 windows-future = { version = "0.2.1", features = ["std"] }

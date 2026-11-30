@@ -417,6 +417,9 @@ impl LyricOverlay {
             tray::CMD_OPEN_MONITOR => {
                 crate::monitor::toggle_window(cx);
             }
+            tray::CMD_OPEN_SPECTRUM_DEBUG => {
+                crate::spectrum::toggle_debug_window(cx);
+            }
             _ => {}
         }
 
@@ -677,11 +680,60 @@ impl Render for LyricOverlay {
         {
             window.request_animation_frame();
         }
-        let lyrics_col = gpui::div()
-            .flex_1().min_w_0().h_full().pl_1().overflow_hidden()
-            .child(self.presentation.element(Colors {
-                base: pal.unsung, sung: pal.sung, secondary: pal.dim,
-            }, scale, now));
+        // 频谱背景层（画在文字下层——gpui 后画的子元素在上，故先放频谱）
+        let mut lyrics_col = gpui::div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .pl_1()
+            .overflow_hidden()
+            .relative();
+        // 托盘"显示频谱"四档门控
+        let mode = SPECTRUM_MODE.load(Ordering::SeqCst);
+        let spectrum_on = match mode {
+            3 => true,
+            1 | 2 => {
+                let has_lyrics = lyrics.as_ref().is_some_and(|l| !l.is_pure_music());
+                if mode == 1 {
+                    self.pure_music
+                } else {
+                    self.pure_music || !has_lyrics
+                }
+            }
+            _ => false,
+        };
+        if spectrum_on {
+            let bars = crate::spectrum::bars();
+            if !bars.is_empty() {
+                let dim_alpha = if self.light_ui { 0x2B2B2B40 } else { 0xFFFFFF40 };
+                let mut strip = gpui::div()
+                    .absolute()
+                    .left_0()
+                    .bottom_0()
+                    .w_full()
+                    .h(px(48.0 * scale))
+                    .flex()
+                    .flex_row()
+                    .items_end()
+                    .gap(px(1.0));
+                for v in bars {
+                    let bar_h = px((2.0 + v * 20.0) * scale);
+                    strip = strip.child(
+                        gpui::div()
+                            .flex_1()
+                            .min_w_0()
+                            .h(bar_h)
+                            .rounded_t(px(1.0))
+                            .bg(rgba(dim_alpha)),
+                    );
+                }
+                lyrics_col = lyrics_col.child(strip);
+            }
+        }
+
+        lyrics_col = lyrics_col.child(self.presentation.element(Colors {
+            base: pal.unsung, sung: pal.sung, secondary: pal.dim,
+        }, scale, now));
 
         // 浮窗模式：歌词区可拖动（封面保留给面板开关，不冲突）
         let mut lyrics_col = lyrics_col;
