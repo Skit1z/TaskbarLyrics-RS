@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
-use tray_icon::{MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 // 菜单命令（由轮询循环消费）
 pub const CMD_NONE: u8 = 0;
@@ -243,6 +243,7 @@ pub fn init() -> anyhow::Result<TrayIcon> {
     TrayIconEvent::set_event_handler(Some(|ev: TrayIconEvent| {
         if let TrayIconEvent::Click {
             button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
             ..
         } = ev
         {

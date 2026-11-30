@@ -184,7 +184,7 @@ impl Render for SettingsWindow {
             .size_full()
             .bg(rgb(BG))
             .text_color(rgb(TEXT_MAIN))
-            .font_family("Microsoft YaHei UI");
+            .font_family(crate::fonts::FAMILY);
 
         // ===== 侧栏 =====
         let mut sidebar = gpui::div()

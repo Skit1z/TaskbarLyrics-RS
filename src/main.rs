@@ -4,14 +4,18 @@
 //! 启动后由 overlay.rs 用 Win32 物理像素贴到任务栏左侧并设为点击穿透。
 
 mod config;
+mod fonts;
 mod hotkeys;
 mod icons;
 mod lyrics;
 mod lyric_view;
+mod material;
 mod monitor;
 mod motion;
 mod netease;
 mod overlay;
+mod panel_probe;
+mod panel_trace;
 mod settings;
 mod smtc;
 mod spectrum;
@@ -27,13 +31,15 @@ use gpui_kit::{
 pub const OVERLAY_TITLE: &str = "taskbar-lyrics-rs-overlay-v1";
 pub const PANEL_TITLE: &str = "taskbar-lyrics-rs-panel-v1";
 pub const OVERLAY_WIDTH_PX: i32 = 420;
-pub const PANEL_W_PX: i32 = 340;
-pub const PANEL_H_PX: i32 = 116;
+pub const PANEL_W_PX: i32 = 360;
+pub const PANEL_H_PX: i32 = 124;
 
 fn main() {
+    panel_trace::init();
     if std::env::args().any(|arg| arg == "--check-taskbar") {
         println!("taskbar_visible={}", overlay::taskbar_is_visible());
         println!("overlay_visible={}", overlay::overlay_is_visible());
+        println!("overlay_embedded={}", overlay::overlay_is_embedded());
         return;
     }
     gpui_kit::application()
@@ -42,6 +48,7 @@ fn main() {
         // init 注册 gpui-component（设置窗口的 Slider 等组件要用）；
         // 歌词覆盖层走裸 open_window（不挂 Root），不受主题插件白底影响
         gpui_kit::init(cx);
+        if let Err(error) = fonts::register(cx) { eprintln!("font registration: {error}"); }
         // 配置先行：原子量的初值来自 %APPDATA%\taskbar-lyrics-rs\config.json
         config::load();
         // 频谱采集线程（渲染按 SPECTRUM_MODE 门控；空条值自然隐藏）
@@ -57,6 +64,7 @@ fn main() {
                 kind: WindowKind::Normal,
                 focus: false,
                 is_resizable: false,
+                window_background: WindowBackgroundAppearance::Transparent,
                 ..Default::default()
             };
             let _ = cx.open_window(options, |_, cx| cx.new(ui::ControlPanel::preview));
@@ -118,6 +126,9 @@ fn main() {
         };
 
         let _ = handle.update(cx, |overlay, _window, cx| overlay.start(cx));
+        if std::env::args().any(|a| a == "--smoke-panel" || a == "--probe-panel" || a == "--stress-panel") {
+            let _ = handle.update(cx, |overlay, _, cx| overlay.smoke_panel(cx));
+        }
 
         // 自动化测试入口（手册 14.3）
         if std::env::args().any(|a| a == "--settings") {

@@ -3,41 +3,59 @@
 //! EnumWindows 按 PID+标题过滤找到。歌词窗口覆盖任务栏左侧、置顶、可交互但不抢焦点；
 //! 全程物理像素，不受 DPI 缩放影响（手册 6.1 模式）。
 
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    ClientToScreen, ScreenToClient, GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowW, GetAncestor, GetClassNameW, GetClientRect, GetForegroundWindow,
+    EnumWindows, EnumChildWindows, FindWindowW, GetAncestor, GetClassNameW, GetClientRect, GetForegroundWindow,
     GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowRect,
     GetWindowTextW, GetWindowThreadProcessId, IsWindow, IsWindowVisible, GA_ROOTOWNER, GW_HWNDPREV,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, GWL_EXSTYLE, GWL_STYLE,
+    PostMessageW, SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, GWL_EXSTYLE, GWL_STYLE,
     HWND_TOPMOST, SM_CYSCREEN, SM_CXSCREEN, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
     SWP_NOACTIVATE, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SW_HIDE, SW_SHOW, WS_BORDER, WS_CAPTION, WS_DLGFRAME, WS_EX_NOACTIVATE, WS_POPUP, WS_THICKFRAME,
+    SW_HIDE, SW_SHOWNOACTIVATE, WS_BORDER, WS_CAPTION, WS_CHILD, WS_DLGFRAME, WS_EX_NOACTIVATE,
+    WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME, WM_CONTEXTMENU, GA_PARENT,
 };
 
 /// 显示/隐藏标题为 `title` 的窗口（托盘"显示/隐藏歌词"）。
 pub fn set_visible(title: &str, visible: bool) {
+    let _span = crate::panel_trace::Span::new(if visible { "native show" } else { "native hide" });
     let Some(hwnd) = find_own_window(title) else { return };
     unsafe {
-        let _ = ShowWindow(hwnd, if visible { SW_SHOW } else { SW_HIDE });
+        let _ = ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
     }
 }
 
 /// Read-only diagnostic used by --check-taskbar, including from another process.
 pub fn overlay_is_visible() -> bool {
+    diagnostic_window().is_some_and(|hwnd| unsafe { IsWindowVisible(hwnd) }.as_bool())
+}
+
+fn diagnostic_window() -> Option<HWND> {
     let title = windows::core::HSTRING::from(crate::OVERLAY_TITLE);
-    unsafe { FindWindowW(None, &title) }.is_ok_and(|hwnd| unsafe { IsWindowVisible(hwnd) }.as_bool())
+    unsafe { FindWindowW(None, &title) }.ok().or_else(|| {
+        let bar = unsafe { FindWindowW(windows::core::w!("Shell_TrayWnd"), None) }.ok()?;
+        unsafe { windows::Win32::UI::WindowsAndMessaging::FindWindowExW(Some(bar), None, None, &title) }.ok()
+    })
+}
+
+pub fn overlay_is_embedded() -> bool {
+    diagnostic_window().is_some_and(|hwnd| unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } & WS_CHILD.0 as isize != 0)
 }
 
 /// 仅重申置顶 z 序（不动几何）：点击任务栏等把我们压下去时 40ms 内自愈。
 /// hwnd 缓存会失效（gpui 可能重建窗口）——SetWindowPos 失败即清缓存重枚举一次。
 pub fn ensure_topmost(title: &str) {
     let Some(hwnd) = find_own_window(title) else { return };
+    // A child follows Explorer. Reasserting an unchanged topmost position on
+    // every poll forces DWM work and can flash during Alt+Tab transitions.
+    if unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } & WS_CHILD.0 as isize != 0
+        || unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } & WS_EX_TOPMOST.0 as isize != 0
+    { return; }
     let ok = unsafe {
         SetWindowPos(
             hwnd,
@@ -73,9 +91,7 @@ pub fn ensure_topmost(title: &str) {
 
 fn invalidate_cache(title: &str) {
     if let Ok(mut cache) = HWND_CACHE.lock() {
-        if cache.as_ref().is_some_and(|(t, _)| t == title) {
-            *cache = None;
-        }
+        if let Some(cache) = cache.as_mut() { cache.remove(title); }
     }
 }
 
@@ -148,6 +164,72 @@ pub fn apply_window_rect(title: &str, x: i32, y: i32, w: i32, h: i32) -> bool {
     true
 }
 
+pub(crate) fn own_window(title: &str) -> Option<HWND> { valid_own_window(title) }
+
+// Our own queued frame signal. Posting this (rather than synchronously drawing)
+// avoids nesting GPUI draws while a mouse callback is borrowing app state.
+const WM_PANEL_FRAME: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x4c2;
+pub(crate) fn request_panel_frame() {
+    if let Some(hwnd) = own_window(crate::PANEL_TITLE).or_else(|| own_window("TaskbarLyrics 控制面板预览")) {
+        let _ = unsafe { PostMessageW(Some(hwnd), WM_PANEL_FRAME, WPARAM(0), LPARAM(0)) };
+    }
+}
+
+/// Diagnostic input stays within this process's own lyric HWND.
+pub(crate) fn post_cover_click_for_smoke(x: i32, y: i32, double: bool) -> bool {
+    let Some(hwnd) = own_window(crate::OVERLAY_TITLE) else { return false; };
+    let position = LPARAM(((x as u32 & 0xffff) | ((y as u32 & 0xffff) << 16)) as isize);
+    unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        // Include native activation negotiation; the old message-only test
+        // skipped the backend's MA_ACTIVATE override entirely.
+        let activated = SendMessageW(hwnd, WM_MOUSEACTIVATE, Some(WPARAM(0)), Some(LPARAM((WM_LBUTTONDOWN as isize) << 16 | HTCLIENT as isize)));
+        activated.0 == MA_NOACTIVATE as isize
+            && PostMessageW(Some(hwnd), if double { WM_LBUTTONDBLCLK } else { WM_LBUTTONDOWN }, WPARAM(1), position).is_ok()
+            && PostMessageW(Some(hwnd), windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONUP, WPARAM(0), position).is_ok()
+    }
+}
+
+/// Embed the real HWND in Explorer; floating mode restores the desktop parent.
+pub fn place_lyrics(x: i32, y: i32, w: i32, h: i32, floating: bool) -> bool {
+    let Some(hwnd) = valid_own_window(crate::OVERLAY_TITLE) else { return false };
+    let bar = unsafe { FindWindowW(windows::core::w!("Shell_TrayWnd"), None) }.ok();
+    if !floating && bar.is_none() { return false; }
+    // Strip GPUI's initial non-client chrome before changing the parent.
+    let comp = prepare_window(hwnd);
+    let parent = unsafe { GetAncestor(hwnd, GA_PARENT) };
+    let mut point = POINT { x, y };
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        if floating {
+            if style & WS_CHILD.0 as isize != 0 {
+                if SetParent(hwnd, None).is_err() { return false; }
+                SetWindowLongPtrW(hwnd, GWL_STYLE, (style & !(WS_CHILD.0 as isize)) | WS_POPUP.0 as isize);
+            }
+        } else if let Some(bar) = bar {
+            if parent != bar || style & WS_CHILD.0 as isize == 0 {
+                SetWindowLongPtrW(hwnd, GWL_STYLE, (style & !(WS_POPUP.0 as isize)) | WS_CHILD.0 as isize);
+                if SetParent(hwnd, Some(bar)).is_err() { return false; }
+            }
+            if !ScreenToClient(bar, &mut point).as_bool() { return false; }
+        }
+        let insert_after = if floating { HWND_TOPMOST } else { windows::Win32::UI::WindowsAndMessaging::HWND_TOP };
+        SetWindowPos(hwnd, Some(insert_after), point.x - comp.0, point.y - comp.1,
+            w + comp.0 + comp.2, h + comp.1 + comp.3,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW).is_ok()
+    }
+}
+
+/// Ask Explorer for its actual taskbar context menu at the cursor position.
+pub fn show_taskbar_context_menu() {
+    if crate::ui::FLOATING_MODE.load(std::sync::atomic::Ordering::SeqCst) { return; }
+    let Ok(bar) = (unsafe { FindWindowW(windows::core::w!("Shell_TrayWnd"), None) }) else { return };
+    let mut cursor = POINT::default();
+    if unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut cursor) }.is_err() { return; }
+    let coordinates = ((cursor.x as u32 & 0xffff) | ((cursor.y as u32 & 0xffff) << 16)) as isize;
+    let _ = unsafe { PostMessageW(Some(bar), WM_CONTEXTMENU, WPARAM(bar.0 as usize), LPARAM(coordinates)) };
+}
+
 /// 读 `title` 窗口的当前物理矩形 (x, y, w, h)（浮窗拖动落盘用）。
 pub fn window_rect(title: &str) -> Option<(i32, i32, i32, i32)> {
     let hwnd = find_own_window(title)?;
@@ -167,7 +249,7 @@ pub fn window_rect(title: &str) -> Option<(i32, i32, i32, i32)> {
 /// （客户区 404×40），48px 高的任务条只渲染出 40px 视口，歌词行被裁。
 /// 处理：首贴时剥掉 caption/边框并 FRAMECHANGED，再量一次残余边框逐 hwnd 记录，
 /// 每次摆放按 (左,上,右,下) 补偿——客户区与目标矩形精确重合。
-fn place_window(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
+fn prepare_window(hwnd: HWND) -> (i32, i32, i32, i32) {
     use std::collections::{HashMap, HashSet};
     use std::sync::Mutex;
     static CHROME_DONE: Mutex<Option<HashSet<isize>>> = Mutex::new(None);
@@ -180,6 +262,14 @@ fn place_window(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
             let mut done = CHROME_DONE.lock().unwrap();
             let set = done.get_or_insert_with(HashSet::new);
             if set.insert(key) {
+                // GPUI unconditionally returns MA_ACTIVATE, overriding even
+                // WS_EX_NOACTIVATE. In an Explorer child this activates a
+                // different process's taskbar during the cover mouse press.
+                let mut title = [0u16; 128];
+                let len = GetWindowTextW(hwnd, &mut title) as usize;
+                let title = String::from_utf16_lossy(&title[..len]);
+                let is_panel = title == crate::PANEL_TITLE || title == "TaskbarLyrics 控制面板预览";
+                let _ = windows::Win32::UI::Shell::SetWindowSubclass(hwnd, Some(nonactivating_proc), 1, usize::from(is_panel));
                 let old = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
                 let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, old | WS_EX_NOACTIVATE.0 as isize);
 
@@ -196,6 +286,7 @@ fn place_window(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                 );
                 remove_window_chrome(hwnd);
+                disable_accent(hwnd);
 
                 // 量残余边框：客户区相对窗口矩形的四向偏移
                 let mut wr = RECT::default();
@@ -225,11 +316,61 @@ fn place_window(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
             .get(&key)
             .copied()
             .unwrap_or((0, 0, 0, 0));
+        comp
+    }
+}
+
+unsafe extern "system" fn nonactivating_proc(
+    hwnd: HWND, message: u32, w: WPARAM, l: LPARAM, id: usize, is_panel: usize,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
+    use windows::Win32::UI::WindowsAndMessaging::{WM_MOUSEACTIVATE, MA_NOACTIVATE,
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK, WM_NCDESTROY, WM_ACTIVATE, WM_SHOWWINDOW};
+    let click = matches!(message, WM_MOUSEACTIVATE | WM_LBUTTONDOWN | WM_LBUTTONDBLCLK);
+    if click { crate::panel_trace::input(); }
+    let traced = matches!(message, WM_MOUSEACTIVATE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_ACTIVATE | WM_SHOWWINDOW);
+    if traced { crate::panel_trace::mark(format_args!("native hwnd={:?} message=0x{message:04x} begin", hwnd.0)); }
+    let started = std::time::Instant::now();
+    let result = if message == WM_PANEL_FRAME && is_panel != 0 {
+        unsafe { DefSubclassProc(hwnd, windows::Win32::UI::WindowsAndMessaging::WM_PAINT, WPARAM(0), LPARAM(0)) }
+    } else if is_panel != 0 && message == windows::Win32::UI::WindowsAndMessaging::WM_PAINT && starve_panel_vsync() {
+        // Regression injection: generated WM_PAINT can be delayed while the UI
+        // thread still handles input/timers. Only our queued signal may draw.
+        let _ = unsafe { windows::Win32::Graphics::Gdi::ValidateRect(Some(hwnd), None) };
+        windows::Win32::Foundation::LRESULT(0)
+    } else if message == WM_MOUSEACTIVATE {
+        windows::Win32::Foundation::LRESULT(MA_NOACTIVATE as isize)
+    } else {
+        if message == WM_NCDESTROY { unsafe { RemoveWindowSubclass(hwnd, Some(nonactivating_proc), id) }; }
+        // Client-area double clicks must toggle again just like a second press.
+        // GPUI currently handles only WM_LBUTTONDOWN for its MouseDown callback.
+        unsafe { DefSubclassProc(hwnd, if message == WM_LBUTTONDBLCLK { WM_LBUTTONDOWN } else { message }, w, l) }
+    };
+    if traced || started.elapsed().as_millis() >= 100 {
+        crate::panel_trace::mark(format_args!("native message=0x{message:04x} end elapsed_ms={:.3}", started.elapsed().as_secs_f64() * 1000.0));
+    }
+    result
+}
+
+fn starve_panel_vsync() -> bool {
+    static STARVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *STARVE.get_or_init(|| std::env::args().any(|a| a == "--starve-panel-vsync"))
+}
+
+fn place_window(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
+    let comp = prepare_window(hwnd);
+    unsafe {
+        let child = GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_CHILD.0 as isize != 0;
+        let mut position = POINT { x, y };
+        if child {
+            let parent = GetAncestor(hwnd, GA_PARENT);
+            let _ = ScreenToClient(parent, &mut position);
+        }
         let _ = SetWindowPos(
             hwnd,
-            Some(HWND_TOPMOST),
-            x - comp.0,
-            y - comp.1,
+            Some(if child { windows::Win32::UI::WindowsAndMessaging::HWND_TOP } else { HWND_TOPMOST }),
+            position.x - comp.0,
+            position.y - comp.1,
             (w + comp.0 + comp.2).max(w),
             (h + comp.1 + comp.3).max(h),
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
@@ -258,7 +399,7 @@ pub fn taskbar_is_visible() -> bool {
     let foreground = if owner.0.is_null() { foreground } else { owner };
     let mut class = [0u16; 128];
     let len = unsafe { GetClassNameW(foreground, &mut class) } as usize;
-    if matches!(String::from_utf16_lossy(&class[..len]).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd") {
+    if is_shell_surface_class(&String::from_utf16_lossy(&class[..len])) {
         return true;
     }
     // 开始菜单/搜索/操作中心等 XAML 弹层的宿主窗口是全屏透明表面，
@@ -284,6 +425,27 @@ pub fn taskbar_is_visible() -> bool {
         above = next;
     }
     false
+}
+
+fn is_shell_surface_class(class: &str) -> bool {
+    matches!(class, "Progman" | "WorkerW" | "Shell_TrayWnd" | "MultitaskingViewFrame"
+        | "TaskSwitcherWnd" | "XamlExplorerHostIslandWindow")
+}
+
+// GPUI's Transparent appearance enables legacy AccentBlurBehind. Disable that
+// extra blur: Composition owns the material; activation must not change it.
+fn disable_accent(hwnd: HWND) {
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    #[repr(C)] struct Accent { state: u32, flags: u32, color: u32, animation: u32 }
+    #[repr(C)] struct Data { attribute: u32, data: *const Accent, size: usize }
+    if let Ok(module) = unsafe { GetModuleHandleW(windows::core::w!("user32.dll")) } {
+        if let Some(address) = unsafe { GetProcAddress(module, windows::core::s!("SetWindowCompositionAttribute")) } {
+            let function: unsafe extern "system" fn(HWND, *const Data) -> windows::core::BOOL = unsafe { std::mem::transmute(address) };
+            let accent = Accent { state: 0, flags: 0, color: 0, animation: 0 };
+            let data = Data { attribute: 19, data: &accent, size: std::mem::size_of::<Accent>() };
+            let _ = unsafe { function(hwnd, &data) };
+        }
+    }
 }
 
 fn covers_monitor(window: RECT, monitor: RECT) -> bool {
@@ -338,6 +500,13 @@ fn taskbar_on_screen(bar: RECT, monitor: RECT) -> bool {
 #[cfg(test)]
 mod visibility_tests {
     use super::*;
+    #[test]
+    fn alt_tab_surface_is_not_a_fullscreen_game() {
+        assert!(is_shell_surface_class("MultitaskingViewFrame"));
+        assert!(is_shell_surface_class("XamlExplorerHostIslandWindow"));
+        assert!(!is_shell_surface_class("RiotWindowClass"));
+        assert!(!is_shell_surface_class("Chrome_WidgetWin_1"));
+    }
     fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
         RECT { left, top, right, bottom }
     }
@@ -425,6 +594,11 @@ fn find_own_window(title: &str) -> Option<HWND> {
         found: None,
     };
     unsafe { EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut _ as isize)).ok() };
+    if ctx.found.is_none() {
+        if let Ok(bar) = unsafe { FindWindowW(windows::core::w!("Shell_TrayWnd"), None) } {
+            let _ = unsafe { EnumChildWindows(Some(bar), Some(enum_proc), LPARAM(&mut ctx as *mut _ as isize)) };
+        }
+    }
     if let Some(hwnd) = ctx.found {
         hwnd_cache_put(title, hwnd);
         return Some(hwnd);
@@ -432,14 +606,13 @@ fn find_own_window(title: &str) -> Option<HWND> {
     None
 }
 
-static HWND_CACHE: std::sync::Mutex<Option<(String, isize)>> = std::sync::Mutex::new(None);
+static HWND_CACHE: std::sync::Mutex<Option<std::collections::HashMap<String, isize>>> = std::sync::Mutex::new(None);
 fn hwnd_cache_get(title: &str) -> Option<HWND> {
     let cache = HWND_CACHE.lock().unwrap();
-    cache
-        .as_ref()
-        .filter(|(t, _)| t == title)
-        .map(|(_, h)| HWND(h as *const isize as *mut core::ffi::c_void))
+    cache.as_ref()?.get(title).copied().map(|h| HWND(h as *mut core::ffi::c_void))
+        .filter(|hwnd| unsafe { IsWindow(Some(*hwnd)) }.as_bool())
 }
 fn hwnd_cache_put(title: &str, hwnd: HWND) {
-    *HWND_CACHE.lock().unwrap() = Some((title.to_string(), hwnd.0 as isize));
+    HWND_CACHE.lock().unwrap().get_or_insert_with(std::collections::HashMap::new)
+        .insert(title.to_string(), hwnd.0 as isize);
 }

@@ -47,7 +47,7 @@ struct Palette {
 }
 
 const ALPHA_DIM: u32 = 0xCC;
-const FONT: &str = "Microsoft YaHei UI";
+const FONT: &str = crate::fonts::FAMILY;
 
 const POLL_MS: u64 = 300;
 const REPOSITION_EVERY_TICKS: u32 = 8;
@@ -55,13 +55,13 @@ const REPOSITION_EVERY_TICKS: u32 = 8;
 fn palette(light: bool) -> Palette {
     if light {
         Palette {
-            unsung: 0x2B2B2B,
+            unsung: 0x6E6E6E,
             sung: 0xC4302B,
             dim: 0x6E6E6E,
         }
     } else {
         Palette {
-            unsung: 0xEDEDED,
+            unsung: 0x9A9A9A,
             sung: 0xEC4141,
             dim: 0x9A9A9A,
         }
@@ -151,6 +151,8 @@ pub struct LyricOverlay {
     cover_mask: Motion,
     cover_icon: Motion,
     panel_open: bool,
+    device_scale: f32,
+    floating_material: Option<crate::material::Material>,
     overlay_shown: bool,
     light_ui: bool,
     presentation: Presentation,
@@ -189,6 +191,65 @@ impl Placement {
 }
 
 impl LyricOverlay {
+    /// Exercise the real prewarmed GPUI/native panel without changing settings.
+    pub fn smoke_panel(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            // Give the real media path a chance to supply album art; the earlier
+            // smoke test ended before its first upload and never checked fade completion.
+            for _ in 0..30 {
+                cx.background_executor().timer(Duration::from_millis(200)).await;
+                if this.update(cx, |s, _| s.panel_state.lock().unwrap().cover.is_some()).unwrap_or(false) { break; }
+            }
+            let original = overlay::own_window(crate::PANEL_TITLE).map(|h| h.0 as isize);
+            let mut ok = original.is_some();
+            let probe_enabled = std::env::args().any(|a| a == "--probe-panel");
+            let rounds = if std::env::args().any(|a| a == "--stress-panel") { 8 } else { 1 };
+            let mut probes = Vec::new();
+            for (step, wait_ms) in (0..rounds).flat_map(|_| [400, 300, 65, 65, 400, 300, 400, 1300]).enumerate() {
+                // Capture first open, reversal after rapid clicks, and reopening a
+                // fully hidden window. A frame callback alone cannot prove DWM
+                // has put the rendered pixels on screen.
+                let probe = if probe_enabled && [0, 4, 6].contains(&(step % 8)) {
+                    overlay::window_rect(crate::PANEL_TITLE).map(|(x, y, w, h)| crate::panel_probe::start((x, y, w, h + 52)))
+                } else { None };
+                let wait_ms = if probe.is_some() { 1500 } else { wait_ms };
+                let requested = Instant::now();
+                if let Some((signal, worker)) = probe {
+                    let _ = signal.send(requested);
+                    probes.push(worker);
+                }
+                let result = this.update(cx, |state, _| {
+                    let point = config::peek(|c| (6.0 + c.cover_size / 2.0) * c.scale_percent as f32 / 100.0 * state.device_scale);
+                    let sent = overlay::post_cover_click_for_smoke(point.round() as i32, point.round() as i32, step % 8 == 3);
+                    (state.panel, !state.panel_open, sent)
+                });
+                cx.background_executor().timer(Duration::from_millis(wait_ms)).await;
+                if let Ok((Some(handle), wanted, sent)) = result {
+                    let state = handle.update(cx, |panel, _, _| {
+                        (panel.open_requested, panel.native_visible, panel.last_paint, panel.full_presented,
+                            panel.presented_opacity, panel.presented_frames, panel.material_phase,
+                            panel.state.lock().unwrap().cover.is_some())
+                    });
+                    let reused = overlay::own_window(crate::PANEL_TITLE).map(|h| h.0 as isize) == original;
+                    if let Ok((actual, visible, paint, full, opacity, frames, material, cover)) = state {
+                        let first_ms = paint.filter(|p| *p >= requested).map(|p| p.duration_since(requested).as_millis());
+                        let complete_ms = full.filter(|p| *p >= requested).map(|p| p.duration_since(requested).as_millis());
+                        let complete = !wanted || wait_ms < 300 || complete_ms.is_some_and(|ms| ms < 350);
+                        let pass = sent && actual == wanted && reused && complete
+                            && (!wanted || (visible && first_ms.is_some_and(|ms| ms < 200)))
+                            && (wanted || wait_ms < 300 || !visible);
+                        ok &= pass;
+                        eprintln!("[smoke] step={step} wanted={wanted} visible={visible} reused={reused} material={material:?} cover={cover} first_ms={first_ms:?} complete_ms={complete_ms:?} opacity={opacity:.3} frames={frames} pass={pass}");
+                    } else { ok = false; }
+                } else { ok = false; }
+            }
+            for worker in probes { let _ = worker.join(); }
+            eprintln!("[smoke] panel_toggle_result={ok}");
+            if !ok { std::process::exit(1); }
+            let _ = this.update(cx, |_, cx| cx.quit());
+        }).detach();
+    }
+
     /// Isolated animation preview: no media commands, tray or window positioning.
     pub fn preview() -> Self {
         let mut view = Self::new();
@@ -236,8 +297,11 @@ impl LyricOverlay {
             cover_mask: Motion::new(0.0),
             cover_icon: Motion::new(0.92),
             panel_open: false,
+            device_scale: 1.0,
+            floating_material: crate::material::Material::new(system_uses_light_theme(), true, 1.0)
+                .map_err(|error| eprintln!("floating material: {error}")).ok(),
             overlay_shown: false,
-            light_ui: false,
+            light_ui: system_uses_light_theme(),
             presentation: Presentation::default(),
             drag: None,
         }
@@ -246,9 +310,16 @@ impl LyricOverlay {
     pub fn start(&mut self, cx: &mut Context<Self>) {
         // Commands and geometry must never wait for SMTC or lyric network I/O.
         self.sync_visibility(cx);
+        self.prepare_panel(cx);
         cx.spawn(async move |this, cx| {
+            let mut previous = Instant::now();
             loop {
                 cx.background_executor().timer(Duration::from_millis(50)).await;
+                let now = Instant::now();
+                if now.duration_since(previous) > Duration::from_millis(150) {
+                    crate::panel_trace::mark(format_args!("UI heartbeat gap_ms={}", now.duration_since(previous).as_millis()));
+                }
+                previous = now;
                 if this.update(cx, |state, cx| state.ui_tick(cx)).is_err() {
                     break;
                 }
@@ -359,9 +430,15 @@ impl LyricOverlay {
                         });
                     }
                     Some(TickAction::FetchCover(thumb, key)) => {
-                        // WinRT 流对象非 Send，不能进 background_executor；解码量级小，UI 执行器直接 await
-                        let img = load_cover(thumb).await;
+                        // Only WinRT stream I/O stays on the foreground executor.
+                        // Decode, resize and mask work must never stall an opening panel.
+                        let bytes = read_cover_bytes(thumb).await;
+                        let fraction = config::peek(|c| (c.cover_radius / c.cover_size.clamp(12.0, 200.0)).clamp(0.0, 0.5));
+                        let img = cx.background_executor().spawn(async move {
+                            bytes.and_then(|bytes| decode_cover(&bytes, fraction))
+                        }).await;
                         let _ = this.update(cx, |state, cx| {
+                            if state.lyrics_key != key { return; }
                             state.cover_changed = state.previous_cover.as_ref().map(|_| Instant::now());
                             state.cover = img.clone();
                             state.cover_key = key;
@@ -395,6 +472,7 @@ impl LyricOverlay {
                 cx.notify(); // Restart frame demand after restoring the taskbar.
             } else {
                 overlay::set_visible(crate::OVERLAY_TITLE, false);
+                if let Some(material) = &self.floating_material { material.hide(); }
                 self.close_panel(cx);
                 self.presentation = Presentation::default();
             }
@@ -406,7 +484,7 @@ impl LyricOverlay {
         self.tick = self.tick.wrapping_add(1);
 
         // 全屏隐藏时收起控制面板（全屏下无意义且会遮挡）
-        if TASKBAR_HIDDEN.load(Ordering::SeqCst) && self.panel.is_some() {
+        if TASKBAR_HIDDEN.load(Ordering::SeqCst) && self.panel_open {
             self.close_panel(cx);
         }
 
@@ -502,8 +580,10 @@ impl LyricOverlay {
                 self.drag = None;
                 self.overlay_pinned = false;
             }
-            self.overlay_pinned = overlay::apply_window_rect(
-                crate::OVERLAY_TITLE, desired.x, desired.y, desired.width, desired.height);
+            if !desired.floating {
+                if let Some(material) = &self.floating_material { material.hide(); }
+            }
+            self.overlay_pinned = overlay::place_lyrics(desired.x, desired.y, desired.width, desired.height, desired.floating);
             if self.overlay_pinned { self.placement = Some(desired); }
         }
     }
@@ -614,21 +694,9 @@ impl LyricOverlay {
         }
     }
 
-    /// 封面点击：开/关任务栏上方的控制面板。
-    fn toggle_panel(&mut self, cx: &mut Context<Self>) {
-        if !self.overlay_shown { return; }
-        if let Some(handle) = self.panel {
-            if let Ok(open) = handle.update(cx, |panel, _, cx| {
-                panel.set_open(!panel.open_requested, cx);
-                panel.open_requested
-            }) {
-                self.panel_open = open;
-                self.notify_visible(cx);
-                return;
-            }
-            self.panel = None;
-        }
-
+    /// Warm the HWND, compositor and GPU surface before the first cover click.
+    fn prepare_panel(&mut self, cx: &mut Context<Self>) {
+        if self.panel.is_some() { return; }
         let Some(rect) = overlay::taskbar_rect() else { return };
         let (w, h) = (crate::PANEL_W_PX, crate::PANEL_H_PX);
         let x = rect.left;
@@ -657,25 +725,55 @@ impl LyricOverlay {
             cx.new(|cx| ControlPanel::new(panel_state, cx))
         }) {
             self.panel = Some(handle);
-            self.panel_open = true;
+
             overlay::apply_window_rect(crate::PANEL_TITLE, x, y, w, h);
+            let _ = handle.update(cx, |panel, window, cx| panel.prepare_material(window.scale_factor(), cx));
+        }
+    }
+
+    fn toggle_panel(&mut self, cx: &mut Context<Self>) {
+        let _span = crate::panel_trace::Span::new("toggle panel");
+        if !self.overlay_shown { return; }
+        if crate::panel_trace::enabled() && !self.panel_open && std::env::args().any(|a| a == "--capture-panel-clicks") {
+            if let Some((x, y, w, h)) = overlay::window_rect(crate::PANEL_TITLE) {
+                let (signal, _) = crate::panel_probe::start((x, y, w, h));
+                let _ = signal.send(Instant::now());
+            }
+        }
+        self.prepare_panel(cx);
+        let wanted = !self.panel_open;
+        if let Some(handle) = self.panel {
+            match handle.update(cx, |panel, _, cx| panel.set_open(wanted, cx)) {
+                Ok(()) => self.panel_open = wanted,
+                Err(_) => { self.panel = None; self.panel_open = false; }
+            }
         }
         self.notify_visible(cx);
     }
 
     fn close_panel(&mut self, cx: &mut Context<Self>) {
         self.panel_open = false;
-        if let Some(handle) = self.panel.take() {
-            let _ = handle.update(cx, |_, window, _| window.remove_window());
-            self.notify_visible(cx);
+        if let Some(handle) = self.panel {
+            let _ = handle.update(cx, |panel, _, _| panel.hide_immediately());
         }
+        self.notify_visible(cx);
     }
+
 }
 
 impl Render for LyricOverlay {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.device_scale = window.scale_factor();
         if !LYRICS_VISIBLE.load(Ordering::SeqCst) || TASKBAR_HIDDEN.load(Ordering::SeqCst) {
             return gpui::div().into_any_element();
+        }
+        if let Some(material) = &self.floating_material {
+            if FLOATING_MODE.load(Ordering::SeqCst) {
+                if let Some(owner) = overlay::own_window(crate::OVERLAY_TITLE) {
+                    let _ = material.configure(self.light_ui, true);
+                    let _ = material.update(owner, 1.0, window.scale_factor());
+                }
+            } else { material.hide(); }
         }
         let pal = palette(self.light_ui);
         let track = self.track.clone();
@@ -885,6 +983,7 @@ impl Render for LyricOverlay {
         }
 
         let mut root = gpui::div()
+            .on_mouse_up(MouseButton::Right, |_, _, _| overlay::show_taskbar_context_menu())
             .flex()
             .flex_row()
             .overflow_hidden()
@@ -947,7 +1046,7 @@ fn plain_text(words: &[Word]) -> String {
 }
 
 /// SMTC 封面字节流 → 解码 → BGRA RenderImage（手册 3.3：需交换 R/B 通道）。
-async fn load_cover(thumb: IRandomAccessStreamReference) -> Option<Arc<gpui::RenderImage>> {
+async fn read_cover_bytes(thumb: IRandomAccessStreamReference) -> Option<Vec<u8>> {
     use std::future::IntoFuture;
 
     let stream = thumb.OpenReadAsync().ok()?.into_future().await.ok()?;
@@ -961,7 +1060,20 @@ async fn load_cover(thumb: IRandomAccessStreamReference) -> Option<Arc<gpui::Ren
     let mut bytes = vec![0u8; size];
     reader.ReadBytes(&mut bytes).ok()?;
 
-    let dyn_img = image::load_from_memory(&bytes).ok()?;
+    Some(bytes)
+}
+
+fn decode_cover(bytes: &[u8], fraction: f32) -> Option<Arc<gpui::RenderImage>> {
+    // A thumbnail can contain a multi-megapixel original. Bound both decoding
+    // and per-window GPU uploads; 512px still exceeds the normal displayed cover.
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
+    let dyn_img = reader.decode().ok()?;
+    let dyn_img = if dyn_img.width() > 512 || dyn_img.height() > 512 {
+        dyn_img.resize(512, 512, image::imageops::FilterType::Triangle)
+    } else { dyn_img };
     let rgba = dyn_img.to_rgba8();
     let (w, h) = rgba.dimensions();
     let mut bgra = rgba.into_raw();
@@ -970,11 +1082,6 @@ async fn load_cover(thumb: IRandomAccessStreamReference) -> Option<Arc<gpui::Ren
     }
     // 圆角烤进位图：gpui 的 rounded+overflow_hidden 不裁剪 img 子元素（实测方角）。
     // 圆角率 = 基础圆角 / 基础封面大小（缩放前比值，面板与覆盖层同率显示）
-    let fraction = config::peek(|c| {
-        let radius = c.cover_radius.clamp(0.0, 100.0);
-        let cover = c.cover_size.clamp(12.0, 200.0);
-        (radius / cover).clamp(0.0, 0.5)
-    });
     round_alpha_corners(&mut bgra, w, h, fraction);
     let frame = image::Frame::new(image::RgbaImage::from_raw(w, h, bgra)?);
     Some(Arc::new(gpui::RenderImage::new(vec![frame])))
@@ -1014,21 +1121,40 @@ fn round_alpha_corners(bgra: &mut [u8], w: u32, h: u32, fraction: f32) {
 // ===== 控制面板（1:1 对齐原版） =====
 
 /// 控制面板窗口：封面 + 歌名/歌手/来源 + 进度条 + 圆形播放按钮。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MaterialPhase { Unprepared, Preparing, Ready, Fallback }
+
 pub struct ControlPanel {
     state: Arc<Mutex<PanelShared>>,
     fade: Motion,
     open_requested: bool,
+    native_visible: bool,
+    last_paint: Option<Instant>,
+    material: Option<crate::material::Material>,
+    material_phase: MaterialPhase,
+    material_scale: f32,
+    material_mix: Motion,
+    full_paint: Option<Instant>,
+    last_opacity: f32,
+    paint_count: u32,
+    presentation_generation: u64,
+    frame_pump_generation: u64,
+    presented_opacity: f32,
+    full_presented: Option<Instant>,
+    presented_frames: u32,
     /// 进度条点击跳转的 bounds（canvas prepaint 捕获，手册 3.4）
     seek_bounds: std::rc::Rc<std::cell::Cell<Option<Bounds<gpui::Pixels>>>>,
 }
 
 impl ControlPanel {
     pub fn preview(cx: &mut Context<Self>) -> Self {
-        Self::new(Arc::new(Mutex::new(PanelShared {
+        let mut panel = Self::new(Arc::new(Mutex::new(PanelShared {
             title: "Dance The Night (From Barbie The Album)".into(),
             artist: "Dua Lipa".into(), playing: true, cover: None,
             position_ms: 168_000, duration_ms: Some(175_000), source_name: "网易云音乐",
-        })), cx)
+        })), cx);
+        panel.set_open(true, cx);
+        panel
     }
 
     fn new(state: Arc<Mutex<PanelShared>>, cx: &mut Context<Self>) -> Self {
@@ -1038,7 +1164,12 @@ impl ControlPanel {
                 cx.background_executor()
                     .timer(Duration::from_millis(100))
                     .await;
-                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                if this.update(cx, |panel, cx| {
+                    if panel.native_visible {
+                        cx.notify();
+                        overlay::request_panel_frame();
+                    }
+                }).is_err() {
                     break;
                 }
             }
@@ -1046,22 +1177,121 @@ impl ControlPanel {
         .detach();
         Self {
             state,
-            fade: {
-                let mut fade = Motion::new(0.0);
-                fade.target(1.0, 180, Easing::EaseOut, Instant::now(), cx.reduce_motion());
-                fade
-            },
-            open_requested: true,
+            fade: Motion::new(0.0),
+            open_requested: false,
+            native_visible: false,
+            last_paint: None,
+            material_phase: MaterialPhase::Unprepared,
+            material_scale: 1.0,
+            material_mix: Motion::new(0.0),
+            full_paint: None,
+            last_opacity: 0.0,
+            paint_count: 0,
+            presentation_generation: 0,
+            frame_pump_generation: 0,
+            presented_opacity: 0.0,
+            full_presented: None,
+            presented_frames: 0,
+            material: crate::material::Material::new(system_uses_light_theme(), false, 1.0)
+                .map_err(|error| eprintln!("panel material: {error}")).ok(),
             seek_bounds: std::rc::Rc::new(std::cell::Cell::new(None)),
         }
     }
 
     fn set_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        let _span = crate::panel_trace::Span::new("panel set_open");
+        crate::panel_trace::mark(format_args!("panel requested={open}"));
+        if self.open_requested == open { return; }
         self.open_requested = open;
+        self.presentation_generation = self.presentation_generation.wrapping_add(1);
+        self.presented_frames = 0;
+        self.full_presented = None;
+        if open {
+            self.last_opacity = 0.0;
+            self.presented_opacity = 0.0;
+            self.native_visible = true;
+            self.last_paint = None;
+            self.full_paint = None;
+            self.paint_count = 0;
+            if self.material_phase == MaterialPhase::Fallback {
+                self.material_phase = MaterialPhase::Unprepared;
+            }
+            overlay::set_visible(crate::PANEL_TITLE, true);
+        }
         self.fade.target(if open { 1.0 } else { 0.0 }, 180, Easing::EaseOut,
             Instant::now(), cx.reduce_motion());
         cx.notify();
+        self.start_frame_pump(cx);
     }
+
+    /// Keep the short fade advancing even if Windows' generated WM_PAINT / the
+    /// shared VSync provider stops waking this non-activating tool window.
+    fn start_frame_pump(&mut self, cx: &mut Context<Self>) {
+        self.frame_pump_generation = self.frame_pump_generation.wrapping_add(1);
+        let generation = self.frame_pump_generation;
+        overlay::request_panel_frame();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(16)).await;
+                let keep_running = this.update(cx, |panel, cx| {
+                    if panel.frame_pump_generation != generation || !panel.native_visible { return false; }
+                    let now = Instant::now();
+                    cx.notify();
+                    // Queue one final frame too, so a completed fade cannot
+                    // strand either the full-opacity or hidden endpoint.
+                    overlay::request_panel_frame();
+                    panel.fade.active(now) || panel.material_mix.active(now)
+                });
+                if !matches!(keep_running, Ok(true)) { break; }
+            }
+        }).detach();
+    }
+    fn prepare_material(&mut self, scale: f32, cx: &mut Context<Self>) {
+        if self.material_phase != MaterialPhase::Unprepared { return; }
+        self.material_scale = scale;
+        let owner = overlay::own_window(crate::PANEL_TITLE)
+            .or_else(|| overlay::own_window("TaskbarLyrics 控制面板预览"));
+        let Some(owner) = owner else { return; };
+        let Some(material) = &self.material else { self.material_phase = MaterialPhase::Fallback; return; };
+        let Ok(commit) = material.prepare(owner, scale) else {
+            self.material_phase = MaterialPhase::Fallback;
+            return;
+        };
+        self.material_phase = MaterialPhase::Preparing;
+        cx.spawn(async move |this, cx| {
+            use std::future::{Future, IntoFuture};
+            use std::task::Poll;
+            let started = Instant::now();
+            let mut commit = std::pin::pin!(commit.into_future());
+            let mut deadline = std::pin::pin!(cx.background_executor().timer(Duration::from_millis(250)));
+            let committed = std::future::poll_fn(|cx| {
+                if let Poll::Ready(result) = commit.as_mut().poll(cx) { return Poll::Ready(result.is_ok()); }
+                if deadline.as_mut().poll(cx).is_ready() { return Poll::Ready(false); }
+                Poll::Pending
+            }).await;
+            let _ = this.update(cx, |panel, cx| {
+                let ready = committed && panel.material.as_ref().is_some_and(|material| material.is_loaded());
+                panel.material_phase = if ready { MaterialPhase::Ready } else { MaterialPhase::Fallback };
+                panel.material_mix.target(if ready { 1.0 } else { 0.0 }, 180, Easing::EaseOut,
+                    Instant::now(), !panel.native_visible || cx.reduce_motion());
+                if std::env::var_os("TLR_PANEL_TRACE").is_some() {
+                    eprintln!("[panel] material_ready={ready} commit_ms={}", started.elapsed().as_millis());
+                }
+                if panel.native_visible { cx.notify(); panel.start_frame_pump(cx); }
+            });
+        }).detach();
+    }
+
+    fn hide_immediately(&mut self) {
+        self.open_requested = false;
+        self.native_visible = false;
+        self.presentation_generation = self.presentation_generation.wrapping_add(1);
+        self.frame_pump_generation = self.frame_pump_generation.wrapping_add(1);
+        self.fade.target(0.0, 0, Easing::EaseOut, Instant::now(), true);
+        if let Some(material) = &self.material { material.hide(); }
+        overlay::set_visible(crate::PANEL_TITLE, false);
+    }
+
 }
 
 fn fmt_time(ms: u64) -> String {
@@ -1070,15 +1300,22 @@ fn fmt_time(ms: u64) -> String {
 
 impl Render for ControlPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _span = crate::panel_trace::Span::new("panel render");
+        self.prepare_material(window.scale_factor(), cx);
         let now = Instant::now();
         if cx.reduce_motion() {
             self.fade.target(if self.open_requested { 1.0 } else { 0.0 }, 0,
                 Easing::EaseOut, now, true);
         }
-        if self.fade.active(now) { window.request_animation_frame(); }
+        if self.fade.active(now) || self.material_mix.active(now) { window.request_animation_frame(); }
         if !self.open_requested && !self.fade.active(now) {
-            window.remove_window();
-            return gpui::div().into_any_element();
+            self.hide_immediately();
+        }
+        if self.open_requested { self.last_paint.get_or_insert(now); }
+        if let (true, MaterialPhase::Ready, Some(material), Some(owner)) = (self.native_visible, self.material_phase, &self.material,
+            overlay::own_window(crate::PANEL_TITLE).or_else(|| overlay::own_window("TaskbarLyrics 控制面板预览"))) {
+            let _ = material.configure(system_uses_light_theme(), false);
+            let _ = material.update(owner, self.fade.value(now), window.scale_factor());
         }
         let (title, artist, playing, cover, pos_ms, dur_ms, source_name) = {
             let s = self.state.lock().unwrap();
@@ -1092,6 +1329,16 @@ impl Render for ControlPanel {
                 s.source_name,
             )
         };
+        let light = system_uses_light_theme();
+        let text = if light { 0x1C1D20 } else { 0xF6F7F8 };
+        let subtle = if light { 0x626771 } else { 0xA9ADB5 };
+        let button = if light { 0x292D34 } else { 0xEEF1F5 };
+        let button_text = if light { 0xFFFFFF } else { 0x202124 };
+        let line_color = if light { 0x00000035 } else { 0xFFFFFF3D };
+        let fill_color = if light { 0x292D34 } else { 0xF6F7F8 };
+        let material_mix = if self.material_phase == MaterialPhase::Ready { self.material_mix.value(Instant::now()) } else { 0.0 };
+        let surface = ((if light { 0xF8F9FBu32 } else { 0x202124 }) << 8)
+            | ((1.0 - material_mix) * 255.0).round() as u32;
         let duration = dur_ms.unwrap_or(0);
         let interactive = self.open_requested;
         let fraction = if duration > 0 {
@@ -1100,8 +1347,31 @@ impl Render for ControlPanel {
             0.0
         };
 
+        // Sample after preparation/native calls, so a slow first upload cannot
+        // leave an already-expired animation displaying its initial opacity.
+        let opacity = self.fade.value(Instant::now());
+        if crate::panel_trace::active() { crate::panel_trace::mark(format_args!("panel opacity={opacity:.4}")); }
+        if self.native_visible {
+            if (self.last_opacity - opacity).abs() > 0.0001 {
+                let entity = cx.entity().downgrade();
+                let generation = self.presentation_generation;
+                window.on_next_frame(move |_, cx| {
+                    let _ = entity.update(cx, |panel, _| {
+                        if panel.presentation_generation != generation { return; }
+                        panel.presented_opacity = opacity;
+                        panel.presented_frames += 1;
+                        if opacity >= 0.99 && panel.open_requested {
+                            panel.full_presented.get_or_insert(Instant::now());
+                        }
+                    });
+                });
+            }
+            self.last_opacity = opacity;
+            self.paint_count += 1;
+            if opacity >= 0.99 && self.open_requested { self.full_paint.get_or_insert(Instant::now()); }
+        }
         let panel = gpui::div()
-            .opacity(self.fade.value(now))
+            .opacity(opacity)
             .relative()
             .overflow_hidden()
             .flex()
@@ -1110,13 +1380,13 @@ impl Render for ControlPanel {
             .h_full()
             .w_full()
             .on_mouse_move(cx.listener(|_, _, _, cx| cx.notify()))
-            .bg(rgba(0x232323F2))
+            .bg(rgba(surface))
             .border_1()
             .border_color(rgba(0x3A3A3A88))
-            .rounded(px(8.0))
+            .rounded(px(12.0))
             .px_3()
-            .py_2()
-            .gap_1()
+            .py_3()
+            .gap_2()
             .font_family(FONT);
 
         // 上排：封面 + 信息 + 圆形按钮
@@ -1134,7 +1404,8 @@ impl Render for ControlPanel {
                 .line_height(px(18.0))
                 .h(px(18.0))
                 .flex_none()
-                .text_color(rgb(0xF0F0F0))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(rgb(text))
                 .truncate()
                 .child(title),
         );
@@ -1144,7 +1415,7 @@ impl Render for ControlPanel {
                 .line_height(px(15.0))
                 .h(px(15.0))
                 .flex_none()
-                .text_color(rgba(0xB9B9B9D9))
+                .text_color(rgb(subtle))
                 .truncate()
                 .child(artist),
         );
@@ -1165,39 +1436,41 @@ impl Render for ControlPanel {
                     gpui::div()
                         .text_size(px(11.0))
                         .line_height(px(14.0))
-                        .text_color(rgb(0xEDEDED))
+                        .text_color(rgb(subtle))
                         .child(source_name),
                 ),
         );
 
-        let mut buttons = gpui::div().flex_none().flex().flex_row().items_center().gap_1();
+        let mut buttons = gpui::div().flex_none().flex().flex_row().items_center().gap(px(6.0));
         for (glyph_default, cmd) in [("prev.svg", 3u8), ("pause.svg", 1u8), ("next.svg", 2u8)] {
             let glyph = if glyph_default == "pause.svg" && !playing {
                 "play.svg"
             } else {
                 glyph_default
             };
+            let central = cmd == 1;
+            let button_size = if central { 36.0 } else { 32.0 };
             let id = gpui::SharedString::new(format!("panel-btn-{cmd}"));
             buttons = buttons.child(
                 gpui::div()
                     .id(id)
                     .flex_none()
-                    .w(px(32.0))
-                    .h(px(32.0))
-                    .rounded_full()
-                    .bg(rgb(0x3D3D3D))
+                    .w(px(button_size))
+                    .h(px(button_size))
+                    .rounded(px(if central { 18.0 } else { 8.0 }))
+                    .bg(rgba(if central { button << 8 | 0xFF } else { 0 }))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .hover(|s| s.bg(rgb(0x4A4A4A)))
+                    .hover(move |s| s.opacity(0.7))
                     .on_mouse_down(MouseButton::Left, move |_, _, _| {
                         if interactive { MEDIA_CMD.store(cmd, Ordering::SeqCst); }
                     })
                     .child(
                         gpui::svg()
                             .path(glyph)
-                            .size(px(14.0))
-                            .text_color(rgb(0xF2F2F2)),
+                            .size(px(22.0))
+                            .text_color(rgb(if central { button_text } else { text })),
                     ),
             );
         }
@@ -1209,7 +1482,7 @@ impl Render for ControlPanel {
             .flex()
             .flex_row()
             .items_center()
-            .gap_2()
+            .gap_3()
             .child(
                 gpui::div()
                     .flex_none()
@@ -1264,45 +1537,25 @@ impl Render for ControlPanel {
                     let y = bounds.origin.y + (bounds.size.height - px(3.0)) / 2.0;
                     let bar = Bounds::new(point(bounds.origin.x, y), size(bounds.size.width, px(3.0)));
                     let fill = Bounds::new(bar.origin, size(px(width * fraction), px(3.0)));
-                    window.paint_quad(gpui::fill(bar, rgb(0x4D4D4D)).corner_radii(px(1.5)));
-                    window.paint_quad(gpui::fill(fill, rgb(0xE8E8E8)).corner_radii(px(1.5)));
+                    window.paint_quad(gpui::fill(bar, rgba(line_color)).corner_radii(px(1.5)));
+                    window.paint_quad(gpui::fill(fill, rgb(fill_color)).corner_radii(px(1.5)));
                     let diameter = width.min(9.0).max(0.0);
                     let x = (width * fraction - diameter / 2.0).clamp(0.0, (width - diameter).max(0.0));
                     let thumb = Bounds::new(
                         point(bounds.origin.x + px(x), bounds.origin.y + (bounds.size.height - px(diameter)) / 2.0),
                         size(px(diameter), px(diameter)),
                     );
-                    window.paint_quad(gpui::fill(thumb, rgb(0xEDEDED)).corner_radii(px(diameter / 2.0)));
+                    window.paint_quad(gpui::fill(thumb, rgb(fill_color)).corner_radii(px(diameter / 2.0)));
                 },
             ).size_full());
 
-        let bottom_row = gpui::div()
-            .flex_none()
-            .h(px(14.0))
-            .w_full()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .child(
-                gpui::div()
-                    .flex_none()
-                    .whitespace_nowrap()
-                    .text_size(px(10.0))
-                    .text_color(rgba(0xB9B9B9D9))
-                    .child(fmt_time(pos_ms)),
-            )
+        let bottom_row = gpui::div().flex_none().h(px(28.0)).w_full().flex().flex_col()
             .child(track_bar)
-            .child(
-                gpui::div()
-                    .flex_none()
-                    .whitespace_nowrap()
-                    .text_size(px(10.0))
-                    .text_color(rgba(0xB9B9B9D9))
-                    .child(fmt_time(duration)),
-            );
+            .child(gpui::div().h(px(14.0)).w_full().flex().justify_between()
+                .text_size(px(11.0)).text_color(rgb(subtle))
+                .child(fmt_time(pos_ms)).child(fmt_time(duration)));
 
-        panel.child(top_row).child(bottom_row).into_any_element()
+        panel.child(top_row).child(bottom_row)
     }
 }
 
@@ -1315,6 +1568,21 @@ fn seek_position(x: f32, width: f32, duration_ms: u64) -> Option<u64> {
 #[cfg(test)]
 mod panel_tests {
     use super::*;
+
+    #[test]
+    fn cover_decode_bounds_upload_size_and_keeps_bgra_channels() {
+        let pixels = image::RgbaImage::from_pixel(2048, 32, image::Rgba([5, 17, 90, 255]));
+        let mut encoded = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(pixels).write_to(&mut encoded, image::ImageFormat::Png).unwrap();
+        let cover = decode_cover(encoded.get_ref(), 0.0).unwrap();
+        assert_eq!((cover.size(0).width.0, cover.size(0).height.0), (512, 8));
+        assert_eq!(&cover.as_bytes(0).unwrap()[..4], &[90, 17, 5, 255]);
+    }
+
+    #[test]
+    fn corrupt_cover_does_not_create_a_gpu_image() {
+        assert!(decode_cover(b"invalid thumbnail", 0.125).is_none());
+    }
 
     #[test]
     fn mode_and_width_changes_have_distinct_placements_without_a_media_tick() {

@@ -5,7 +5,7 @@ use gpui_kit::{self as gpui, px, point, size, Bounds, IntoElement, Styled};
 
 use crate::lyrics::{Line, Word};
 
-pub const FONT: &str = "Microsoft YaHei UI";
+pub const FONT: &str = crate::fonts::FAMILY;
 // 基础字号由 config 驱动（设置页"高级尺寸调整"），这里只保留比例
 const SUB_RATIO: f32 = 12.0 / 15.0; // 副行字号 = 主行 × 0.8
 const MAIN_H_RATIO: f32 = 20.0 / 15.0; // 主行行高 = 字号 × 1.333
@@ -181,12 +181,20 @@ impl Row {
 
     fn paint(self, bounds: Bounds<gpui::Pixels>, colors: Colors, scale: f32, window: &mut gpui::Window, cx: &mut gpui::App) {
         if self.text.is_empty() || self.opacity <= 0.0 { return; }
-        // Bound the number of glyph raster sizes retained during promotion.
-        let font_size = px((self.font_size * scale * 8.0).round() / 8.0);
+        // Keep settled small text on the physical pixel grid. During line
+        // promotion retain finer size steps so the preview grows smoothly.
+        let device_scale = window.scale_factor();
+        let (main, sub, _, _) = layout_metrics();
+        let settled = (self.font_size - main).abs() < 0.001 || (self.font_size - sub).abs() < 0.001;
+        let font_size = px(if settled {
+            snap_pixel(self.font_size * scale, device_scale)
+        } else {
+            (self.font_size * scale * device_scale * 8.0).round() / (device_scale * 8.0)
+        });
         let alpha = (self.opacity.clamp(0.0, 1.0) * 255.0).round() as u32;
         let shape = |color: u32| window.text_system().shape_line(
             self.text.clone().into(), font_size,
-            &[gpui::TextRun { len: self.text.len(), font: gpui::font(FONT),
+            &[gpui::TextRun { len: self.text.len(), font: gpui::font(FONT).bold(),
                 color: gpui::rgba(color << 8 | alpha).into(), ..Default::default() }], None,
         );
         let base = shape(if self.secondary { colors.secondary } else { colors.base });
@@ -194,21 +202,36 @@ impl Row {
             scan_head(words, self.position_ms, |index| f32::from(base.x_for_index(index)))
         });
         let scroll = scan_head.map(|head| scroll_offset(head, f32::from(base.width()), f32::from(bounds.size.width))).unwrap_or(0.0);
-        let origin = bounds.origin + point(px(-scroll), px(self.y * scale));
+        let origin = point(
+            px(snap_pixel(f32::from(bounds.origin.x) - scroll, device_scale)),
+            px(snap_pixel(f32::from(bounds.origin.y) + self.y * scale, device_scale)),
+        );
         let line_height = px(self.height * scale);
+        // ShapedLine centers its baseline inside the line box. Snap that baseline,
+        // rather than only its top edge, so small CJK text keeps stable strokes.
+        let baseline = f32::from(origin.y + (line_height - base.ascent - base.descent) / 2.0 + base.ascent);
+        let origin = point(origin.x, origin.y + px(snap_pixel(baseline, device_scale) - baseline));
         let row_bounds = Bounds::new(point(bounds.origin.x, origin.y), size(bounds.size.width, line_height));
         let sung = scan_head.map(|_| shape(colors.sung));
         window.with_content_mask(Some(gpui::ContentMask { bounds: row_bounds }), |window| {
-            let _ = base.paint(origin, line_height, gpui::TextAlign::Left, None, window, cx);
             if let (Some(head), Some(sung)) = (scan_head, sung) {
-                let fill = Bounds::new(origin, size(px(head.max(0.0)), line_height));
-                window.with_content_mask(Some(gpui::ContentMask { bounds: fill }), |window| {
+                let split = px(snap_pixel(f32::from(origin.x) + head, device_scale)).clamp(row_bounds.left(), row_bounds.right());
+                let left = Bounds::from_corners(row_bounds.origin, point(split.max(row_bounds.left()), row_bounds.bottom()));
+                let right = Bounds::from_corners(point(split.max(row_bounds.left()), row_bounds.top()), row_bounds.bottom_right());
+                window.with_content_mask(Some(gpui::ContentMask { bounds: right }), |window| {
+                    let _ = base.paint(origin, line_height, gpui::TextAlign::Left, None, window, cx);
+                });
+                window.with_content_mask(Some(gpui::ContentMask { bounds: left }), |window| {
                     let _ = sung.paint(origin, line_height, gpui::TextAlign::Left, None, window, cx);
                 });
+            } else {
+                let _ = base.paint(origin, line_height, gpui::TextAlign::Left, None, window, cx);
             }
         });
     }
 }
+
+fn snap_pixel(value: f32, scale: f32) -> f32 { (value * scale).round() / scale }
 
 /// Map time to a fractional glyph position, including multi-character YRC words.
 fn scan_head(words: &[Word], position_ms: u64, x_for_index: impl Fn(usize) -> f32) -> f32 {
