@@ -1,10 +1,14 @@
 //! SMTC（系统媒体传输控制）监听：识别正在播放的歌曲与实时进度。
 //! 网易云客户端装 InfLink-rs 后会提供每秒进度与流派字段里的歌曲 ID（NCM-{id}）。
 //! windows-future 的 IAsyncOperation 是真异步（Completed+waker），直接在 gpui 执行器上 await。
+//!
+//! 本模块另外收拢了原版的几处策略：时间轴策略选择/Apple Music 连续外推、快照稳定性闸门、
+//! 会话优先级、播放器识别/屏蔽、播放控制能力检查与本地封面候选。
 
 use std::future::IntoFuture;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession,
@@ -18,6 +22,8 @@ pub enum MediaCmd {
     Toggle,
     Next,
     Prev,
+    /// 相对当前进度的 seek（毫秒，可为负数）；仅新增，不改变旧三个变体的语义。
+    SeekRelative(i64),
 }
 
 /// 设置页来源优先级展示用：当前会话 AppId 快照（SettingsWindow 每 2s 刷新）
@@ -39,6 +45,7 @@ pub struct TrackSnapshot {
 
 impl TrackSnapshot {
     /// 插值后的当前进度（播放中按经过时间外推）。
+    /// 保留原行为；ui.rs 后续可改用 `TimelineStrategyRegistry::select` 的结果。
     pub fn effective_position_ms(&self) -> u64 {
         let mut pos = self.position_ms;
         if self.playing {
@@ -56,6 +63,16 @@ impl TrackSnapshot {
             Some(id) => format!("ncm:{id}"),
             None => format!("t:{}|{}", self.title, self.artist),
         }
+    }
+
+    /// 原版 BuildStableTrackIdentity：Trim + 大写，SongId/Duration 填充期保持稳定。
+    pub fn stable_identity(&self) -> String {
+        format!(
+            "{}|{}|{}",
+            identity_part(&self.source),
+            identity_part(&self.title),
+            identity_part(&self.artist)
+        )
     }
 }
 
@@ -76,10 +93,754 @@ pub struct SessionInfo {
     pub song_id: Option<u64>,
 }
 
+// ---------------------------------------------------------------------------
+// 播放器识别与会话优先级
+// ---------------------------------------------------------------------------
+
+/// 原版 NormalizeSource：把常见 AppUserModelId 折成内置来源名。
+pub fn normalize_source(source_app_user_model_id: &str) -> String {
+    if source_app_user_model_id.trim().is_empty() {
+        return String::new();
+    }
+    let lower = source_app_user_model_id.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "applemusic" | "appleinc.applemusicwin_nzyj5cx40ttqa!app" => return "AppleMusic".into(),
+        "sodamusic" | "汽水音乐" | "com.soda.music" => return "SodaMusic".into(),
+        "foobar2000" | "foobar2000.exe" => return "Foobar2000".into(),
+        _ => {}
+    }
+    if lower.contains("spotify") {
+        "Spotify".into()
+    } else if lower.contains("cloudmusic")
+        || lower.contains("netease")
+        || lower.contains("163music")
+        || lower.contains("music.163")
+        || lower.contains("wyy")
+    {
+        "Netease".into()
+    } else if lower.contains("qqmusic") {
+        "QQMusic".into()
+    } else if lower.contains("kugou") {
+        "Kugou".into()
+    } else if ["msedge", "microsoftedge", "chrome", "firefox", "opera", "brave", "arc", "vivaldi"]
+        .iter()
+        .any(|browser| lower.contains(browser))
+    {
+        "Browser".into()
+    } else {
+        source_app_user_model_id.trim().to_string()
+    }
+}
+
+/// 原版 IsBlockedSystemSource：系统外壳产生的伪媒体会话不能接管歌词。
+pub fn is_blocked_system_source(app_id: &str) -> bool {
+    let lower = app_id.to_ascii_lowercase();
+    ["explorer", "shellexperiencehost", "searchhost", "startmenuexperiencehost"]
+        .iter()
+        .any(|blocked| lower.contains(blocked))
+}
+
+/// 内置来源识别顺序（config.source_order 为空时的默认顺序）。
+pub const BUILT_IN_SOURCES: [&str; 8] = [
+    "QQMusic",
+    "Netease",
+    "Kugou",
+    "Spotify",
+    "AppleMusic",
+    "SodaMusic",
+    "Foobar2000",
+    "Browser",
+];
+
+/// 设置页来源列表展示名：取 `!` 之后的包名并去掉 .exe。
+pub fn player_display_name(app_id: &str) -> String {
+    let id = app_id.trim();
+    let tail = id.rsplit_once('!').map(|(_, tail)| tail).unwrap_or(id);
+    let name = Path::new(tail)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(tail);
+    let name = name.trim();
+    if name.is_empty() { id.to_string() } else { name.chars().take(80).collect() }
+}
+
+/// 选择会话用的最小输入（纯数据，便于单测与 ui 侧复用）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionCandidate {
+    pub app_id: String,
+    pub playing: bool,
+}
+
+/// 原版 SelectSession 的四级优先级：
+/// 已启用且播放中 > 通用播放中 > 已启用任意 > 通用；系统源一律屏蔽。
+/// `order` 为空时沿用默认的网易云优先顺序（原版行为）。
+pub fn choose_session_index(candidates: &[SessionCandidate], order: &[String]) -> Option<usize> {
+    fn rank(app_id: &str, order: &[String]) -> Option<usize> {
+        let lower = app_id.to_ascii_lowercase();
+        if order.is_empty() {
+            let source = normalize_source(app_id).to_ascii_lowercase();
+            Some(
+                BUILT_IN_SOURCES
+                    .iter()
+                    .position(|known| source == known.to_ascii_lowercase())
+                    .unwrap_or(BUILT_IN_SOURCES.len()),
+            )
+        } else {
+            let source = normalize_source(app_id).to_ascii_lowercase();
+            order.iter().position(|keyword| {
+                let keyword = keyword.trim().to_ascii_lowercase();
+                !keyword.is_empty() && (lower.contains(&keyword) || source.contains(&keyword))
+            })
+        }
+    }
+
+    fn generic(app_id: &str, order: &[String]) -> bool {
+        let source = normalize_source(app_id);
+        let known = BUILT_IN_SOURCES.iter().any(|k| k.eq_ignore_ascii_case(&source));
+        // 已知来源被配置列表排除时不再作为「通用」兜底。
+        !known || order.is_empty()
+    }
+
+    let usable = |candidate: &SessionCandidate| {
+        !candidate.app_id.trim().is_empty() && !is_blocked_system_source(&candidate.app_id)
+    };
+    let pick = |predicate: &dyn Fn(&SessionCandidate) -> bool| -> Option<usize> {
+        candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| usable(c) && predicate(c))
+            .min_by_key(|(i, c)| {
+                let r = rank(&c.app_id, order).unwrap_or(usize::MAX);
+                (r, *i)
+            })
+            .map(|(i, _)| i)
+    };
+
+    pick(&|c| rank(&c.app_id, order).is_some() && c.playing)
+        .or_else(|| pick(&|c| c.playing && generic(&c.app_id, order)))
+        .or_else(|| pick(&|c| rank(&c.app_id, order).is_some()))
+        .or_else(|| pick(&|c| generic(&c.app_id, order)))
+}
+
+// ---------------------------------------------------------------------------
+// 时间轴策略
+// ---------------------------------------------------------------------------
+
+/// 策略选择所需的一帧输入；`age_ms` 是 SMTC LastUpdatedTime 距今的毫秒数。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimelineInput {
+    pub source: String,
+    pub title: String,
+    pub artist: String,
+    pub raw_ms: u64,
+    pub playing: bool,
+    pub age_ms: u64,
+    pub duration_ms: Option<u64>,
+}
+
+impl TimelineInput {
+    pub fn new(source: &str, raw_ms: u64, age_ms: u64, duration_ms: Option<u64>) -> Self {
+        Self {
+            source: source.to_string(),
+            title: String::new(),
+            artist: String::new(),
+            raw_ms,
+            playing: false,
+            age_ms,
+            duration_ms,
+        }
+    }
+}
+
+pub trait TimelinePositionStrategy: Send {
+    fn name(&self) -> &'static str;
+    fn can_apply(&self, source: &str) -> bool;
+    fn extrapolate(&mut self, input: &TimelineInput) -> u64;
+    fn on_seek(&mut self, target_ms: u64) {
+        let _ = target_ms;
+    }
+    fn reset(&mut self) {}
+}
+
+fn clamp_position(pos: u64, duration_ms: Option<u64>) -> u64 {
+    match duration_ms {
+        Some(duration) if duration > 0 => pos.min(duration),
+        _ => pos,
+    }
+}
+
+fn extrapolate_position(raw_ms: u64, playing: bool, age_ms: u64) -> u64 {
+    raw_ms.saturating_add(if playing { age_ms } else { 0 })
+}
+
+/// 兜底策略：播放中按 LastUpdatedTime 龄外推，暂停时用原样位置。
+#[derive(Debug, Default)]
+pub struct DefaultExtrapolatedTimelinePositionStrategy;
+
+impl TimelinePositionStrategy for DefaultExtrapolatedTimelinePositionStrategy {
+    fn name(&self) -> &'static str { "DefaultExtrapolated" }
+    fn can_apply(&self, _source: &str) -> bool { true }
+    fn extrapolate(&mut self, input: &TimelineInput) -> u64 {
+        clamp_position(
+            extrapolate_position(input.raw_ms, input.playing, input.age_ms),
+            input.duration_ms,
+        )
+    }
+}
+
+/// Spotify / 网易云 / QQ 音乐 / 酷狗：同样使用锚点外推。
+#[derive(Debug, Default)]
+pub struct CommonExtrapolatedTimelinePositionStrategy;
+
+impl CommonExtrapolatedTimelinePositionStrategy {
+    pub fn can_apply_source(source: &str) -> bool {
+        let normalized = normalize_source(source).to_ascii_lowercase();
+        let lower = source.to_ascii_lowercase();
+        ["spotify", "netease", "cloudmusic", "163music", "music.163", "wyy", "qqmusic", "kugou"]
+            .iter()
+            .any(|k| lower.contains(k) || normalized.contains(k))
+    }
+}
+
+impl TimelinePositionStrategy for CommonExtrapolatedTimelinePositionStrategy {
+    fn name(&self) -> &'static str { "CommonExtrapolated" }
+    fn can_apply(&self, source: &str) -> bool { Self::can_apply_source(source) }
+    fn extrapolate(&mut self, input: &TimelineInput) -> u64 {
+        clamp_position(
+            extrapolate_position(input.raw_ms, input.playing, input.age_ms),
+            input.duration_ms,
+        )
+    }
+}
+
+/// Apple Music 的整秒粗粒度时间轴：维护连续本地时钟，靠多次不同的原始位置做速率校正。
+#[derive(Debug)]
+pub struct AppleMusicTimelinePositionStrategy {
+    identity: String,
+    sample_at: Instant,
+    position_ms: u64,
+    raw_ms: u64,
+    age_ms: u64,
+    playing: bool,
+    rate: f64,
+    drift_direction: i8,
+    drift_samples: u8,
+    seek_target: Option<u64>,
+    seek_at: Instant,
+}
+
+impl Default for AppleMusicTimelinePositionStrategy {
+    fn default() -> Self {
+        Self {
+            identity: String::new(),
+            sample_at: Instant::now(),
+            position_ms: 0,
+            raw_ms: 0,
+            age_ms: 0,
+            playing: false,
+            rate: 1.0,
+            drift_direction: 0,
+            drift_samples: 0,
+            seek_target: None,
+            seek_at: Instant::now(),
+        }
+    }
+}
+
+impl AppleMusicTimelinePositionStrategy {
+    const POSITION_RESOLUTION_MS: u64 = 1_000;
+    const SEEK_THRESHOLD_MS: i64 = 2_000;
+    const SEEK_CONFIRMATION: Duration = Duration::from_secs(2);
+
+    pub fn can_apply_source(source: &str) -> bool {
+        normalize_source(source).eq_ignore_ascii_case("AppleMusic") || source.trim().eq_ignore_ascii_case("AppleMusic")
+    }
+
+    fn reanchor(&mut self, input: &TimelineInput, now: Instant) -> u64 {
+        let age = if input.playing && input.age_ms <= Self::POSITION_RESOLUTION_MS {
+            input.age_ms
+        } else {
+            0
+        };
+        self.raw_ms = input.raw_ms;
+        self.age_ms = input.age_ms;
+        self.reset_correction();
+        self.commit(input.raw_ms.saturating_add(age), now, input.playing, input.duration_ms)
+    }
+
+    fn commit(&mut self, position: u64, now: Instant, playing: bool, duration: Option<u64>) -> u64 {
+        self.position_ms = clamp_position(position, duration);
+        self.sample_at = now;
+        self.playing = playing;
+        self.position_ms
+    }
+
+    fn update_correction(&mut self, error_ms: i64) {
+        let direction = if error_ms > Self::POSITION_RESOLUTION_MS as i64 {
+            1
+        } else if error_ms < -(Self::POSITION_RESOLUTION_MS as i64) {
+            -1
+        } else {
+            0
+        };
+        if direction == 0 {
+            self.reset_correction();
+            return;
+        }
+        if direction != self.drift_direction {
+            self.rate = 1.0;
+        }
+        self.drift_samples = if direction == self.drift_direction {
+            self.drift_samples.saturating_add(1)
+        } else {
+            1
+        };
+        self.drift_direction = direction;
+        if self.drift_samples >= 3 {
+            let error_s = error_ms as f64 / 1_000.0;
+            self.rate = (1.0 + (error_s - direction as f64) / 5.0).clamp(0.95, 1.05);
+        }
+    }
+
+    fn reset_correction(&mut self) {
+        self.rate = 1.0;
+        self.drift_direction = 0;
+        self.drift_samples = 0;
+    }
+}
+
+impl TimelinePositionStrategy for AppleMusicTimelinePositionStrategy {
+    fn name(&self) -> &'static str { "AppleMusicContinuous" }
+    fn can_apply(&self, source: &str) -> bool { Self::can_apply_source(source) }
+
+    fn extrapolate(&mut self, input: &TimelineInput) -> u64 {
+        let now = Instant::now();
+        let identity = format!("{}|{}|{}", input.source, input.title, input.artist);
+        if self.identity != identity {
+            self.reset();
+            self.identity = identity;
+            return self.reanchor(input, now);
+        }
+
+        let elapsed_ms = now.saturating_duration_since(self.sample_at).as_millis() as u64;
+        let projected = if self.playing && input.playing {
+            self.position_ms
+                .saturating_add((elapsed_ms as f64 * self.rate).round() as u64)
+        } else {
+            self.position_ms
+        };
+        let refreshed = input.age_ms.saturating_add(30) < self.age_ms
+            || (input.age_ms == 0 && self.age_ms > 1_000);
+
+        if let Some(target) = self.seek_target {
+            let error = (input.raw_ms as i64).saturating_sub(projected as i64);
+            if refreshed && error.unsigned_abs() <= Self::POSITION_RESOLUTION_MS {
+                self.seek_target = None;
+                self.raw_ms = input.raw_ms;
+                self.age_ms = input.age_ms;
+                return self.commit(projected, now, input.playing, input.duration_ms);
+            }
+            if now.saturating_duration_since(self.seek_at) >= Self::SEEK_CONFIRMATION {
+                self.seek_target = None;
+                return self.reanchor(input, now);
+            }
+            let position = if self.playing { projected } else { target };
+            return self.commit(position, now, self.playing && input.playing, input.duration_ms);
+        }
+
+        if !input.playing {
+            self.reset_correction();
+            if refreshed {
+                if input.raw_ms < self.raw_ms
+                    || (input.raw_ms as i64 - self.position_ms as i64).unsigned_abs()
+                        > Self::POSITION_RESOLUTION_MS
+                {
+                    self.position_ms = input.raw_ms;
+                }
+                self.raw_ms = input.raw_ms;
+                self.age_ms = input.age_ms;
+            }
+            return self.commit(self.position_ms, now, false, input.duration_ms);
+        }
+
+        if !self.playing {
+            if !refreshed {
+                return self.commit(self.position_ms, now, false, input.duration_ms);
+            }
+            if input.raw_ms < self.raw_ms
+                || (input.raw_ms as i64 - self.position_ms as i64).unsigned_abs()
+                    > Self::POSITION_RESOLUTION_MS
+            {
+                return self.reanchor(input, now);
+            }
+            self.raw_ms = input.raw_ms;
+            self.age_ms = input.age_ms;
+            return self.commit(self.position_ms, now, true, input.duration_ms);
+        }
+
+        if refreshed {
+            if input.raw_ms != self.raw_ms {
+                let error = (input.raw_ms as i64).saturating_sub(projected as i64);
+                if input.raw_ms < self.raw_ms || error > Self::SEEK_THRESHOLD_MS {
+                    return self.reanchor(input, now);
+                }
+                self.update_correction(error);
+                self.raw_ms = input.raw_ms;
+            }
+            self.age_ms = input.age_ms;
+        }
+        self.commit(projected, now, true, input.duration_ms)
+    }
+
+    fn on_seek(&mut self, target_ms: u64) {
+        let now = Instant::now();
+        self.seek_target = Some(target_ms);
+        self.seek_at = now;
+        self.reset_correction();
+        self.position_ms = target_ms;
+        self.sample_at = now;
+    }
+
+    fn reset(&mut self) {
+        self.identity.clear();
+        self.seek_target = None;
+        self.playing = false;
+        self.reset_correction();
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimelineStrategyKind {
+    Default,
+    Common,
+    AppleMusic,
+}
+
+/// 策略枚举：同一套 trait 接口，Apple 变体内部持有连续时钟与速率校正状态。
+pub enum TimelineStrategy {
+    Default(DefaultExtrapolatedTimelinePositionStrategy),
+    Common(CommonExtrapolatedTimelinePositionStrategy),
+    AppleMusic(AppleMusicTimelinePositionStrategy),
+}
+
+impl Default for TimelineStrategy {
+    fn default() -> Self { Self::Default(DefaultExtrapolatedTimelinePositionStrategy) }
+}
+
+impl TimelineStrategy {
+    pub fn kind(&self) -> TimelineStrategyKind {
+        match self {
+            Self::Default(_) => TimelineStrategyKind::Default,
+            Self::Common(_) => TimelineStrategyKind::Common,
+            Self::AppleMusic(_) => TimelineStrategyKind::AppleMusic,
+        }
+    }
+}
+
+impl TimelinePositionStrategy for TimelineStrategy {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Default(s) => s.name(),
+            Self::Common(s) => s.name(),
+            Self::AppleMusic(s) => s.name(),
+        }
+    }
+    fn can_apply(&self, source: &str) -> bool {
+        match self {
+            Self::Default(s) => s.can_apply(source),
+            Self::Common(s) => s.can_apply(source),
+            Self::AppleMusic(s) => s.can_apply(source),
+        }
+    }
+    fn extrapolate(&mut self, input: &TimelineInput) -> u64 {
+        match self {
+            Self::Default(s) => s.extrapolate(input),
+            Self::Common(s) => s.extrapolate(input),
+            Self::AppleMusic(s) => s.extrapolate(input),
+        }
+    }
+    fn on_seek(&mut self, target_ms: u64) {
+        match self {
+            Self::Default(s) => s.on_seek(target_ms),
+            Self::Common(s) => s.on_seek(target_ms),
+            Self::AppleMusic(s) => s.on_seek(target_ms),
+        }
+    }
+    fn reset(&mut self) {
+        match self {
+            Self::Default(s) => s.reset(),
+            Self::Common(s) => s.reset(),
+            Self::AppleMusic(s) => s.reset(),
+        }
+    }
+}
+
+/// ui.rs 后续接入点：按来源（以及明显异常的时间轴）选策略。
+pub fn strategy_for(source: &str, raw_ms: u64, age_ms: u64, duration: Option<u64>) -> TimelineStrategy {
+    let _ = (raw_ms, age_ms);
+    // 原始位置明显超出总时长时，时间轴不可信，退回兜底外推。
+    if duration.is_some_and(|total| total > 0 && raw_ms > total.saturating_add(1_000)) {
+        return TimelineStrategy::default();
+    }
+    if AppleMusicTimelinePositionStrategy::can_apply_source(source) {
+        TimelineStrategy::AppleMusic(AppleMusicTimelinePositionStrategy::default())
+    } else if CommonExtrapolatedTimelinePositionStrategy::can_apply_source(source) {
+        TimelineStrategy::Common(CommonExtrapolatedTimelinePositionStrategy::default())
+    } else {
+        TimelineStrategy::default()
+    }
+}
+
+struct RegistryState {
+    strategy: TimelineStrategy,
+    last_identity: String,
+    last_position: Option<u64>,
+    last_age_ms: u64,
+    was_playing: bool,
+}
+
+impl Default for RegistryState {
+    fn default() -> Self {
+        Self {
+            strategy: TimelineStrategy::default(),
+            last_identity: String::new(),
+            last_position: None,
+            last_age_ms: 0,
+            was_playing: false,
+        }
+    }
+}
+
+/// 有状态选择器：跨轮询保持同一策略实例（Apple 的速率校正依赖历史样本）。
+#[derive(Default)]
+pub struct TimelineStrategyRegistry {
+    state: Mutex<RegistryState>,
+}
+
+impl TimelineStrategyRegistry {
+    pub fn new() -> Self { Self::default() }
+
+    pub fn select(&self, input: &TimelineInput) -> u64 {
+        let mut state = self.state.lock().unwrap();
+        if !state.strategy.can_apply(&input.source) {
+            state.strategy.reset();
+            state.strategy = strategy_for(
+                &input.source,
+                input.raw_ms,
+                input.age_ms,
+                input.duration_ms,
+            );
+        }
+        let selected = state.strategy.extrapolate(input);
+        let identity = format!("{}|{}|{}", input.source, input.title, input.artist);
+        let position = match state.last_position {
+            None => selected,
+            Some(_last) if identity != state.last_identity => selected,
+            Some(last) => {
+                // 暂停时旧时间轴重复上报的前跳不能让扫描条倒退/跳动。
+                if !input.playing && input.age_ms >= state.last_age_ms {
+                    let advance = selected.saturating_sub(last);
+                    if advance <= 1_000 { last } else { selected }
+                } else if input.playing && !state.was_playing
+                    && input.age_ms >= state.last_age_ms
+                {
+                    last
+                } else {
+                    selected
+                }
+            }
+        };
+        state.last_identity = identity;
+        state.last_position = Some(position);
+        state.last_age_ms = input.age_ms;
+        state.was_playing = input.playing;
+        position
+    }
+
+    pub fn notify_seek(&self, target_ms: u64) {
+        let mut state = self.state.lock().unwrap();
+        state.strategy.on_seek(target_ms);
+        state.last_position = Some(target_ms);
+    }
+
+    pub fn reset(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.strategy.reset();
+        state.last_position = None;
+        state.last_identity.clear();
+        state.was_playing = false;
+    }
+
+    pub fn strategy_name(&self) -> &'static str {
+        self.state.lock().unwrap().strategy.name()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 快照稳定性闸门（纯函数）
+// ---------------------------------------------------------------------------
+
+pub const WEAK_HOLD_MS: u64 = 750;
+pub const MAX_WEAK_HOLD_MS: u64 = 1_500;
+
+fn identity_part(value: &str) -> String {
+    value.trim().to_uppercase()
+}
+
+fn normalize_general(value: &str) -> String {
+    value.split_whitespace().collect::<Vec<_>>().join(" ").to_uppercase()
+}
+
+fn normalize_artist(value: &str) -> String {
+    let mut out = String::new();
+    let mut pending_space = false;
+    for ch in value.trim().chars() {
+        if ch.is_whitespace() {
+            pending_space = true;
+        } else if [';', '/', ',', '、', '&'].contains(&ch) {
+            while out.ends_with(' ') { out.pop(); }
+            out.push(ch);
+            pending_space = false;
+        } else {
+            if pending_space && !out.is_empty() && !out.ends_with([';', '/', ',', '、', '&']) {
+                out.push(' ');
+            }
+            out.push(ch.to_ascii_uppercase());
+            pending_space = false;
+        }
+    }
+    out.trim().to_string()
+}
+
+fn split_artists(normalized: &str) -> Vec<&str> {
+    normalized
+        .split([';', '/', ',', '、', '&'])
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+/// 只在「同一个歌手、同一首歌的歌手元数据轻微波动」时返回 true。
+pub fn is_weak_artist_change(previous: &str, candidate: &str) -> bool {
+    let current_artist = normalize_artist(previous);
+    let new_artist = normalize_artist(candidate);
+    if current_artist == new_artist {
+        // 分隔符周围空白变化只改了展示格式（稳定身份仍不同），属于弱变更。
+        return identity_part(previous) != identity_part(candidate);
+    }
+    if current_artist.is_empty() {
+        return false;
+    }
+    if new_artist.is_empty() || new_artist == "UNKNOWN ARTIST" {
+        return current_artist != "UNKNOWN ARTIST";
+    }
+    let current_parts = split_artists(&current_artist);
+    let new_parts = split_artists(&new_artist);
+    if new_parts.is_empty() || new_parts.len() >= current_parts.len() {
+        return false;
+    }
+    new_parts.iter().all(|part| current_parts.contains(part))
+}
+
+/// 纯函数版稳定性闸门：弱元数据变更 hold 750ms（最多 1500ms），强变更立即放行。
+/// `prev` 是上一次已发布的快照；`next.observed_at` 作为弱变更首次被观察到的时刻。
+pub fn should_publish(prev: Option<&TrackSnapshot>, next: &TrackSnapshot, now: Instant) -> bool {
+    let Some(prev) = prev else { return true };
+    // 无播放/空标题直接放行，清掉待定身份。
+    if next.title.trim().is_empty() {
+        return true;
+    }
+    if normalize_general(&prev.source) != normalize_general(&next.source)
+        || normalize_general(&prev.title) != normalize_general(&next.title)
+    {
+        return true;
+    }
+    if let (Some(old), Some(new)) = (prev.song_id, next.song_id) {
+        if old != new { return true; }
+    }
+    // 身份恢复（格式化波动消失）也立即放行。
+    if prev.stable_identity() == next.stable_identity() {
+        return true;
+    }
+    if !is_weak_artist_change(&prev.artist, &next.artist) {
+        return true;
+    }
+
+    let started_at = prev
+        .observed_at
+        .max(next.observed_at.min(now));
+    let quiet_deadline = started_at + Duration::from_millis(WEAK_HOLD_MS);
+    let maximum_deadline = prev.observed_at + Duration::from_millis(MAX_WEAK_HOLD_MS);
+    now >= quiet_deadline.min(maximum_deadline)
+}
+
+// ---------------------------------------------------------------------------
+// 本地封面候选（只列路径，不解码）
+// ---------------------------------------------------------------------------
+
+/// 按原版 LocalMediaCoverProvider 的文件名习惯列出候选封面：歌曲名、`歌手 - 歌曲名`
+/// 与 `cover/folder/front/album` 边车文件，扩展名 jpg/jpeg/png/webp。
+/// `dir=None` 时只读 config.local_lyrics_dir（无配置则 %USERPROFILE%\Documents\TaskbarLyrics）。
+pub fn local_cover_candidates(title: &str, artist: &str, dir: Option<&str>) -> Vec<PathBuf> {
+    if title.trim().is_empty() || title.trim().eq_ignore_ascii_case("Unknown Title") {
+        return Vec::new();
+    }
+    let base = match dir {
+        Some(dir) => PathBuf::from(dir),
+        None => crate::config::peek(|c| c.local_lyrics_dir.clone())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                std::env::var("USERPROFILE")
+                    .map(|home| PathBuf::from(home).join("Documents").join("TaskbarLyrics"))
+                    .unwrap_or_else(|_| std::env::temp_dir())
+            }),
+    };
+    if base.as_os_str().is_empty() {
+        return Vec::new();
+    }
+
+    fn safe_stem(value: &str) -> String {
+        value
+            .trim()
+            .chars()
+            .map(|ch| if ['\\', '/', ':', '*', '?', '"', '<', '>', '|'].contains(&ch) { '_' } else { ch })
+            .collect()
+    }
+
+    let title_stem = safe_stem(title);
+    let mut stems = vec![
+        title_stem.clone(),
+        format!("{} - {}", safe_stem(artist), title_stem),
+        format!("[{}] {}", safe_stem(artist), title_stem),
+        format!("{} - {}", title_stem, safe_stem(artist)),
+    ];
+    stems.extend(["cover", "folder", "front", "album"].map(str::to_string));
+
+    let mut out = Vec::new();
+    for stem in stems {
+        if stem.trim().is_empty() {
+            continue;
+        }
+        for ext in ["jpg", "jpeg", "png", "webp"] {
+            let path = base.join(format!("{stem}.{ext}"));
+            if path.is_file() && !out.contains(&path) {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// SMTC 会话
+// ---------------------------------------------------------------------------
+
 pub struct Smtc {
     manager: GlobalSystemMediaTransportControlsSessionManager,
     /// 最近一次识别到的会话（用于发送播放控制命令）。
     current: Mutex<Option<GlobalSystemMediaTransportControlsSession>>,
+    /// 跨轮询保持 Apple Music 策略状态。
+    timeline: TimelineStrategyRegistry,
 }
 
 impl Smtc {
@@ -89,6 +850,7 @@ impl Smtc {
         Ok(Self {
             manager,
             current: Mutex::new(None),
+            timeline: TimelineStrategyRegistry::new(),
         })
     }
 
@@ -125,20 +887,7 @@ impl Smtc {
                 Err(_) => continue,
             };
             let raw_position_ms = (timeline.Position().map(|p| p.Duration).unwrap_or(0) / 10_000).max(0) as u64;
-            let now_ticks = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-                / 100
-                + 116_444_736_000_000_000;
-            let age_ms = timeline
-                .LastUpdatedTime()
-                .ok()
-                .map(|updated| {
-                    now_ticks.saturating_sub(updated.UniversalTime.max(0) as u128) / 10_000
-                })
-                .unwrap_or(0)
-                .min(u64::MAX as u128) as u64;
+            let age_ms = timeline_age_ms(&timeline);
             let duration_ms = (timeline.EndTime().map(|e| e.Duration).unwrap_or(0) > 0)
                 .then(|| (timeline.EndTime().map(|e| e.Duration).unwrap_or(0) / 10_000).max(0) as u64);
             let mut song_id = None;
@@ -165,56 +914,73 @@ impl Smtc {
         out
     }
 
-    /// 轮询一次。按配置的来源顺序挑会话（空 = 网易云优先）；无匹配退回第一个可读会话。
-    /// 选中的会话会保存下来供 send_command 使用。
+    /// 轮询一次。四级优先级挑选会话（只读取 config.source_order）；
+    /// 无匹配时退回第一个可用的非系统会话。选中会话保存供 send_command 使用。
     pub async fn poll(&self) -> Option<TrackSnapshot> {
         let order = crate::config::peek(|c| c.source_order.clone());
         let sessions = self.manager.GetSessions().ok()?;
         let count = sessions.Size().unwrap_or(0);
-
-        // 先按优先级挑会话（order 空 = 默认网易云优先）
-        let mut chosen: Option<GlobalSystemMediaTransportControlsSession> = None;
-        let mut fallback: Option<GlobalSystemMediaTransportControlsSession> = None;
-        'outer: for keyword in order.iter().chain(std::iter::once(&"cloudmusic".to_string())) {
-            let kw = keyword.to_ascii_lowercase();
-            for i in 0..count {
-                let Ok(session) = sessions.GetAt(i) else { continue };
-                let source = session
-                    .SourceAppUserModelId()
-                    .map(|h| h.to_string())
-                    .unwrap_or_default();
-                if source.to_ascii_lowercase().contains(&kw) {
-                    chosen = Some(session);
-                    break 'outer;
-                }
+        let mut candidates = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let Ok(session) = sessions.GetAt(i) else { continue };
+            let app_id = session
+                .SourceAppUserModelId()
+                .map(|h| h.to_string())
+                .unwrap_or_default();
+            if is_blocked_system_source(&app_id) {
+                continue;
             }
+            let playing = session
+                .GetPlaybackInfo()
+                .ok()
+                .and_then(|info| info.PlaybackStatus().ok())
+                .is_some_and(|status| {
+                    matches!(status, GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
+                });
+            candidates.push((session, SessionCandidate { app_id, playing }));
         }
-        let session = match chosen {
-            Some(s) => s,
-            None => {
-                for i in 0..count {
-                    if let Ok(session) = sessions.GetAt(i) {
-                        fallback = Some(session);
-                        break;
-                    }
-                }
-                fallback?
-            }
-        };
+        let index = choose_session_index(
+            &candidates.iter().map(|(_, c)| c.clone()).collect::<Vec<_>>(),
+            &order,
+        )?;
+        let (session, candidate) = &candidates[index];
         *self.current.lock().unwrap() = Some(session.clone());
-        let source = session
-            .SourceAppUserModelId()
-            .map(|h| h.to_string())
-            .unwrap_or_default();
-        read_session(&session, source).await
+        read_session(session, candidate.app_id.clone(), &self.timeline).await
     }
 
-    /// 进度条跳转（SMTC 位置以 100ns 为单位）。
+    /// 当前会话是否允许 seek（windows-rs 0.61: PlaybackInfo.Controls.IsPlaybackPositionEnabled）。
+    pub fn seek_supported(&self) -> bool {
+        let Some(session) = self.current.lock().unwrap().clone() else { return false };
+        let Ok(info) = session.GetPlaybackInfo() else { return false };
+        let Ok(controls) = info.Controls() else { return false };
+        controls.IsPlaybackPositionEnabled().unwrap_or(false)
+    }
+
+    /// 进度条跳转（SMTC 位置以 100ns 为单位）；clamp 到时间轴的 [start,end]。
     pub async fn change_position(&self, pos_ms: u64) {
-        let session = self.current.lock().unwrap().clone();
-        let Some(session) = session else { return };
-        if let Ok(op) = session.TryChangePlaybackPositionAsync((pos_ms * 10_000) as i64) {
-            let _ = op.into_future().await;
+        let Some(session) = self.current.lock().unwrap().clone() else { return };
+        if !self.seek_supported() {
+            return;
+        }
+        let timeline = session.GetTimelineProperties().ok();
+        let start_ms = timeline
+            .as_ref()
+            .and_then(|t| t.StartTime().ok())
+            .map(|s| (s.Duration / 10_000).max(0) as u64)
+            .unwrap_or(0);
+        let end_ms = timeline
+            .as_ref()
+            .and_then(|t| t.EndTime().ok())
+            .filter(|e| e.Duration > 0)
+            .map(|e| (e.Duration / 10_000).max(0) as u64);
+        let target_ms = match end_ms {
+            Some(end) if end >= start_ms => pos_ms.clamp(start_ms, end),
+            _ => pos_ms.max(start_ms),
+        };
+        if let Ok(op) = session.TryChangePlaybackPositionAsync((target_ms * 10_000) as i64) {
+            if op.into_future().await.unwrap_or(false) {
+                self.timeline.notify_seek(target_ms);
+            }
         }
     }
 
@@ -225,6 +991,38 @@ impl Smtc {
             MediaCmd::Toggle => session.TryTogglePlayPauseAsync(),
             MediaCmd::Next => session.TrySkipNextAsync(),
             MediaCmd::Prev => session.TrySkipPreviousAsync(),
+            MediaCmd::SeekRelative(delta_ms) => {
+                if !self.seek_supported() {
+                    return;
+                }
+                let Ok(timeline) = session.GetTimelineProperties() else { return };
+                let raw = timeline.Position().map(|p| (p.Duration / 10_000).max(0) as u64).unwrap_or(0);
+                let age = timeline_age_ms(&timeline);
+                let playing = session
+                    .GetPlaybackInfo()
+                    .ok()
+                    .and_then(|info| info.PlaybackStatus().ok())
+                    .is_some_and(|s| {
+                        matches!(s, GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
+                    });
+                let current = extrapolate_position(raw, playing, age) as i64;
+                let target = (current.saturating_add(delta_ms)).max(0) as u64;
+                let end = timeline
+                    .EndTime()
+                    .ok()
+                    .filter(|e| e.Duration > 0)
+                    .map(|e| (e.Duration / 10_000).max(0) as u64);
+                let target = match end {
+                    Some(end) => target.min(end),
+                    None => target,
+                };
+                if let Ok(op) = session.TryChangePlaybackPositionAsync((target * 10_000) as i64) {
+                    if op.into_future().await.unwrap_or(false) {
+                        self.timeline.notify_seek(target);
+                    }
+                }
+                return;
+            }
         };
         if let Ok(op) = op {
             let _ = op.into_future().await;
@@ -232,9 +1030,26 @@ impl Smtc {
     }
 }
 
+/// LastUpdatedTime 是 FILETIME 的 100ns 滴答；用系统时间算龄并夹到非负。
+fn timeline_age_ms(timeline: &windows::Media::Control::GlobalSystemMediaTransportControlsSessionTimelineProperties) -> u64 {
+    let now_ticks = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() / 100 + 116_444_736_000_000_000;
+    timeline
+        .LastUpdatedTime()
+        .ok()
+        .map(|updated| {
+            now_ticks.saturating_sub(updated.UniversalTime.max(0) as u128) / 10_000
+        })
+        .unwrap_or(0)
+        .min(u64::MAX as u128) as u64
+}
+
 async fn read_session(
     session: &GlobalSystemMediaTransportControlsSession,
     source: String,
+    timeline: &TimelineStrategyRegistry,
 ) -> Option<TrackSnapshot> {
     let op = session.TryGetMediaPropertiesAsync().ok()?;
     let props = op.into_future().await.ok()?;
@@ -261,21 +1076,29 @@ async fn read_session(
         GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing
     );
 
-    let timeline = session.GetTimelineProperties().ok()?;
-    let raw_position_ms = (timeline.Position().ok()?.Duration / 10_000).max(0) as u64;
+    let timeline_props = session.GetTimelineProperties().ok()?;
+    let raw_position_ms = (timeline_props.Position().ok()?.Duration / 10_000).max(0) as u64;
     // Position belongs to LastUpdatedTime, not to this poll. Re-anchoring an old
     // whole-second position at every 300ms poll makes the scan run backwards.
     let observed_at = Instant::now();
-    let now_ticks = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos() / 100 + 116_444_736_000_000_000;
-    let age_ms = timeline.LastUpdatedTime().ok().map(|updated| {
-        now_ticks.saturating_sub(updated.UniversalTime.max(0) as u128) / 10_000
-    }).unwrap_or(0).min(u64::MAX as u128) as u64;
-    let position_ms = extrapolate_position(raw_position_ms, playing, age_ms);
-    let end = timeline.EndTime().ok()?.Duration;
+    let age_ms = timeline_age_ms(&timeline_props);
+    let end = timeline_props.EndTime().ok()?.Duration;
     let duration_ms = (end > 0).then(|| (end / 10_000).max(0) as u64);
+    let position_ms = if duration_ms.is_none() {
+        // 无总时长时保留旧行为（时间轴本身不应被策略改变）。
+        extrapolate_position(raw_position_ms, playing, age_ms)
+    } else {
+        let input = TimelineInput {
+            source: source.clone(),
+            title: title.clone(),
+            artist: artist.clone(),
+            raw_ms: raw_position_ms,
+            playing,
+            age_ms,
+            duration_ms,
+        };
+        timeline.select(&input)
+    };
 
     let thumb = props.Thumbnail().ok();
 
@@ -292,13 +1115,23 @@ async fn read_session(
     })
 }
 
-fn extrapolate_position(raw_ms: u64, playing: bool, age_ms: u64) -> u64 {
-    raw_ms.saturating_add(if playing { age_ms } else { 0 })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn snapshot(artist: &str, observed_at: Instant) -> TrackSnapshot {
+        TrackSnapshot {
+            title: "Beautiful Times".into(),
+            artist: artist.into(),
+            song_id: None,
+            playing: true,
+            position_ms: 10_000,
+            duration_ms: Some(180_000),
+            source: "Netease".into(),
+            thumb: None,
+            observed_at,
+        }
+    }
 
     #[test]
     fn repeated_timeline_samples_do_not_rewind_the_scan() {
@@ -313,5 +1146,173 @@ mod tests {
     fn pause_and_seek_use_the_reported_position() {
         assert_eq!(extrapolate_position(10_000, false, 9_000), 10_000);
         assert_eq!(extrapolate_position(2_000, true, 20), 2_020);
+    }
+
+    #[test]
+    fn strategy_selection_matches_source_identity() {
+        assert_eq!(
+            strategy_for("cloudmusic", 1_000, 20, Some(60_000)).kind(),
+            TimelineStrategyKind::Common
+        );
+        assert_eq!(
+            strategy_for("AppleInc.AppleMusicWin_nzyj5cx40ttqa!app", 1_000, 20, Some(60_000)).kind(),
+            TimelineStrategyKind::AppleMusic
+        );
+        assert_eq!(
+            strategy_for("unknown-player", 1_000, 20, Some(60_000)).kind(),
+            TimelineStrategyKind::Default
+        );
+        // 明显越界的时间轴退回兜底策略。
+        assert_eq!(
+            strategy_for("cloudmusic", 90_000, 20, Some(60_000)).kind(),
+            TimelineStrategyKind::Default
+        );
+    }
+
+    #[test]
+    fn default_and_common_strategies_extrapolate_and_clamp() {
+        let mut strategy = strategy_for("cloudmusic", 11_900, 200, Some(12_000));
+        let input = TimelineInput {
+            playing: true,
+            ..TimelineInput::new("cloudmusic", 11_900, 200, Some(12_000))
+        };
+        assert_eq!(strategy.extrapolate(&input), 12_000);
+        let paused = TimelineInput { playing: false, age_ms: 9_000, ..input };
+        assert_eq!(strategy.extrapolate(&paused), 11_900);
+    }
+
+    #[test]
+    fn apple_strategy_reanchors_then_slews_with_distinct_samples() {
+        let mut apple = AppleMusicTimelinePositionStrategy::default();
+        let mut input = TimelineInput::new("AppleMusic", 42_000, 100, Some(180_000));
+        input.title = "Song".into();
+        input.artist = "Artist".into();
+        input.playing = true;
+        assert_eq!(apple.extrapolate(&input), 42_100);
+
+        // 两帧相同的整秒位置只推进本地时钟，不重新锚定。
+        apple.sample_at = Instant::now() - Duration::from_millis(500);
+        assert_eq!(apple.extrapolate(&input), 42_600);
+
+        // 连续三次同向且超过整秒量化误差的偏差后启用速率校正（rate > 1）。
+        for _ in 0..3 {
+            apple.update_correction(1_100);
+        }
+        assert!(apple.rate > 1.0 && apple.rate <= 1.05, "rate={}", apple.rate);
+
+        // 大幅前跳重新锚定，不用旧时钟反向追赶。
+        input.raw_ms = 90_000;
+        input.age_ms = 10;
+        assert_eq!(apple.extrapolate(&input), 90_010);
+
+        apple.on_seek(30_000);
+        assert_eq!(apple.seek_target, Some(30_000));
+        apple.reset();
+        assert_eq!(apple.seek_target, None);
+    }
+
+    #[test]
+    fn first_snapshot_and_stable_identity_are_published() {
+        let now = Instant::now();
+        let prev = snapshot("Owl City / Lindsey Stirling", now - Duration::from_millis(500));
+        assert!(should_publish(None, &prev, now));
+        let same = snapshot("Owl City / Lindsey Stirling", now);
+        assert!(should_publish(Some(&prev), &same, now));
+    }
+
+    #[test]
+    fn weak_artist_change_is_held_then_published_after_quiet_period() {
+        let now = Instant::now();
+        let prev = snapshot("Owl City / Lindsey Stirling", now - Duration::from_millis(900));
+        let degraded = snapshot("Owl City", now - Duration::from_millis(60));
+        assert!(!should_publish(Some(&prev), &degraded, now));
+        let late = snapshot("Owl City", now - Duration::from_millis(760));
+        assert!(should_publish(Some(&prev), &late, now));
+    }
+
+    #[test]
+    fn maximum_hold_caps_repeated_weak_candidates() {
+        let now = Instant::now();
+        let prev = snapshot("Owl City / Lindsey Stirling / Carly Rae", now - Duration::from_millis(1_600));
+        let latest = snapshot("Owl City", now - Duration::from_millis(50));
+        assert!(should_publish(Some(&prev), &latest, now));
+        assert!(is_weak_artist_change("Owl City / Lindsey Stirling", "Owl City/Lindsey Stirling"));
+        assert!(is_weak_artist_change("Owl City / Lindsey Stirling", "Unknown Artist"));
+    }
+
+    #[test]
+    fn strong_metadata_changes_are_published_immediately() {
+        let now = Instant::now();
+        let mut prev = snapshot("Owl City / Lindsey Stirling", now - Duration::from_millis(60));
+        let mut next = snapshot("Owl City", now);
+        next.title = "Other Title".into();
+        assert!(should_publish(Some(&prev), &next, now));
+
+        next = snapshot("Different Artist", now);
+        assert!(should_publish(Some(&prev), &next, now));
+
+        prev.song_id = Some(11);
+        next = snapshot("Owl City", now);
+        next.song_id = Some(22);
+        assert!(should_publish(Some(&prev), &next, now));
+
+        next.title.clear();
+        assert!(should_publish(Some(&prev), &next, now));
+    }
+
+    #[test]
+    fn session_priority_prefers_enabled_playing_then_generic() {
+        let order = vec!["qqmusic".to_string()];
+        let sessions = vec![
+            SessionCandidate { app_id: "cloudmusic.exe".into(), playing: true },
+            SessionCandidate { app_id: "QQMusic".into(), playing: false },
+            SessionCandidate { app_id: "unknown-player".into(), playing: true },
+        ];
+        // 通用播放中排在已启用但未播放之前。
+        assert_eq!(choose_session_index(&sessions, &order), Some(2));
+
+        let enabled_playing = vec![
+            SessionCandidate { app_id: "cloudmusic.exe".into(), playing: true },
+            SessionCandidate { app_id: "QQMusic".into(), playing: true },
+        ];
+        assert_eq!(choose_session_index(&enabled_playing, &order), Some(1));
+    }
+
+    #[test]
+    fn blocked_system_sources_are_never_selected() {
+        let sessions = vec![
+            SessionCandidate { app_id: "explorer.exe".into(), playing: true },
+            SessionCandidate { app_id: "ShellExperienceHost".into(), playing: true },
+        ];
+        assert_eq!(choose_session_index(&sessions, &[]), None);
+        assert!(is_blocked_system_source("SearchHost"));
+        assert!(!is_blocked_system_source("cloudmusic"));
+    }
+
+    #[test]
+    fn default_order_prefers_netease_and_display_name_strips_exe() {
+        let sessions = vec![
+            SessionCandidate { app_id: "spotify".into(), playing: true },
+            SessionCandidate { app_id: "cloudmusic".into(), playing: true },
+        ];
+        assert_eq!(choose_session_index(&sessions, &[]), Some(1));
+        assert_eq!(player_display_name("app!cloudmusic.exe"), "cloudmusic");
+        assert_eq!(normalize_source("NeteaseCloudMusic"), "Netease");
+    }
+
+    #[test]
+    fn local_cover_candidates_use_expected_names_and_extensions() {
+        let dir = std::env::temp_dir().join(format!("tlr-cover-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        for name in ["cover.png", "Owl City - Beautiful Times.jpg", "Beautiful Times.webp"] {
+            let _ = std::fs::write(dir.join(name), b"fake");
+        }
+        let found = local_cover_candidates("Beautiful Times", "Owl City", Some(dir.to_str().unwrap()));
+        let names: Vec<_> = found.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(
+            names,
+            ["Beautiful Times.webp", "Owl City - Beautiful Times.jpg", "cover.png"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
