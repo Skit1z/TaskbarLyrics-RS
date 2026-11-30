@@ -60,18 +60,11 @@ fn parse_hex_color(s: &str) -> Option<u32> {
 }
 
 fn palette(light: bool) -> Palette {
-    if light {
-        Palette {
-            unsung: 0x6E6E6E,
-            sung: 0xC4302B,
-            dim: 0x6E6E6E,
-        }
-    } else {
-        Palette {
-            unsung: 0x9A9A9A,
-            sung: 0xEC4141,
-            dim: 0x9A9A9A,
-        }
+    // 原版：当前/已唱部分为白色，未唱与副行为灰色；深浅主题只调灰阶。
+    Palette {
+        unsung: if light { 0x6E6E6E } else { 0x9A9A9A },
+        sung: 0xFFFFFF,
+        dim: if light { 0x6E6E6E } else { 0x9A9A9A },
     }
 }
 
@@ -552,6 +545,12 @@ impl LyricOverlay {
 
     fn ui_tick(&mut self, cx: &mut Context<Self>) {
         self.tick = self.tick.wrapping_add(1);
+
+        // 面板打开时点击外部关闭；无论面板是否打开都要轮询按键沿，避免状态滞后。
+        let outside_click = overlay::outside_click(crate::PANEL_TITLE, crate::OVERLAY_TITLE);
+        if self.panel_open && outside_click {
+            self.close_panel(cx);
+        }
 
         // 任务栏/显示器变化：失效位置缓存，下一行强制重新定位。
         let gen = overlay::taskbar_generation();

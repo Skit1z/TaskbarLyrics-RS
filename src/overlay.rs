@@ -3,7 +3,7 @@
 //! EnumWindows 按 PID+标题过滤找到。歌词窗口覆盖任务栏左侧、置顶、可交互但不抢焦点；
 //! 全程物理像素，不受 DPI 缩放影响（手册 6.1 模式）。
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, Once};
 
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
@@ -14,9 +14,10 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, EnumWindows, EnumChildWindows, FindWindowExW, FindWindowW,
-    GetAncestor, GetClassNameW, GetClientRect, GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindow,
+    GetAncestor, GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindow,
     GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
     KillTimer, LoadCursorW, PostMessageW, RegisterClassExW, RegisterWindowMessageW, SetParent, SetTimer,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage, WNDCLASSEXW, GA_ROOTOWNER,
@@ -275,6 +276,28 @@ pub fn window_rect(title: &str) -> Option<(i32, i32, i32, i32)> {
         return None;
     }
     Some((rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top))
+}
+
+/// 检测“刚按下左键且落在面板与歌词窗口之外”。50ms tick 轮询即可，
+/// 不需要全局低级鼠标钩子；覆盖封面与面板自身，避免打开/操作面板时误关。
+static LAST_LBUTTON: AtomicBool = AtomicBool::new(false);
+
+pub fn outside_click(panel_title: &str, overlay_title: &str) -> bool {
+    let down = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0;
+    let previous = LAST_LBUTTON.swap(down, Ordering::SeqCst);
+    if !down || previous {
+        return false;
+    }
+    let mut cursor = POINT::default();
+    if unsafe { GetCursorPos(&mut cursor) }.is_err() {
+        return false;
+    }
+    let inside = |title: &str| {
+        window_rect(title).is_some_and(|(x, y, w, h)| {
+            cursor.x >= x && cursor.x < x + w && cursor.y >= y && cursor.y < y + h
+        })
+    };
+    !inside(panel_title) && !inside(overlay_title)
 }
 
 /// 关闭（隐藏）窗口样式：去 DWM 边框/圆角 + 不抢焦点 + 剥离非客户区。
