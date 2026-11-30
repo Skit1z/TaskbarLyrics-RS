@@ -65,6 +65,92 @@ pub fn notify_info(title: &str, message: &str) {
     notify(title, message, CMD_NONE);
 }
 
+/// 托盘图标的稳定身份：菜单由 tray-icon 创建，气泡由我们用同一 GUID
+/// 调 `Shell_NotifyIconW(NIM_MODIFY)`，两者指向同一个系统托盘图标。
+const TRAY_GUID: u128 = 0x9E4B_8C6F_1D2A_4E7B_8C0D_3E5F_6071_8293;
+
+fn copy_wide(dst: &mut [u16], text: &str) {
+    let units: Vec<u16> = text.encode_utf16().take(dst.len().saturating_sub(1)).collect();
+    dst[..units.len()].copy_from_slice(&units);
+}
+
+/// tray-icon 的隐藏窗口类；找到本进程的那个窗口后把 hWnd 一并交给 Shell，
+/// 即使某些 Windows 版本在 NIF_GUID 下仍校验 hWnd，气泡也能落在实际图标上。
+#[cfg(target_os = "windows")]
+unsafe extern "system" fn find_tray_window(
+    hwnd: windows::Win32::Foundation::HWND,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> windows::core::BOOL {
+    use windows::core::BOOL;
+    use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetWindowThreadProcessId};
+    let state = unsafe { &mut *(lparam.0 as *mut (u32, Option<windows::Win32::Foundation::HWND>)) };
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if pid != state.0 {
+        return BOOL(1);
+    }
+    let mut name = [0u16; 64];
+    let len = unsafe { GetClassNameW(hwnd, &mut name) };
+    if len > 0 && String::from_utf16_lossy(&name[..len as usize]).eq_ignore_ascii_case("tray_icon_app") {
+        state.1 = Some(hwnd);
+        BOOL(0)
+    } else {
+        BOOL(1)
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn tray_window_handle() -> Option<windows::Win32::Foundation::HWND> {
+    use windows::Win32::Foundation::LPARAM;
+    use windows::Win32::System::Threading::GetCurrentProcessId;
+    use windows::Win32::UI::WindowsAndMessaging::EnumWindows;
+    let mut state = (unsafe { GetCurrentProcessId() }, None);
+    unsafe {
+        let _ = EnumWindows(
+            Some(find_tray_window),
+            LPARAM(&mut state as *mut _ as isize),
+        );
+    }
+    state.1
+}
+
+/// 原生托盘气泡（Win32 `Shell_NotifyIconW` + `NOTIFYICONDATAW` 的 NIF_INFO）。
+/// 返回是否成功交给系统；失败时仍回落到进程内通知队列，保持原有行为不丢消息。
+pub fn show_balloon(title: &str, message: &str) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::core::GUID;
+        use windows::Win32::UI::Shell::{
+            Shell_NotifyIconW, NIF_GUID, NIF_INFO, NIIF_INFO, NIM_MODIFY, NOTIFYICONDATAW,
+            NOTIFYICONDATAW_0,
+        };
+        let mut data = NOTIFYICONDATAW::default();
+        data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        // GUID 指定图标身份；能找到 tray-icon 的隐藏窗口时把 hWnd 也填上，
+        // 找不到时保留空句柄（NIF_GUID 下 Shell 以 guidItem 为准）。
+        data.uFlags = NIF_INFO | NIF_GUID;
+        if let Some(hwnd) = tray_window_handle() {
+            data.hWnd = hwnd;
+        }
+        data.guidItem = GUID::from_u128(TRAY_GUID);
+        data.dwInfoFlags = NIIF_INFO;
+        data.Anonymous = NOTIFYICONDATAW_0 { uTimeout: 5_000 };
+        copy_wide(&mut data.szInfoTitle, title);
+        copy_wide(&mut data.szInfo, message);
+        let ok = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool();
+        if !ok {
+            notify_info(title, message);
+        }
+        ok
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (title, message);
+        notify_info(title, message);
+        false
+    }
+}
+
 /// 取走待展示通知（只取一次）。
 pub fn take_notification() -> Option<Notification> {
     PENDING_NOTIFICATION.lock().unwrap().take()
@@ -344,6 +430,7 @@ pub fn init() -> anyhow::Result<TrayIcon> {
     }));
 
     let tray = TrayIconBuilder::new()
+        .with_guid(TRAY_GUID) // 与 show_balloon 共用身份，不改动菜单结构
         .with_icon(icon)
         .with_tooltip("TaskbarLyrics · 桌面歌词工具")
         .with_menu(Box::new(menu))
@@ -377,6 +464,16 @@ mod tests {
         };
         assert_eq!(take_notification(), Some(expected));
         assert_eq!(take_notification(), None);
+    }
+
+    #[test]
+    fn balloon_text_is_bounded_by_native_buffers() {
+        let mut title = [0u16; 4];
+        copy_wide(&mut title, "Hello");
+        assert_eq!(&title, &[b'H' as u16, b'e' as u16, b'l' as u16, 0]);
+        let mut body = [0u16; 8];
+        copy_wide(&mut body, "中文气泡");
+        assert_eq!(String::from_utf16_lossy(&body[..4]), "中文气泡");
     }
 
     #[test]

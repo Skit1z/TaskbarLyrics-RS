@@ -2,15 +2,17 @@
 //! 用 message-only 窗口接收 WM_HOTKEY；gpui 主线程的消息循环会泵到我们的窗口过程，
 //! 过程内直接写托盘命令原子量（与托盘菜单同一通路）。
 //! 注册状态与绑定冲突可通过 `status_snapshot` / `conflicting_actions` 读取，
-//! 供后续设置页展示（本次不改设置页）。
+//! 设置页的快捷键页用它们展示“已注册 / 被占用 / 冲突”。绑定本身持久化在
+//! `config::Config::hotkey_bindings`，写回后再次调用 `install()` 即热重注册。
 
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::OnceLock;
 
 use windows::core::{PCWSTR, HSTRING};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{GetLastError, ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, HOT_KEY_MODIFIERS,
+    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, RegisterClassW, HWND_MESSAGE, WNDCLASSW, WM_HOTKEY,
@@ -219,7 +221,33 @@ pub fn status_snapshot() -> [(MediaHotkeyAction, HotkeyRegistrationStatus); 9] {
     out
 }
 
+impl HotkeyRegistrationStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Registered => "已注册",
+            Self::Occupied => "被占用",
+            Self::Invalid => "无效",
+        }
+    }
+}
+
+/// 当前生效的 9 条绑定（配置写回后由 `install()` 重新注册）。
+pub fn active_bindings() -> Vec<(MediaHotkeyAction, HotkeyBinding, String)> {
+    let labels = crate::config::peek(|c| c.hotkey_bindings.clone());
+    MediaHotkeyAction::ALL
+        .into_iter()
+        .map(|action| {
+            let label = crate::config::hotkey_binding_label(&labels, action.id());
+            let binding = parse_binding(&label).unwrap_or_else(|| default_binding(action));
+            (action, binding, label)
+        })
+        .collect()
+}
+
 const CLASS_NAME: &str = "tlr-hotkey-msg";
+/// 消息窗口只创建一次；后续 `install()` 只换绑定，避免重复注册窗口类。
+/// 句柄以 usize 保存，避免 windows-rs HWND（裸指针）无法满足静态 Sync。
+static HOTKEY_HWND: OnceLock<usize> = OnceLock::new();
 
 unsafe extern "system" fn hotkey_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == WM_HOTKEY && wparam.0 != 0 {
@@ -275,53 +303,80 @@ fn handle_action(action: MediaHotkeyAction) {
 }
 
 pub fn install() -> anyhow::Result<()> {
-    let conflicts = default_conflicts();
+    let bindings = active_bindings();
+    let labels = crate::config::peek(|c| c.hotkey_bindings.clone());
+    let invalid: Vec<MediaHotkeyAction> = MediaHotkeyAction::ALL
+        .into_iter()
+        .filter(|action| {
+            labels
+                .get(&action.id().to_string())
+                .is_some_and(|label| parse_binding(label).is_none())
+        })
+        .collect();
+    let conflicts = conflicting_actions(
+        &bindings.iter().map(|(a, b, _)| (*a, *b)).collect::<Vec<_>>(),
+    );
+    let blocked: Vec<MediaHotkeyAction> = invalid
+        .into_iter()
+        .chain(conflicts.iter().copied())
+        .collect();
     for action in MediaHotkeyAction::ALL {
-        set_status(action, if conflicts.contains(&action) {
+        set_status(action, if blocked.contains(&action) {
             HotkeyRegistrationStatus::Invalid
         } else {
             HotkeyRegistrationStatus::Occupied
         });
     }
-    if !conflicts.is_empty() {
-        anyhow::bail!("default hotkey bindings conflict: {conflicts:?}");
+    if !blocked.is_empty() {
+        anyhow::bail!("hotkey bindings are invalid or conflict: {blocked:?}");
     }
 
-    unsafe {
-        let hinstance = GetModuleHandleW(None)?;
-        let class_name = HSTRING::from(CLASS_NAME);
-        let wc = WNDCLASSW {
-            lpfnWndProc: Some(hotkey_proc),
-            hInstance: hinstance.into(),
-            lpszClassName: PCWSTR(class_name.as_ptr()),
-            ..Default::default()
-        };
-        let atom = RegisterClassW(&wc);
-        if atom == 0 {
-            anyhow::bail!("RegisterClassW failed");
+    // 消息窗口复用：重注册只 UnregisterHotKey + RegisterHotKey，不重复建窗口。
+    let hwnd = if let Some(raw) = HOTKEY_HWND.get() {
+        HWND(*raw as *mut std::ffi::c_void)
+    } else {
+        unsafe {
+            let hinstance = GetModuleHandleW(None)?;
+            let class_name = HSTRING::from(CLASS_NAME);
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(hotkey_proc),
+                hInstance: hinstance.into(),
+                lpszClassName: PCWSTR(class_name.as_ptr()),
+                ..Default::default()
+            };
+            let atom = RegisterClassW(&wc);
+            if atom == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+                anyhow::bail!("RegisterClassW failed");
+            }
+            let hwnd = CreateWindowExW(
+                windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE(0),
+                PCWSTR(class_name.as_ptr()),
+                PCWSTR::null(),
+                windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                Some(hinstance.into()),
+                None,
+            )?;
+            let _ = HOTKEY_HWND.set(hwnd.0 as usize);
+            hwnd
         }
-        let hwnd = CreateWindowExW(
-            windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE(0),
-            PCWSTR(class_name.as_ptr()),
-            PCWSTR::null(),
-            windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(0),
-            0,
-            0,
-            0,
-            0,
-            Some(HWND_MESSAGE),
-            None,
-            Some(hinstance.into()),
-            None,
-        )?;
+    };
 
+    unsafe {
         for action in MediaHotkeyAction::ALL {
-            let binding = default_binding(action);
+            let _ = UnregisterHotKey(Some(hwnd), action.id());
+        }
+        for (action, binding, label) in bindings {
             match register(hwnd, action, binding) {
                 Ok(()) => set_status(action, HotkeyRegistrationStatus::Registered),
                 Err(error) => {
                     set_status(action, HotkeyRegistrationStatus::Occupied);
-                    eprintln!("hotkey {} ({}) not registered: {error}", action.display_name(), binding_label(binding));
+                    eprintln!("hotkey {} ({label}) not registered: {error}", action.display_name());
                 }
             }
         }
@@ -329,7 +384,8 @@ pub fn install() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn binding_label(binding: HotkeyBinding) -> String {
+/// 把绑定格式化为可解析的规范标签（设置页重置按钮也用它）。
+pub fn binding_label(binding: HotkeyBinding) -> String {
     let mut parts = Vec::new();
     if binding.modifiers & modifiers::CONTROL != 0 { parts.push("Ctrl"); }
     if binding.modifiers & modifiers::ALT != 0 { parts.push("Alt"); }
@@ -389,5 +445,12 @@ mod tests {
         }
         assert_eq!(parse_binding("Alt+Shift+9"), Some(HotkeyBinding::alt_shift(b'9' as u32)));
         assert_eq!(parse_binding("Alt"), None);
+    }
+
+    #[test]
+    fn binding_label_is_parseable_and_canonical() {
+        let binding = parse_binding("ctrl+alt+k").unwrap();
+        assert_eq!(binding_label(binding), "Ctrl+Alt+K");
+        assert_eq!(parse_binding(&binding_label(binding)), Some(binding));
     }
 }

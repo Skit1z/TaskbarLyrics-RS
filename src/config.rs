@@ -3,6 +3,7 @@
 //! 用户动作时发生，不会高频写盘）。
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -265,6 +266,11 @@ pub struct Config {
     /// 工具窗口主题：System / Light / Dark
     #[serde(default = "default_tool_window_theme")]
     pub tool_window_theme: String,
+    /// 全局快捷键绑定：key 为 `MediaHotkeyAction::id()` 的字符串形式（"1".."9"），
+    /// value 为 "Alt+Shift+D" 这类可被 `hotkeys::parse_binding` 解析的标签。
+    /// 缺省/非法项在读取时回落到 `hotkeys::default_binding`。
+    #[serde(default = "default_hotkey_bindings")]
+    pub hotkey_bindings: BTreeMap<String, String>,
 
     // ===== 控制面板触发 =====
     #[serde(default = "default_true")]
@@ -379,6 +385,14 @@ default_fn!(default_palette_name, String, "默认".to_string());
 default_fn!(default_tool_window_theme, String, "System".to_string());
 default_fn!(default_trigger_method, String, "Click".to_string());
 
+/// 默认绑定表由 hotkeys.rs 的 9 个动作生成，避免两处硬编码漂移。
+fn default_hotkey_bindings() -> BTreeMap<String, String> {
+    crate::hotkeys::default_bindings()
+        .into_iter()
+        .map(|(action, _, label)| (action.id().to_string(), label.to_string()))
+        .collect()
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -438,6 +452,7 @@ impl Default for Config {
             color_palette: default_color_palette(),
             color_palette_name: default_palette_name(),
             tool_window_theme: default_tool_window_theme(),
+            hotkey_bindings: default_hotkey_bindings(),
             enable_control_panel: default_true(),
             control_panel_trigger_method: default_trigger_method(),
             control_panel_trigger_cover: default_true(),
@@ -489,6 +504,109 @@ impl Config {
             }
         }
     }
+}
+
+// ===== 颜色 / 热键 / 主题：供设置页与渲染层共用的纯函数 =====
+
+/// 校验并规范化 `#RGB` / `#RRGGBB` / `#AARRGGBB`，返回统一的 `#AARRGGBB`。
+/// 渲染层 `ui::parse_hex_color` 只接受 6/8 位，写回统一格式后可直接消费。
+pub fn normalize_hex_color(input: &str) -> Option<String> {
+    let hex = input.trim().trim_start_matches('#');
+    let expanded = match hex.len() {
+        3 => hex
+            .chars()
+            .map(|c| c.to_string().repeat(2))
+            .collect::<String>(),
+        6 => hex.to_string(),
+        8 => hex.to_string(),
+        _ => return None,
+    };
+    if !expanded.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let argb = match hex.len() {
+        3 => format!("FF{expanded}"),
+        6 => format!("FF{expanded}"),
+        _ => expanded,
+    };
+    Some(format!("#{}", argb.to_ascii_uppercase()))
+}
+
+/// 主题字符串 → 实际明暗。`System` 或未识别值跟随系统。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolTheme {
+    Light,
+    Dark,
+}
+
+pub fn resolve_tool_window_theme(theme: &str, system_light: bool) -> ToolTheme {
+    match theme.trim().eq_ignore_ascii_case("light") {
+        true => ToolTheme::Light,
+        false if theme.trim().eq_ignore_ascii_case("dark") => ToolTheme::Dark,
+        _ => {
+            if system_light {
+                ToolTheme::Light
+            } else {
+                ToolTheme::Dark
+            }
+        }
+    }
+}
+
+/// 取某个动作的绑定标签；配置缺失时回落到 hotkeys.rs 的默认标签。
+pub fn hotkey_binding_label(bindings: &BTreeMap<String, String>, action_id: i32) -> String {
+    bindings
+        .get(&action_id.to_string())
+        .filter(|label| crate::hotkeys::parse_binding(label).is_some())
+        .cloned()
+        .unwrap_or_else(|| {
+            crate::hotkeys::MediaHotkeyAction::from_id(action_id)
+                .map(|a| {
+                    crate::hotkeys::default_bindings()
+                        .into_iter()
+                        .find(|(action, _, _)| *action == a)
+                        .map(|(_, _, label)| label.to_string())
+                        .unwrap_or_default()
+                })
+                .unwrap_or_default()
+        })
+}
+
+/// 从配置表构造 (动作, 绑定) 列表；非法标签按默认绑定处理。
+/// 与 `hotkeys::conflicting_actions` 配合即可在设置页显示冲突。
+pub fn resolved_hotkey_bindings(
+    bindings: &BTreeMap<String, String>,
+) -> Vec<(crate::hotkeys::MediaHotkeyAction, crate::hotkeys::HotkeyBinding)> {
+    crate::hotkeys::MediaHotkeyAction::ALL
+        .into_iter()
+        .map(|action| {
+            let binding = bindings
+                .get(&action.id().to_string())
+                .and_then(|label| crate::hotkeys::parse_binding(label))
+                .unwrap_or_else(|| crate::hotkeys::default_binding(action));
+            (action, binding)
+        })
+        .collect()
+}
+
+/// 写回前校验：合法且不与其它动作冲突时更新一条绑定。
+pub fn set_hotkey_binding(bindings: &mut BTreeMap<String, String>, action_id: i32, label: &str) -> bool {
+    let Some(action) = crate::hotkeys::MediaHotkeyAction::from_id(action_id) else {
+        return false;
+    };
+    let Some(binding) = crate::hotkeys::parse_binding(label) else {
+        return false;
+    };
+    let mut candidate = bindings.clone();
+    candidate.insert(action_id.to_string(), crate::hotkeys::binding_label(binding));
+    let before = crate::hotkeys::conflicting_actions(&resolved_hotkey_bindings(bindings));
+    let after = crate::hotkeys::conflicting_actions(&resolved_hotkey_bindings(&candidate));
+    // 允许"修复"冲突（改后本动作不再冲突、总冲突数不增），但拒绝制造新冲突。
+    if after.contains(&action) || after.len() > before.len() {
+        return false;
+    }
+    *bindings = candidate;
+    true
 }
 
 // ===== 频谱 23 参数的元数据、钳制与写回 =====
@@ -975,6 +1093,8 @@ pub fn load() {
             cfg = parsed;
         }
     }
+    // 字体家族是全局呈现状态：启动载入后同步一次（不可用的系统字体由 fonts 回退内置）。
+    crate::fonts::set_family(&cfg.font_family);
     apply_atomics(&cfg);
     *slot().lock().unwrap() = cfg;
 }
@@ -1211,5 +1331,73 @@ mod tests {
         assert_eq!(loaded.iter().find(|e| e.title == "Song 1").unwrap().offset_ms, 550);
         let _ = std::fs::remove_file(&path);
         assert!(load_track_offsets_from(&path).is_empty());
+    }
+
+    #[test]
+    fn hex_colors_accept_rgb_rgb_and_argb() {
+        assert_eq!(normalize_hex_color("#fff"), Some("#FFFFFFFF".into()));
+        assert_eq!(normalize_hex_color("#f0a"), Some("#FFFF00AA".into()));
+        assert_eq!(normalize_hex_color("#112233"), Some("#FF112233".into()));
+        assert_eq!(normalize_hex_color("#80112233"), Some("#80112233".into()));
+        assert_eq!(normalize_hex_color("  #AbCdEf  "), Some("#FFABCDEF".into()));
+        assert_eq!(normalize_hex_color("112233"), Some("#FF112233".into()));
+        assert_eq!(normalize_hex_color("#12"), None);
+        assert_eq!(normalize_hex_color("#12345"), None);
+        assert_eq!(normalize_hex_color("#GGGGGG"), None);
+        assert_eq!(normalize_hex_color("#123456789"), None);
+    }
+
+    #[test]
+    fn tool_window_theme_maps_light_dark_and_system() {
+        assert_eq!(resolve_tool_window_theme("Light", false), ToolTheme::Light);
+        assert_eq!(resolve_tool_window_theme("dark", true), ToolTheme::Dark);
+        assert_eq!(resolve_tool_window_theme("System", true), ToolTheme::Light);
+        assert_eq!(resolve_tool_window_theme("System", false), ToolTheme::Dark);
+        assert_eq!(resolve_tool_window_theme("unknown", false), ToolTheme::Dark);
+    }
+
+    #[test]
+    fn hotkey_defaults_align_with_hotkeys_module() {
+        let cfg: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(cfg.hotkey_bindings.len(), 9);
+        for (action, binding, label) in crate::hotkeys::default_bindings() {
+            assert_eq!(cfg.hotkey_bindings.get(&action.id().to_string()), Some(&label.to_string()));
+            assert_eq!(crate::hotkeys::parse_binding(&label), Some(binding));
+        }
+        assert!(crate::hotkeys::conflicting_actions(&resolved_hotkey_bindings(&cfg.hotkey_bindings)).is_empty());
+    }
+
+    #[test]
+    fn hotkey_bindings_reject_invalid_and_conflicting_updates() {
+        let mut bindings = default_hotkey_bindings();
+        // 非法标签与未知名动作都写不进去。
+        assert!(!set_hotkey_binding(&mut bindings, 4, "Alt"));
+        assert!(!set_hotkey_binding(&mut bindings, 99, "Alt+Shift+A"));
+        // 与现有动作冲突（ToggleTranslation 的 Alt+Shift+T）写不进去。
+        assert!(!set_hotkey_binding(&mut bindings, 4, "Alt+Shift+T"));
+        assert_eq!(hotkey_binding_label(&bindings, 4), "Alt+Shift+D");
+        // 自由且可解析的新绑定立即生效，标签被规范化。
+        assert!(set_hotkey_binding(&mut bindings, 4, "ctrl+alt+k"));
+        assert_eq!(hotkey_binding_label(&bindings, 4), "Ctrl+Alt+K");
+        assert_eq!(
+            resolved_hotkey_bindings(&bindings)[3].1,
+            crate::hotkeys::HotkeyBinding::new(
+                crate::hotkeys::modifiers::CONTROL | crate::hotkeys::modifiers::ALT,
+                b'K' as u32
+            )
+        );
+        assert!(crate::hotkeys::conflicting_actions(&resolved_hotkey_bindings(&bindings)).is_empty());
+        // 缺失/损坏的条目在解析时回落到默认绑定。
+        bindings.remove("5");
+        bindings.insert("6".into(), "not a binding".into());
+        assert_eq!(hotkey_binding_label(&bindings, 5), "Alt+Shift+T");
+        assert_eq!(resolved_hotkey_bindings(&bindings)[5].1, crate::hotkeys::default_binding(crate::hotkeys::MediaHotkeyAction::ToggleWordScanning));
+
+        // 手工写坏的冲突表可以被"重置"逐步修复。
+        let mut broken = default_hotkey_bindings();
+        broken.insert("4".into(), "Alt+Shift+T".into());
+        assert!(crate::hotkeys::conflicting_actions(&resolved_hotkey_bindings(&broken)).len() >= 2);
+        assert!(set_hotkey_binding(&mut broken, 4, "Alt+Shift+D"));
+        assert!(crate::hotkeys::conflicting_actions(&resolved_hotkey_bindings(&broken)).is_empty());
     }
 }
