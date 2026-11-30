@@ -239,6 +239,8 @@ pub struct MatchDiagnosis {
     pub candidates: Vec<Candidate>,
     /// 最终命中的来源："记忆匹配" / "本地歌词" / "歌曲 ID" / "标题搜索" / "无"
     pub source: String,
+    /// 歌词类型："逐词（卡拉OK滚动）" 或 "整行（无逐字时间轴）"
+    pub lyric_type: String,
 }
 
 /// 高级页展示的诊断结果（"查找歌词"按钮写入）。
@@ -308,10 +310,22 @@ pub fn diagnose_blocking(title: &str, artist: &str, song_id: Option<u64>) -> Mat
         None
     };
     if let Some(id) = id {
-        let have = runtime().block_on(lyric_by_id(id)).is_ok();
-        if !have {
-            out.source += "（但该 ID 无歌词）";
+        match runtime().block_on(lyric_by_id(id)) {
+            Ok(resp) => {
+                let has_yrc = !resp.yrc.lyric.trim().is_empty();
+                out.lyric_type = if has_yrc {
+                    "逐词（卡拉OK滚动）".into()
+                } else {
+                    "整行（无逐字时间轴，只能整行变色）".into()
+                };
+            }
+            Err(_) => {
+                out.source += "（但该 ID 无歌词）";
+                out.lyric_type = "—".into();
+            }
         }
+    } else {
+        out.lyric_type = "—".into();
     }
     out
 }

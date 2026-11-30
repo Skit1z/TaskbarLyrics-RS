@@ -1699,7 +1699,8 @@ fn advanced_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
                         .join("；")
                 },
             ))
-            .child(row_kv("最终结果", &d.source));
+            .child(row_kv("最终结果", &d.source))
+            .child(row_kv("歌词类型", &d.lyric_type));
     }
     col = col.child(diag_card);
 
