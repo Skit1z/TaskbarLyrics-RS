@@ -187,14 +187,18 @@ impl Presentation {
                         let old_two = secondary_visible(&old, out_alpha);
                         let old_top = center_top(height, scale, main_h, sub_h, old_two);
                         let new_two = secondary_visible(&current, secondary_alpha);
-                        let new_pitch = if new_two { main_h + sub_h } else { main_h };
                         let new_top = center_top(height, scale, main_h, sub_h, new_two);
-                        rows.push(Row::primary(&old, old_top / scale - main_h * progress, main_size, main_h, out_alpha));
+                        // 原版 non-pair roll 用 setTrackOffset(1)：整轨只上移一个主行音高，
+                        // 预览行从下方主行位置被提升到顶部。此前把 incoming 放在
+                        // main_h+sub_h 之外，等于从两行之外进入，视觉上"推出偏晚"。
+                        let pitch = main_h;
+                        rows.push(Row::primary(&old, old_top / scale - pitch * progress, main_size, main_h, out_alpha));
                         // The preview itself moves to the primary slot. Keeping its
                         // position and interpolating size prevents the old replace/jump.
-                        rows.push(Row::primary(&current, new_top / scale + new_pitch * (1.0 - progress), sub_size + (main_size - sub_size) * progress, main_h, in_alpha));
+                        rows.push(Row::primary(&current, new_top / scale + pitch * (1.0 - progress), sub_size + (main_size - sub_size) * progress, main_h, in_alpha));
                         if new_two {
-                            rows.push(Row::secondary(&current, new_top / scale + main_h + sub_h * (1.0 - progress), sub_size, sub_h, secondary_alpha));
+                            // 新的预览行在原版里是淡入到最终位置，不做额外一行滑入。
+                            rows.push(Row::secondary(&current, new_top / scale + main_h, sub_size, sub_h, secondary_alpha));
                         }
                     }
                 } else {
