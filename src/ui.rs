@@ -137,6 +137,9 @@ pub struct LyricOverlay {
     tick: u32,
     overlay_pinned: bool,
     light_ui: bool,
+    /// 换行动画起点（原版：新行自下方滑入并淡入，~200ms ease-out）
+    line_changed_at: Option<std::time::Instant>,
+    last_line_start: u64,
 }
 
 impl LyricOverlay {
@@ -156,6 +159,8 @@ impl LyricOverlay {
             tick: 0,
             overlay_pinned: false,
             light_ui: false,
+            line_changed_at: None,
+            last_line_start: 0,
         }
     }
 
@@ -524,6 +529,24 @@ impl Render for LyricOverlay {
             .pl_1()
             .font_family(FONT);
 
+        // 换行动画进度：新行自下方滑入，200ms ease-out cubic（对齐原版平滑切换）
+        let mut anim: f32 = 1.0;
+        if let (Some(track), Some(lyrics)) = (track.as_ref(), lyrics.as_ref()) {
+            let pos_now = track
+                .effective_position_ms()
+                .saturating_add_signed(TRACK_OFFSET_MS.load(Ordering::SeqCst));
+            let cur_start = lyrics.line_at(pos_now).map(|l| l.start_ms).unwrap_or(u64::MAX);
+            if cur_start != self.last_line_start {
+                self.last_line_start = cur_start;
+                self.line_changed_at = Some(std::time::Instant::now());
+            }
+            if let Some(t0) = self.line_changed_at {
+                let t = (t0.elapsed().as_millis() as f32 / 200.0).min(1.0);
+                anim = 1.0 - (1.0 - t).powi(3);
+            }
+        }
+        let slide = px((1.0 - anim) * 6.0 * scale);
+
         if let (Some(track), Some(lyrics)) = (track.as_ref(), lyrics.as_ref()) {
             let pos = track
                 .effective_position_ms()
@@ -534,13 +557,15 @@ impl Render for LyricOverlay {
                         gpui::div()
                             .text_size(main_size)
                             .line_height(px(19.0 * scale))
+                            .relative()
+                            .top(slide)
                             .text_color(rgba(pal.unsung << 8 | ALPHA_DIM))
                             .child("纯音乐"),
                     )
                     .child(empty_sub_row(sub_size));
             } else if let Some(line) = lyrics.line_at(pos) {
-                lyrics_col =
-                    lyrics_col.child(render_karaoke_line(lyrics.word_level, line, pos, &pal, scale));
+                lyrics_col = lyrics_col
+                    .child(render_karaoke_line(lyrics.word_level, line, pos, &pal, scale, slide));
 
                 let mut sub = String::new();
                 if SHOW_TRANSLATION.load(Ordering::SeqCst) {
@@ -556,6 +581,8 @@ impl Render for LyricOverlay {
                             .text_size(sub_size)
                             .line_height(px(16.0 * scale))
                             .h(px(16.0 * scale))
+                            .relative()
+                            .top(slide * 0.6)
                             .text_color(rgba(pal.dim << 8 | ALPHA_DIM))
                             .overflow_hidden(),
                     )
@@ -637,11 +664,14 @@ fn render_karaoke_line(
     pos_ms: u64,
     pal: &Palette,
     scale: f32,
+    slide: gpui::Pixels,
 ) -> gpui::AnyElement {
     let mut row = gpui::div()
         .flex()
         .flex_row()
         .overflow_hidden()
+        .relative()
+        .top(slide)
         .text_size(px(TEXT_SIZE_PX * scale))
         .line_height(px(19.0 * scale));
 

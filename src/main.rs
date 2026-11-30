@@ -60,6 +60,11 @@ fn main() {
 
         let _ = handle.update(cx, |overlay, _window, cx| overlay.start(cx));
 
+        // 自动化测试入口（手册 14.3）
+        if std::env::args().any(|a| a == "--settings") {
+            settings::toggle_window(cx);
+        }
+
         // 立即尝试贴到任务栏（失败时轮询循环会持续重试）
         let _ = overlay::apply_overlay(OVERLAY_TITLE, OVERLAY_WIDTH_PX);
     });

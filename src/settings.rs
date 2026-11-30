@@ -16,8 +16,8 @@ use crate::ui::{FLOATING_MODE, OVERLAY_WIDTH, SCALE_PERCENT};
 
 const SIDEBAR_W: f32 = 210.0;
 const BG: u32 = 0xFFFFFF;
-const SIDEBAR_ITEM_HOVER: u32 = 0x0000000D;
-const SIDEBAR_ITEM_ACTIVE: u32 = 0x00000012;
+const SIDEBAR_ITEM_HOVER: u32 = 0x0A0A0A0E; // ARGB
+const SIDEBAR_ITEM_ACTIVE: u32 = 0x14141418; // ARGB
 const TEXT_MAIN: u32 = 0x1A1A1A;
 const TEXT_SUB: u32 = 0x8A8A8A;
 const CARD_BG: u32 = 0xF7F7F7;
@@ -66,14 +66,20 @@ pub fn toggle_window(cx: &mut gpui::App) {
         window_min_size: Some(size(px(960.0), px(640.0))),
         ..Default::default()
     };
+    eprintln!("[settings] opts.show={:?} focus={:?} kind={:?}", opts.show, opts.focus, opts.kind);
     let opened = gpui_kit::open_window(opts, cx, |window, cx| {
         cx.new(|cx| SettingsWindow::new(window, cx))
     });
-    if let Ok((handle, _entity)) = opened {
-        unsafe {
-            SETTINGS_HANDLE = Some(handle);
+    match &opened {
+        Ok((handle, _entity)) => {
+            eprintln!("[settings] opened ok");
+            unsafe {
+                SETTINGS_HANDLE = Some(*handle);
+            }
         }
+        Err(e) => eprintln!("[settings] open failed: {e}"),
     }
+    let _ = opened;
 }
 
 impl SettingsWindow {
@@ -222,9 +228,9 @@ impl Render for SettingsWindow {
                     .rounded(px(6.0))
                     .text_size(px(12.5))
                     .when(active, |item| {
-                        item.bg(rgba(SIDEBAR_ITEM_ACTIVE << 8 | 0xFF))
+                        item.bg(rgba(SIDEBAR_ITEM_ACTIVE))
                     })
-                    .hover(|s| s.bg(rgba(SIDEBAR_ITEM_HOVER << 8 | 0xFF)))
+                    .hover(|s| s.bg(rgba(SIDEBAR_ITEM_HOVER)))
                     .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _, _, cx| {
                         this.page = i;
                         cx.notify();
@@ -259,7 +265,7 @@ impl Render for SettingsWindow {
                 .justify_center()
                 .text_size(px(12.0))
                 .text_color(rgb(TEXT_MAIN))
-                .hover(|s| s.bg(rgba(SIDEBAR_ITEM_HOVER << 8 | 0xFF)))
+                .hover(|s| s.bg(rgba(SIDEBAR_ITEM_HOVER)))
                 .child("⟳ 恢复默认"),
         );
 
