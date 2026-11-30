@@ -103,7 +103,7 @@ fn runtime() -> &'static tokio::runtime::Runtime {
     })
 }
 
-fn client() -> &'static reqwest::Client {
+pub(crate) fn client() -> &'static reqwest::Client {
     CLIENT.get_or_init(|| {
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert(
@@ -127,31 +127,31 @@ static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 
 #[derive(Deserialize, Default)]
-struct LyricBox {
+pub(crate) struct LyricBox {
     #[serde(default)]
-    lyric: String,
+    pub(crate) lyric: String,
 }
 
 #[derive(Deserialize, Default)]
-struct LyricResponse {
+pub(crate) struct LyricResponse {
     #[serde(default)]
-    lrc: LyricBox,
+    pub(crate) lrc: LyricBox,
     #[serde(default)]
-    tlyric: LyricBox,
+    pub(crate) tlyric: LyricBox,
     #[serde(default)]
-    yrc: LyricBox,
+    pub(crate) yrc: LyricBox,
 }
 
 #[derive(Deserialize)]
-struct SearchSong {
-    id: u64,
+pub(crate) struct SearchSong {
+    pub(crate) id: u64,
     #[serde(default)]
-    name: String,
+    pub(crate) name: String,
     #[serde(default)]
-    artists: Vec<SearchArtist>,
+    pub(crate) artists: Vec<SearchArtist>,
     /// 搜索接口返回的时长（毫秒），0 表示未提供。
     #[serde(default)]
-    duration: u64,
+    pub(crate) duration: u64,
 }
 
 #[derive(Deserialize)]
@@ -161,7 +161,7 @@ struct SearchArtist {
 }
 
 impl SearchSong {
-    fn artist_names(&self) -> String {
+    pub(crate) fn artist_names(&self) -> String {
         self.artists
             .iter()
             .map(|a| a.name.as_str())
@@ -182,7 +182,7 @@ struct SearchResult {
     songs: Vec<SearchSong>,
 }
 
-async fn lyric_by_id(id: u64) -> anyhow::Result<LyricResponse> {
+pub(crate) async fn lyric_by_id(id: u64) -> anyhow::Result<LyricResponse> {
     let url = format!("https://music.163.com/api/song/lyric?os=pc&id={id}&lv=-1&kv=-1&tv=-1&yv=-1");
     client()
         .get(&url)
@@ -196,7 +196,11 @@ async fn lyric_by_id(id: u64) -> anyhow::Result<LyricResponse> {
         .context("netease lyric decode")
 }
 
-async fn search_web(title: &str, artist: &str, limit: usize) -> anyhow::Result<Vec<SearchSong>> {
+pub(crate) async fn search_web(
+    title: &str,
+    artist: &str,
+    limit: usize,
+) -> anyhow::Result<Vec<SearchSong>> {
     let query = if artist.trim().is_empty() {
         title.to_string()
     } else {
@@ -220,8 +224,10 @@ async fn search_web(title: &str, artist: &str, limit: usize) -> anyhow::Result<V
 }
 
 /// 并发查询全部搜索变体，返回 (变体 id, 结果) 列表。
-async fn search_all_variants(
+/// `cancel` 置位后放弃尚未完成的变体（在线源多源早停时协作取消）。
+pub(crate) async fn search_all_variants(
     variants: Vec<SearchVariant>,
+    cancel: &AtomicBool,
 ) -> Vec<(String, Vec<SearchSong>)> {
     let mut tasks = tokio::task::JoinSet::new();
     for variant in variants {
@@ -233,6 +239,10 @@ async fn search_all_variants(
     }
     let mut out = Vec::new();
     while let Some(joined) = tasks.join_next().await {
+        if cancel.load(Ordering::SeqCst) {
+            tasks.abort_all();
+            break;
+        }
         if let Ok(pair) = joined {
             out.push(pair);
         }
@@ -245,7 +255,7 @@ async fn search_all_variants(
 pub fn search_candidates_blocking(title: &str, artist: &str) -> Vec<Candidate> {
     let variants = plan_search_variants(title, artist);
     runtime().block_on(async move {
-        let results = search_all_variants(variants).await;
+        let results = search_all_variants(variants, &AtomicBool::new(false)).await;
         let mut candidates = collect_candidates(
             title,
             artist,
@@ -642,7 +652,7 @@ pub fn local_lyrics(title: &str, artist: &str) -> Option<Lyrics> {
 }
 
 /// 极简百分号编码（搜索词基本是中文/ASCII，直接按 UTF-8 字节编码足够）
-fn urlencoding_encode(text: &str) -> String {
+pub(crate) fn urlencoding_encode(text: &str) -> String {
     let mut out = String::with_capacity(text.len() * 3);
     for byte in text.bytes() {
         match byte {
@@ -1271,7 +1281,7 @@ pub fn is_admitted(score: i32) -> bool {
 }
 
 /// 对搜索结果打分、去重、降序排序。min_score=80 供自动取词，0 供手动匹配页展示。
-fn collect_candidates(
+pub(crate) fn collect_candidates(
     title: &str,
     artist: &str,
     duration_ms: u64,
@@ -1360,9 +1370,10 @@ pub fn fetch_lyrics_blocking(
 
 fn fetch_uncached(title: &str, artist: &str, song_id: Option<u64>) -> Option<FetchOutcome> {
     let duration_ms = track_duration_ms();
-    runtime().block_on(async move {
-        // 1) 手动匹配记忆（歌词匹配页"使用并记住"）
-        let remembered = crate::config::peek(|c| c.override_for(title, artist).map(|o| o.song_id));
+    let remembered = crate::config::peek(|c| c.override_for(title, artist).map(|o| o.song_id));
+
+    // 1-3) 记忆 ID > 本地 .lrc > SMTC ID。这些步骤仍在网易云自己的 runtime 内完成。
+    let early = runtime().block_on(async {
         if let Some(id) = remembered {
             if let Some(lyrics) = fetch_lyric_by_id(id).await {
                 return Some(FetchOutcome {
@@ -1371,16 +1382,12 @@ fn fetch_uncached(title: &str, artist: &str, song_id: Option<u64>) -> Option<Fet
                 });
             }
         }
-
-        // 2) 本地歌词目录
         if let Some(lyrics) = local_lyrics(title, artist) {
             return Some(FetchOutcome {
                 song_id: remembered,
                 lyrics,
             });
         }
-
-        // 3) SMTC 上报的歌曲 ID（记忆存在时跳过，避免覆盖用户选择）
         if remembered.is_none() {
             if let Some(id) = song_id {
                 if let Some(lyrics) = fetch_lyric_by_id(id).await {
@@ -1391,23 +1398,32 @@ fn fetch_uncached(title: &str, artist: &str, song_id: Option<u64>) -> Option<Fet
                 }
             }
         }
-
-        // 4) 多变体搜索：按分数从高到低尝试，>=95 立即接受。
-        if !SEARCH_FALLBACK.load(Ordering::SeqCst) {
-            return None;
-        }
-        let results = search_all_variants(plan_search_variants(title, artist)).await;
-        let candidates = collect_candidates(title, artist, duration_ms, &results, MIN_ACCEPTED_SCORE);
-        // 降序录用：首个成功取到歌词的候选即最高分候选；>=95 时立即接受。
-        for candidate in candidates {
-            if let Some(lyrics) = fetch_lyric_by_id(candidate.id).await {
-                return Some(FetchOutcome {
-                    song_id: Some(candidate.id),
-                    lyrics,
-                });
-            }
-        }
         None
+    });
+    if early.is_some() {
+        return early;
+    }
+
+    // 4) 标题搜索：改走统一多源解析器（网易/QQ/酷狗/LRCLIB 并发、早停、超时重试）。
+    //    注意不要嵌套 runtime：resolve_online_blocking 有自己的 runtime。
+    if !SEARCH_FALLBACK.load(Ordering::SeqCst) {
+        return None;
+    }
+    let query = crate::online_sources::SearchQuery::new(title, artist, duration_ms);
+    let report = crate::lyric_resolution::resolve_online_blocking(
+        query,
+        &crate::online_sources::LyricSource::ALL,
+    );
+    let hit = report.best?;
+    let source_id = if hit.source() == crate::online_sources::LyricSource::Netease {
+        hit.track.id.parse().ok()
+    } else {
+        // 非网易源没有 163 数字 ID：保留用户记忆 ID，避免下次缓存冲突。
+        remembered
+    };
+    Some(FetchOutcome {
+        song_id: source_id,
+        lyrics: hit.lyrics,
     })
 }
 
