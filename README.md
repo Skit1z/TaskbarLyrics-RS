@@ -140,14 +140,24 @@ WASAPI loopback 采集 + FFT，提供四档显示策略与 23 个调参项；频
 cargo build --release
 cargo test
 
-# 生成发布包与更新清单
-powershell -ExecutionPolicy Bypass -File scripts\publish-release.ps1
+# 生成 ZIP 更新包 + 单文件便携版（需传版本号）
+powershell -ExecutionPolicy Bypass -File scripts\publish-release.ps1 -Version 0.2.0
 
-# 带安装器（需安装 Inno Setup 7）
-powershell -ExecutionPolicy Bypass -File scripts\publish-release.ps1 -Installer
+# 同时生成安装器（需安装 Inno Setup）
+powershell -ExecutionPolicy Bypass -File scripts\publish-release.ps1 -Version 0.2.0 -Installer
 ```
 
-安装器脚本位于 `installer/taskbar-lyrics-rs.iss`，安装目录默认为 `%LOCALAPPDATA%\Programs\TaskbarLyrics RS`，权限为每用户安装。
+安装器脚本位于 `installer/taskbar-lyrics-rs.iss`，安装目录默认为 `%LOCALAPPDATA%\Programs\TaskbarLyrics RS`，权限为每用户安装。发布脚本会把 `Cargo.toml` 的版本号同步为传入版本。
+
+### GitHub Actions
+
+- `.github/workflows/ci.yml`：**每次 push 自动**执行 `cargo check` / `cargo test` / `cargo build --release`，并上传构建产物供检查，不会发布 Release。
+- `.github/workflows/release.yml`：**仅手动触发**（Actions → Publish Release → Run workflow）。输入与 `Cargo.toml` 一致的版本号后，自动构建并发布三种资产：
+  1. `taskbar-lyrics-rs-<版本>-Portable.exe`：单文件便携版，字体与图标内嵌，无需安装。
+  2. `taskbar-lyrics-rs-<版本>-Setup.exe`：Inno Setup 安装器版。
+  3. `taskbar-lyrics-rs-<版本>.zip`：ZIP 更新包（含 EXE、字体、OFL、README），附带 `.sha256` 与 `manifest.json`，供应用内更新器使用。
+
+发布前请先提交版本号变更，并确保对应 tag 尚不存在；重复 tag 会导致工作流失败。
 
 ## 致谢
 

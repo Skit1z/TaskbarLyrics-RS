@@ -25,15 +25,18 @@ if ($Version -notmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$') {
 
 $packageName = "taskbar-lyrics-rs-$Version"
 $archiveName = "$packageName.zip"
+$portableName = "$packageName-Portable.exe"
 $installerName = "$packageName-Setup.exe"
 $outputDirectory = Join-Path $publishRoot $packageName
 $archivePath = Join-Path $publishRoot $archiveName
+$portablePath = Join-Path $publishRoot $portableName
 $sidecarPath = "$archivePath.sha256"
 $manifestPath = Join-Path $publishRoot "manifest.json"
 $installerPath = Join-Path $publishRoot $installerName
 $buildInstaller = $Installer.IsPresent -or -not [string]::IsNullOrWhiteSpace($InnoSetupCompiler)
 
-$releaseTargets = @($outputDirectory, $archivePath, $sidecarPath, $manifestPath)
+# 三种发布形态：ZIP 更新包（含清单）、单文件便携版 EXE、可选安装器。
+$releaseTargets = @($outputDirectory, $archivePath, $portablePath, $sidecarPath, $manifestPath)
 if ($buildInstaller) { $releaseTargets += $installerPath }
 if (-not $Force -and ($releaseTargets | Where-Object { Test-Path -LiteralPath $_ })) {
     throw "Release artifacts for version $Version already exist. Use -Force to replace them."
@@ -58,6 +61,7 @@ if ($buildInstaller) {
 $stagingRoot = Join-Path ([IO.Path]::GetTempPath()) ("taskbar-lyrics-rs-release-" + [Guid]::NewGuid().ToString("N"))
 $stagingPackage = Join-Path $stagingRoot $packageName
 $stagingArchive = Join-Path $stagingRoot $archiveName
+$stagingPortable = Join-Path $stagingRoot $portableName
 $stagingSidecar = "$stagingArchive.sha256"
 $stagingManifest = Join-Path $stagingRoot "manifest.json"
 $stagingInstaller = Join-Path $stagingRoot $installerName
@@ -75,6 +79,8 @@ try {
         throw "Missing release executable: $builtExecutable"
     }
     Copy-Item -LiteralPath $builtExecutable -Destination (Join-Path $stagingPackage "taskbar-lyrics-rs.exe")
+    # 便携版：单个 EXE 即可运行，字体与图标已内嵌，无需任何附带目录。
+    Copy-Item -LiteralPath $builtExecutable -Destination $stagingPortable
 
     $fontsSource = Join-Path $repoRoot "assets\fonts"
     if (Test-Path -LiteralPath $fontsSource -PathType Container) {
@@ -148,7 +154,7 @@ try {
                 throw "Unsafe release replacement path: $resolvedTarget"
             }
         }
-        foreach ($target in @($outputDirectory, $archivePath, $sidecarPath, $manifestPath)) {
+        foreach ($target in @($outputDirectory, $archivePath, $portablePath, $sidecarPath, $manifestPath)) {
             if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
         }
         if ($buildInstaller -and (Test-Path -LiteralPath $installerPath)) {
@@ -159,6 +165,7 @@ try {
     New-Item -ItemType Directory -Path $publishRoot -Force | Out-Null
     Move-Item -LiteralPath $stagingPackage -Destination $outputDirectory
     Move-Item -LiteralPath $stagingArchive -Destination $archivePath
+    Move-Item -LiteralPath $stagingPortable -Destination $portablePath
     Move-Item -LiteralPath $stagingSidecar -Destination $sidecarPath
     Move-Item -LiteralPath $stagingManifest -Destination $manifestPath
     if ($buildInstaller) { Move-Item -LiteralPath $stagingInstaller -Destination $installerPath }
@@ -185,6 +192,7 @@ try {
     Write-Host "Version: $Version"
     Write-Host "Directory: $outputDirectory"
     Write-Host "Archive: $archivePath"
+    Write-Host "Portable: $portablePath"
     Write-Host "SHA256: $archiveHash"
     Write-Host "Manifest: $manifestPath"
     if ($buildInstaller) { Write-Host "Installer: $installerPath" }
