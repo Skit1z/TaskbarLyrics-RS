@@ -19,8 +19,8 @@ mod tray;
 mod ui;
 
 use gpui_kit::{
-    px, size, App, AppContext, Bounds, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
-    WindowKind, WindowOptions,
+    px, point, size, App, AppContext, Bounds, TitlebarOptions, WindowBackgroundAppearance,
+    WindowBounds, WindowKind, WindowOptions,
 };
 
 pub const OVERLAY_TITLE: &str = "taskbar-lyrics-rs-overlay-v1";
@@ -85,16 +85,24 @@ fn main() {
             Err(e) => eprintln!("tray init failed: {e}"),
         }
 
-        let bounds = Bounds::centered(None, size(px(420.0), px(48.0)), cx);
+        // 初始 bounds 直接取任务栏位置：gpui 对 show:false 的窗口把 placement 延后到
+        // activate() 才应用（CreateWindowExW 用 CW_USEDEFAULT → 逻辑尺寸停在默认的
+        // 1366×745，歌词在 745px 视口里垂直居中落进 48px 条带之外——"只显示封面"根因）。
+        // show:true + focus:false 走 SW_SHOWNOACTIVATE，placement 立即生效且不抢焦点。
+        let initial_bounds = overlay::taskbar_rect().map(|rect| {
+            Bounds {
+                origin: point(px(rect.left as f32), px(rect.top as f32)),
+                size: size(px(420.0), px((rect.bottom - rect.top) as f32)),
+            }
+        }).unwrap_or_else(|| Bounds::centered(None, size(px(420.0), px(48.0)), cx));
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_bounds: Some(WindowBounds::Windowed(initial_bounds)),
             titlebar: Some(TitlebarOptions {
                 title: Some(OVERLAY_TITLE.into()),
                 appears_transparent: true,
                 ..Default::default()
             }),
             focus: false,
-            show: false,
             kind: WindowKind::PopUp,
             is_movable: false,
             is_resizable: false,
