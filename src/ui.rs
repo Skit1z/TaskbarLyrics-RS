@@ -1004,6 +1004,11 @@ impl Render for LyricOverlay {
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                 this.cover_hovered = *hovered;
                 if !hovered { this.cover_pressed = false; }
+                // 浮窗模式贴原版：悬停封面展开控制面板，移出即收起；
+                // 任务栏模式仍保持点击切换，避免鼠标扫过任务栏误开。
+                if FLOATING_MODE.load(Ordering::SeqCst) && *hovered != this.panel_open {
+                    this.toggle_panel(cx);
+                }
                 cx.notify();
             }))
             .on_mouse_down(
