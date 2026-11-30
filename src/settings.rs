@@ -1930,7 +1930,7 @@ fn matching_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
         );
         let (t, a) = (st.title.clone(), st.artist.clone());
         for cand in &st.candidates {
-            let label = format!("{} - {}", cand.name, cand.artist);
+            let label = format!("{} - {}　[{} 分 · {}]", cand.name, cand.artist, cand.score, cand.variant);
             let (t, a) = (t.clone(), a.clone());
             let id = cand.id;
             let cand_label = label.clone();
@@ -2178,6 +2178,8 @@ fn advanced_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
                         .join("；")
                 },
             ))
+            .child(row_kv("匹配分", &format!("{}（{}）", d.best_score, d.variant)))
+            .child(row_kv("诊断说明", &d.notes.join("；")))
             .child(row_kv("最终结果", &d.source))
             .child(row_kv("歌词类型", &d.lyric_type));
     }

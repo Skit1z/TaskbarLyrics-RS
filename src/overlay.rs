@@ -938,6 +938,13 @@ pub fn lyrics_region_visible() -> bool {
     lyrics_visibility_decision(true, fullscreen, shell_layer)
 }
 
+/// 供 ui.rs 的 SmartTopmost 策略使用：前台是否为真实全屏应用（已排除外壳弹层与最小窗口）。
+pub fn fullscreen_app_active() -> bool {
+    root_foreground().is_some_and(|hwnd| {
+        foreground_is_fullscreen_app(hwnd) && !taskbar_above(hwnd)
+    })
+}
+
 #[cfg(test)]
 mod overlay_strategy_tests {
     use super::*;
