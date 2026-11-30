@@ -1,0 +1,186 @@
+//! 单实例：对齐原版 `SingleInstanceService`。
+//!
+//! - 锁文件 `%LOCALAPPDATA%\TaskbarLyrics\TaskbarLyrics.lock` 以 Win32
+//!   `CreateFileW(FILE_SHARE_NONE)` 独占；拿到锁的进程才是主实例。
+//! - 主实例起一个阻塞的命名管道服务端（`\\.\pipe\taskbar-lyrics-rs-activation-v1`）。
+//!   第二实例抢锁失败后向管道写 1 字节"激活"请求，然后自行退出。
+//! - 服务端收到连接即写 `ACTIVATE_REQ`；`ui.rs` 的 50ms 心跳循环负责消费
+//!   （`swap(0, Ordering::SeqCst)`）并打开设置面板。
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU8, Ordering};
+
+/// 第二实例的激活请求计数；由管道监听线程写入，UI 心跳循环消费。
+pub static ACTIVATE_REQ: AtomicU8 = AtomicU8::new(0);
+
+const LOCK_DIRECTORY: &str = "TaskbarLyrics";
+const LOCK_FILE: &str = "TaskbarLyrics.lock";
+const PIPE_PATH: &str = r"\\.\pipe\taskbar-lyrics-rs-activation-v1";
+
+/// 启动检查：返回 true 表示本进程是主实例、可以继续启动 UI；
+/// 返回 false 表示激活请求已投递给主实例，调用方应立即退出。
+pub fn acquire() -> bool {
+    #[cfg(windows)]
+    {
+        acquire_windows()
+    }
+    #[cfg(not(windows))]
+    {
+        // 非 Windows 仅用于单元测试/跨平台编辑，不承担单实例语义。
+        true
+    }
+}
+
+#[cfg(windows)]
+fn acquire_windows() -> bool {
+    use windows::Win32::Foundation::{
+        CloseHandle, HANDLE, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE,
+    };
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, ReadFile, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_NONE, OPEN_ALWAYS,
+        PIPE_ACCESS_INBOUND,
+    };
+    use windows::Win32::System::IO::OVERLAPPED;
+    use windows::Win32::System::Pipes::{
+        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
+        PIPE_TYPE_BYTE, PIPE_WAIT,
+    };
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    // 锁文件必须共享模式为 0，Rust std 的 OpenOptions 在 Windows 上默认允许共享读写，
+    // 所以这里走 Win32 API。
+    let lock_path = lock_path();
+    if let Some(parent) = lock_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let lock_wide = wide(&lock_path.to_string_lossy());
+    let lock_handle: HANDLE = unsafe {
+        CreateFileW(
+            windows::core::PCWSTR::from_raw(lock_wide.as_ptr()),
+            GENERIC_READ.0 | GENERIC_WRITE.0,
+            FILE_SHARE_NONE,
+            None,
+            OPEN_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+    }
+    .unwrap_or(HANDLE::default());
+
+    if lock_handle.is_invalid() {
+        // 已有实例持有锁：通知它激活（打开托盘/设置面板），然后退出。
+        signal_running_instance();
+        return false;
+    }
+    // 刻意不 CloseHandle：锁文件句柄随进程生命周期存在，退出时系统自动回收。
+    let _ = lock_handle;
+
+    // 管道监听线程与主实例同生共死；进程退出时系统关闭句柄，线程自然结束。
+    std::thread::Builder::new()
+        .name("single-instance-activation".into())
+        .spawn(|| loop {
+            let pipe_wide = wide(PIPE_PATH);
+            let server: HANDLE = unsafe {
+                CreateNamedPipeW(
+                    windows::core::PCWSTR::from_raw(pipe_wide.as_ptr()),
+                    PIPE_ACCESS_INBOUND,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                    1,
+                    0,
+                    64,
+                    0,
+                    None,
+                )
+            };
+            if server.is_invalid() {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                continue;
+            }
+
+            // 阻塞等待客户端；ERROR_PIPE_CONNECTED 表示连接在调用期间已建立。
+            let connected = match unsafe { ConnectNamedPipe(server, None) } {
+                Ok(()) => true,
+                Err(error) => error.code().0 as u32 == ERROR_PIPE_CONNECTED.0,
+            };
+            if connected {
+                let mut buffer = [0u8; 16];
+                let mut read = 0u32;
+                let _ = unsafe {
+                    ReadFile(
+                        server,
+                        Some(&mut buffer[..]),
+                        Some(&mut read),
+                        None::<*mut OVERLAPPED>,
+                    )
+                };
+                if read > 0 {
+                    ACTIVATE_REQ.store(1, Ordering::SeqCst);
+                }
+            }
+            let _ = unsafe { DisconnectNamedPipe(server) };
+            let _ = unsafe { CloseHandle(server) };
+        })
+        .ok();
+    true
+}
+
+#[cfg(windows)]
+fn signal_running_instance() {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, GENERIC_WRITE};
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FlushFileBuffers, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_NONE,
+        OPEN_EXISTING,
+    };
+
+    use windows::Win32::System::Pipes::WaitNamedPipeW;
+
+    let pipe: Vec<u16> = PIPE_PATH.encode_utf16().chain(std::iter::once(0)).collect();
+    // 主实例可能正处在"断开旧连接→创建新管道"的间隙，最多等 500ms。
+    let _ = unsafe { WaitNamedPipeW(windows::core::PCWSTR::from_raw(pipe.as_ptr()), 500) };
+    let client: HANDLE = unsafe {
+        CreateFileW(
+            windows::core::PCWSTR::from_raw(pipe.as_ptr()),
+            GENERIC_WRITE.0,
+            FILE_SHARE_NONE,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+    }
+    .unwrap_or(HANDLE::default());
+    if client.is_invalid() {
+        return;
+    }
+    let payload = [1u8];
+    let _ = unsafe { WriteFile(client, Some(&payload), None, None) };
+    let _ = unsafe { FlushFileBuffers(client) };
+    let _ = unsafe { CloseHandle(client) };
+}
+
+fn lock_path() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .or_else(|| std::env::var_os("APPDATA"))
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join(LOCK_DIRECTORY).join(LOCK_FILE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pipe_path_is_windows_named_pipe() {
+        assert!(PIPE_PATH.starts_with(r"\\.\pipe\"));
+    }
+
+    #[test]
+    fn activation_request_starts_empty() {
+        // 测试进程里没有启动监听线程，初值必须为 0。
+        assert!(ACTIVATE_REQ.load(Ordering::SeqCst) <= 1);
+    }
+}

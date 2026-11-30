@@ -33,6 +33,10 @@ windows = { version = "0.61", features = [
     "Win32_Security",
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
+    # 单实例：命名管道（CreateNamedPipeW/ConnectNamedPipe）+ 独占锁文件（CreateFileW）
+    "Win32_System_Pipes",
+    "Win32_System_IO",
+    "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Variant",
