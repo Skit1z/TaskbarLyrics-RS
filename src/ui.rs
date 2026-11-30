@@ -5,19 +5,19 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU8, O
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use gpui::prelude::FluentBuilder;
 use gpui_kit as gpui;
 use gpui_kit::{
-    px, rgba, rgb, point, size, AppContext, Bounds, Context, Entity, IntoElement, InteractiveElement,
+    px, rgba, rgb, point, size, AppContext, Bounds, Context, IntoElement, InteractiveElement,
     MouseButton, ParentElement, Render, Styled, Window, WindowHandle, WindowBackgroundAppearance,
     WindowBounds, WindowKind, WindowOptions, TitlebarOptions,
 };
 use windows::Storage::Streams::{DataReader, IRandomAccessStreamReference};
 
-use crate::lyrics::{Line, Lyrics, Word};
-use crate::{netease, overlay, settings, smtc, tray};
+use crate::lyrics::{Lyrics, Word};
+use crate::lyric_view::{Colors, Frame, Presentation};
+use crate::{config, netease, overlay, settings, smtc, tray};
 
-// ===== 用户设置（原子量，设置窗口/托盘共同读写） =====
+// ===== 用户设置（原子量，设置窗口/托盘共同读写；唯一事实来源，随 config 落盘） =====
 pub static SHOW_TRANSLATION: AtomicBool = AtomicBool::new(true);
 pub static WORD_SCAN_ON: AtomicBool = AtomicBool::new(true);
 pub static LYRICS_VISIBLE: AtomicBool = AtomicBool::new(true);
@@ -26,8 +26,10 @@ pub static TRACK_OFFSET_MS: AtomicI64 = AtomicI64::new(0);
 pub static SEEK_MS: AtomicI64 = AtomicI64::new(-1);
 pub static OVERLAY_WIDTH: AtomicI32 = AtomicI32::new(420);
 pub static SCALE_PERCENT: AtomicU32 = AtomicU32::new(100);
-/// 全屏应用激活时自动隐藏（退出后恢复）；由 300ms 轮询写入，渲染/定位循环读取
-pub static FULLSCREEN_HIDDEN: AtomicBool = AtomicBool::new(false);
+/// 频谱显示模式：0=无 1=仅纯音乐 2=纯音乐或没找到歌词 3=始终（托盘"显示频谱"）
+pub static SPECTRUM_MODE: AtomicU8 = AtomicU8::new(0);
+/// Actual taskbar visibility, maintained independently of media/network requests.
+pub static TASKBAR_HIDDEN: AtomicBool = AtomicBool::new(true);
 
 // 面板按钮 → 轮询循环下发命令（0=无，1=播放/暂停，2=下一首，3=上一首）
 static MEDIA_CMD: AtomicU8 = AtomicU8::new(0);
@@ -40,12 +42,9 @@ struct Palette {
 
 const ALPHA_DIM: u32 = 0xCC;
 const FONT: &str = "Microsoft YaHei UI";
-const TEXT_SIZE_PX: f32 = 15.0;
-const SUB_SIZE_PX: f32 = 12.0;
 const COVER_SIZE_PX: f32 = 40.0;
 
 const POLL_MS: u64 = 300;
-const SMOOTH_FRAME_MS: u64 = 40;
 const REPOSITION_EVERY_TICKS: u32 = 8;
 
 fn palette(light: bool) -> Palette {
@@ -138,13 +137,45 @@ pub struct LyricOverlay {
     panel_state: Arc<Mutex<PanelShared>>,
     tick: u32,
     overlay_pinned: bool,
+    overlay_shown: bool,
     light_ui: bool,
-    /// 换行动画起点（原版：新行自下方滑入并淡入，~200ms ease-out）
-    line_changed_at: Option<std::time::Instant>,
-    last_line_start: u64,
+    presentation: Presentation,
+    /// 浮窗拖动中的抓取状态（物理像素）；None = 未拖动
+    drag: Option<DragState>,
+}
+
+/// 浮窗拖动：按下时记 grab 点与窗口原点，移动时按差值搬窗口，松开落盘。
+#[derive(Clone, Copy)]
+struct DragState {
+    grab_x: f32,
+    grab_y: f32,
+    win_x: i32,
+    win_y: i32,
 }
 
 impl LyricOverlay {
+    /// Isolated animation preview: no media commands, tray or window positioning.
+    pub fn preview() -> Self {
+        let mut view = Self::new();
+        TASKBAR_HIDDEN.store(false, Ordering::SeqCst);
+        let mut raw = String::new();
+        for i in 0..60 {
+            let start = i * 2400;
+            raw.push_str(&format!("[{start},2400]({start},800,0)连续({},800,0)扫描({},800,0)与平滑换行\n", start + 800, start + 1600));
+        }
+        let mut lyrics = crate::lyrics::build("", "", &raw);
+        for line in lyrics.lines.iter_mut().skip(3).take(3) {
+            line.translation = Some("Translation pair rolls together".into());
+        }
+        view.lyrics = Some(Arc::new(lyrics));
+        view.track = Some(smtc::TrackSnapshot {
+            title: "动画预览".into(), artist: String::new(), song_id: None,
+            playing: true, position_ms: 0, duration_ms: None, source: String::new(),
+            thumb: None, observed_at: std::time::Instant::now(),
+        });
+        view
+    }
+
     pub fn new() -> Self {
         Self {
             track: None,
@@ -160,29 +191,24 @@ impl LyricOverlay {
             panel_state: Arc::new(Mutex::new(PanelShared::default())),
             tick: 0,
             overlay_pinned: false,
+            overlay_shown: false,
             light_ui: false,
-            line_changed_at: None,
-            last_line_start: 0,
+            presentation: Presentation::default(),
+            drag: None,
         }
     }
 
     pub fn start(&mut self, cx: &mut Context<Self>) {
-        // 平滑重绘：SMTC 快照的位置是插值的，40ms 一帧让逐词变色精确落在词边界
+        // Visibility must keep updating even while a lyric request is pending.
+        self.sync_visibility(cx);
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(SMOOTH_FRAME_MS))
-                    .await;
-                // 每 40ms 重申置顶：点击任务栏等把我们压下去时立即自愈
-                if LYRICS_VISIBLE.load(Ordering::SeqCst)
-                    && !FULLSCREEN_HIDDEN.load(Ordering::SeqCst)
-                {
-                    overlay::ensure_topmost(crate::OVERLAY_TITLE);
+                cx.background_executor().timer(Duration::from_millis(100)).await;
+                if this.update(cx, |state, cx| state.sync_visibility(cx)).is_err() {
+                    break;
                 }
-                let _ = this.update(cx, |_, cx| cx.notify());
             }
-        })
-        .detach();
+        }).detach();
 
         cx.spawn(async move |this, cx| {
             let mut smtc: Option<smtc::Smtc> = None;
@@ -209,19 +235,6 @@ impl LyricOverlay {
                 if seek >= 0 {
                     if let Some(s) = &smtc {
                         s.change_position(seek as u64).await;
-                    }
-                }
-
-                // 全屏应用（游戏/全屏视频）时自动隐藏，退出后恢复。
-                // 原版歌词嵌在任务栏里、全屏时被系统连任务栏一起盖掉；
-                // 我们是独立置顶窗口，需要主动隐藏来复刻这一行为。
-                let fs = overlay::is_fullscreen_app_active();
-                let was = FULLSCREEN_HIDDEN.swap(fs, Ordering::SeqCst);
-                if fs != was {
-                    if fs {
-                        overlay::set_visible(crate::OVERLAY_TITLE, false);
-                    } else if LYRICS_VISIBLE.load(Ordering::SeqCst) {
-                        overlay::set_visible(crate::OVERLAY_TITLE, true);
                     }
                 }
 
@@ -259,7 +272,7 @@ impl LyricOverlay {
                             if let Ok(mut shared) = state.panel_state.lock() {
                                 shared.cover = img;
                             }
-                            cx.notify();
+                            state.notify_visible(cx);
                         });
                     }
                     None => {}
@@ -267,6 +280,33 @@ impl LyricOverlay {
             }
         })
         .detach();
+    }
+
+    fn notify_visible(&self, cx: &mut Context<Self>) {
+        if self.overlay_shown { cx.notify(); }
+    }
+
+    fn sync_visibility(&mut self, cx: &mut Context<Self>) {
+        TASKBAR_HIDDEN.store(!overlay::taskbar_is_visible(), Ordering::SeqCst);
+        let show = LYRICS_VISIBLE.load(Ordering::SeqCst)
+            && !TASKBAR_HIDDEN.load(Ordering::SeqCst);
+        if show != self.overlay_shown {
+            self.overlay_shown = show;
+            self.overlay_pinned = false;
+            if show {
+                if !FLOATING_MODE.load(Ordering::SeqCst) {
+                    self.overlay_pinned = overlay::apply_overlay(
+                        crate::OVERLAY_TITLE, OVERLAY_WIDTH.load(Ordering::SeqCst));
+                }
+                overlay::set_visible(crate::OVERLAY_TITLE, true);
+                cx.notify(); // Restart frame demand after restoring the taskbar.
+            } else {
+                overlay::set_visible(crate::OVERLAY_TITLE, false);
+                self.close_panel(cx);
+                self.presentation = Presentation::default();
+            }
+        }
+        if show { overlay::ensure_topmost(crate::OVERLAY_TITLE); }
     }
 
     /// 一次轮询：托盘命令、窗口维护、吸收快照、安排取词/取封面。
@@ -278,7 +318,7 @@ impl LyricOverlay {
         self.tick = self.tick.wrapping_add(1);
 
         // 全屏隐藏时收起控制面板（全屏下无意义且会遮挡）
-        if FULLSCREEN_HIDDEN.load(Ordering::SeqCst) && self.panel.is_some() {
+        if TASKBAR_HIDDEN.load(Ordering::SeqCst) && self.panel.is_some() {
             self.close_panel(cx);
         }
 
@@ -286,15 +326,20 @@ impl LyricOverlay {
         match tray::TRAY_CMD.swap(tray::CMD_NONE, Ordering::SeqCst) {
             tray::CMD_NONE => {}
             tray::CMD_TOGGLE_VISIBLE => {
-                let now = !LYRICS_VISIBLE.load(Ordering::SeqCst);
-                LYRICS_VISIBLE.store(now, Ordering::SeqCst);
-                overlay::set_visible(crate::OVERLAY_TITLE, now);
+                let now = LYRICS_VISIBLE.load(Ordering::SeqCst);
+                config::with(true, |c| c.lyrics_visible = now);
+                self.sync_visibility(cx);
             }
+            // 开关已在事件源头（托盘/热键处理器）翻转，这里只落盘 + 重绘
             tray::CMD_TOGGLE_TRANSLATION => {
-                cx.notify();
+                config::with(true, |c| {
+                    c.show_translation = SHOW_TRANSLATION.load(Ordering::SeqCst)
+                });
+                self.notify_visible(cx);
             }
             tray::CMD_TOGGLE_WORD_SCAN => {
-                cx.notify();
+                config::with(true, |c| c.word_scan = WORD_SCAN_ON.load(Ordering::SeqCst));
+                self.notify_visible(cx);
             }
             tray::CMD_OPEN_SETTINGS => {
                 settings::toggle_window(cx);
@@ -302,11 +347,14 @@ impl LyricOverlay {
             tray::CMD_EXIT => std::process::exit(0),
             tray::CMD_TOGGLE_PANEL => self.toggle_panel(cx),
             tray::CMD_FLOATING_MODE => {
-                FLOATING_MODE.store(true, Ordering::SeqCst);
+                config::with(true, |c| c.floating_mode = true);
                 self.overlay_pinned = false;
             }
             tray::CMD_TASKBAR_MODE => {
-                FLOATING_MODE.store(false, Ordering::SeqCst);
+                config::with(true, |c| {
+                    c.floating_mode = false;
+                    c.floating_pos = None; // 回任务栏模式清除浮窗记忆位
+                });
                 self.overlay_pinned = false;
             }
             code if (10..=14).contains(&code) => {
@@ -323,27 +371,36 @@ impl LyricOverlay {
                     (TRACK_OFFSET_MS.load(Ordering::SeqCst) + delta).clamp(-5000, 5000)
                 };
                 TRACK_OFFSET_MS.store(now, Ordering::SeqCst);
+                config::with(true, |c| c.offset_ms = now);
+            }
+            code if (20..=23).contains(&code) => {
+                let mode = code - 20;
+                config::with(true, |c| c.spectrum_mode = mode);
+                self.notify_visible(cx);
             }
             _ => {}
         }
 
+        // 菜单勾选态回写（muda Rc 句柄只在主线程可用，轮询正跑在主线程）
+        if self.tick % REPOSITION_EVERY_TICKS == 0 {
+            tray::sync_checks();
+        }
+
         // ===== 窗口定位 =====
-        // 全屏隐藏期间跳过定位（place_window 带 SWP_SHOWWINDOW，执行会把窗口顶回来）
-        if !FULLSCREEN_HIDDEN.load(Ordering::SeqCst)
+        // 全屏隐藏期间跳过定位（place_window 带 SWP_SHOWWINDOW，执行会把窗口顶回来）；
+        // 浮窗拖动中只跟随鼠标（定时重定位会把窗口拽回去）
+        let dragging = self.drag.is_some();
+        if !TASKBAR_HIDDEN.load(Ordering::SeqCst)
+            && !dragging
             && LYRICS_VISIBLE.load(Ordering::SeqCst)
             && (!self.overlay_pinned || self.tick % REPOSITION_EVERY_TICKS == 0)
         {
             if FLOATING_MODE.load(Ordering::SeqCst) {
                 if let Some(rect) = overlay::taskbar_rect() {
                     let w = OVERLAY_WIDTH.load(Ordering::SeqCst).min(rect.right - rect.left);
-                    let y = (rect.top - 64).max(0);
-                    if overlay::apply_window_rect(
-                        crate::OVERLAY_TITLE,
-                        rect.left + 60,
-                        y,
-                        w,
-                        48,
-                    ) {
+                    let (fx, fy) = config::peek(|c| c.floating_pos)
+                        .unwrap_or((rect.left + 60, (rect.top - 64).max(0)));
+                    if overlay::apply_window_rect(crate::OVERLAY_TITLE, fx, fy, w, 48) {
                         self.overlay_pinned = true;
                     }
                 }
@@ -411,7 +468,7 @@ impl LyricOverlay {
                     }
                     Some(t0) => {
                         if t0.elapsed() < Duration::from_secs(5) {
-                            cx.notify();
+                            self.notify_visible(cx);
                             return None;
                         }
                     }
@@ -437,7 +494,7 @@ impl LyricOverlay {
             }
         }
 
-        cx.notify();
+        self.notify_visible(cx);
         None
     }
 
@@ -449,15 +506,16 @@ impl LyricOverlay {
                 .unwrap_or(false);
             self.lyrics = lyrics.map(Arc::new);
             self.fetching = false;
-            cx.notify();
+            self.notify_visible(cx);
         }
     }
 
     /// 封面点击：开/关任务栏上方的控制面板。
     fn toggle_panel(&mut self, cx: &mut Context<Self>) {
+        if !self.overlay_shown { return; }
         if let Some(handle) = self.panel.take() {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
-            cx.notify();
+            self.notify_visible(cx);
             return;
         }
 
@@ -491,25 +549,26 @@ impl LyricOverlay {
             self.panel = Some(handle);
             overlay::apply_window_rect(crate::PANEL_TITLE, x, y, w, h);
         }
-        cx.notify();
+        self.notify_visible(cx);
     }
 
     fn close_panel(&mut self, cx: &mut Context<Self>) {
         if let Some(handle) = self.panel.take() {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
-            cx.notify();
+            self.notify_visible(cx);
         }
     }
 }
 
 impl Render for LyricOverlay {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !LYRICS_VISIBLE.load(Ordering::SeqCst) || TASKBAR_HIDDEN.load(Ordering::SeqCst) {
+            return gpui::div().into_any_element();
+        }
         let pal = palette(self.light_ui);
         let track = self.track.clone();
         let lyrics = self.lyrics.clone();
         let scale = SCALE_PERCENT.load(Ordering::SeqCst) as f32 / 100.0;
-        let main_size = px(TEXT_SIZE_PX * scale);
-        let sub_size = px(SUB_SIZE_PX * scale);
         let cover_px = px(COVER_SIZE_PX * scale);
 
         // 封面：方形，点击开关控制面板
@@ -541,121 +600,69 @@ impl Render for LyricOverlay {
             );
         }
 
-        // 歌词列（固定两行结构：副行无内容时也占位，防止垂直重排上跳）
-        let mut lyrics_col = gpui::div()
-            .flex()
-            .flex_col()
-            .justify_center()
-            .overflow_hidden()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .pl_1()
-            .font_family(FONT);
-
-        // 换行动画进度：新行自下方滑入，200ms ease-out cubic（对齐原版平滑切换）
-        let mut anim: f32 = 1.0;
-        if let (Some(track), Some(lyrics)) = (track.as_ref(), lyrics.as_ref()) {
-            let pos_now = track
-                .effective_position_ms()
-                .saturating_add_signed(TRACK_OFFSET_MS.load(Ordering::SeqCst));
-            let cur_start = lyrics.line_at(pos_now).map(|l| l.start_ms).unwrap_or(u64::MAX);
-            if cur_start != self.last_line_start {
-                self.last_line_start = cur_start;
-                self.line_changed_at = Some(std::time::Instant::now());
-            }
-            if let Some(t0) = self.line_changed_at {
-                let t = (t0.elapsed().as_millis() as f32 / 200.0).min(1.0);
-                anim = 1.0 - (1.0 - t).powi(3);
-            }
-        }
-        let slide = px((1.0 - anim) * 6.0 * scale);
-
-        if let (Some(track), Some(lyrics)) = (track.as_ref(), lyrics.as_ref()) {
-            let pos = track
-                .effective_position_ms()
-                .saturating_add_signed(TRACK_OFFSET_MS.load(Ordering::SeqCst));
+        let position = track.as_ref().map(|t| t.effective_position_ms()
+            .saturating_add_signed(TRACK_OFFSET_MS.load(Ordering::SeqCst))).unwrap_or(0);
+        let frame = if let (Some(track), Some(lyrics)) = (track.as_ref(), lyrics.as_ref()) {
             if lyrics.is_pure_music() {
-                lyrics_col = lyrics_col
-                    .child(
-                        gpui::div()
-                            .text_size(main_size)
-                            .line_height(px(20.0 * scale))
-                            .relative()
-                            .top(slide)
-                            .text_color(rgba(pal.unsung << 8 | ALPHA_DIM))
-                            .child("纯音乐"),
-                    )
-                    .child(empty_sub_row(sub_size, scale));
-            } else if let Some(line) = lyrics.line_at(pos) {
-                lyrics_col = lyrics_col
-                    .child(render_karaoke_line(lyrics.word_level, line, pos, &pal, scale, slide));
-
-                let mut sub = String::new();
-                if SHOW_TRANSLATION.load(Ordering::SeqCst) {
-                    sub = line
-                        .translation
-                        .clone()
-                        .or_else(|| lyrics.next_line(pos).map(|l| plain_text(&l.words)))
-                        .unwrap_or_default();
+                Frame::placeholder("纯音乐".into())
+            } else if let Some(line) = lyrics.line_at(position) {
+                let secondary = if SHOW_TRANSLATION.load(Ordering::SeqCst) {
+                    line.translation.clone()
+                        .or_else(|| lyrics.next_line(position).map(|next| plain_text(&next.words)))
+                        .unwrap_or_default()
+                } else { String::new() };
+                Frame {
+                    song: track.key(),
+                    line: line.clone(),
+                    next_start: lyrics.next_line(position).map(|line| line.start_ms),
+                    translated: line.translation.is_some() && SHOW_TRANSLATION.load(Ordering::SeqCst),
+                    secondary,
+                    scan: lyrics.word_level && WORD_SCAN_ON.load(Ordering::SeqCst),
+                    position_ms: position,
                 }
-                // 注意：sub 必须是样式 div 的 child。曾误作兄弟节点挂到 lyrics_col 上，
-                // 裸字符串自带的默认行盒把整体撑爆、两行歌词一起被裁——文本截断的元凶之一。
-                lyrics_col = lyrics_col.child(
-                    gpui::div()
-                        .text_size(sub_size)
-                        .line_height(px(17.0 * scale))
-                        .h(px(17.0 * scale))
-                        .relative()
-                        .top(slide * 0.6)
-                        .text_color(rgba(pal.dim << 8 | ALPHA_DIM))
-                        .overflow_hidden()
-                        .child(sub),
-                );
-            } else if let Some(first) = lyrics.lines.first() {
-                lyrics_col = lyrics_col
-                    .child(
-                        gpui::div()
-                            .text_size(main_size)
-                            .line_height(px(20.0 * scale))
-                            .text_color(rgba(pal.dim << 8 | ALPHA_DIM))
-                            .overflow_hidden()
-                            .child(plain_text(&first.words)),
-                    )
-                    .child(empty_sub_row(sub_size, scale));
             } else {
-                lyrics_col = lyrics_col
-                    .child(
-                        gpui::div()
-                            .text_size(main_size)
-                            .line_height(px(20.0 * scale))
-                            .text_color(rgba(pal.unsung << 8 | ALPHA_DIM))
-                            .overflow_hidden()
-                            .child("…"),
-                    )
-                    .child(empty_sub_row(sub_size, scale));
+                Frame::placeholder(lyrics.lines.first().map(|line| plain_text(&line.words)).unwrap_or_else(|| "…".into()))
             }
         } else {
-            let placeholder = match track.as_ref() {
-                Some(t) => {
-                    if self.fetching {
-                        format!("{} - {}　·　找歌词中", t.title, t.artist)
-                    } else {
-                        format!("{} - {}　·　暂无歌词", t.title, t.artist)
-                    }
-                }
-                None => "等待播放…".to_string(),
-            };
+            Frame::placeholder(match track.as_ref() {
+                Some(t) if self.fetching => format!("{} - {}　·　找歌词中", t.title, t.artist),
+                Some(t) => format!("{} - {}　·　暂无歌词", t.title, t.artist),
+                None => "等待播放…".into(),
+            })
+        };
+        let now = std::time::Instant::now();
+        self.presentation.update(frame, now);
+        if (track.as_ref().is_some_and(|t| t.playing) || self.presentation.animating(now))
+            && LYRICS_VISIBLE.load(Ordering::SeqCst)
+            && !TASKBAR_HIDDEN.load(Ordering::SeqCst)
+        {
+            window.request_animation_frame();
+        }
+        let lyrics_col = gpui::div()
+            .flex_1().min_w_0().h_full().pl_1().overflow_hidden()
+            .child(self.presentation.element(Colors {
+                base: pal.unsung, sung: pal.sung, secondary: pal.dim,
+            }, scale, now));
+
+        // 浮窗模式：歌词区可拖动（封面保留给面板开关，不冲突）
+        let mut lyrics_col = lyrics_col;
+        if FLOATING_MODE.load(Ordering::SeqCst) {
             lyrics_col = lyrics_col
-                .child(
-                    gpui::div()
-                        .text_size(main_size)
-                        .line_height(px(20.0 * scale))
-                        .text_color(rgba(pal.unsung << 8 | ALPHA_DIM))
-                        .overflow_hidden()
-                        .child(placeholder),
-                )
-                .child(empty_sub_row(sub_size, scale));
+                .cursor(gpui::CursorStyle::ClosedHand)
+                .on_mouse_down(MouseButton::Left, cx.listener(
+                    |this, ev: &gpui::MouseDownEvent, _window, cx| {
+                        let Some((x, y, _, _)) = overlay::window_rect(crate::OVERLAY_TITLE)
+                        else { return };
+                        this.drag = Some(DragState {
+                            grab_x: ev.position.x.into(),
+                            grab_y: ev.position.y.into(),
+                            win_x: x,
+                            win_y: y,
+                        });
+                        this.overlay_pinned = true; // 拖动期间挂起定时重定位
+                        this.notify_visible(cx);
+                    },
+                ));
         }
 
         gpui::div()
@@ -664,70 +671,37 @@ impl Render for LyricOverlay {
             .overflow_hidden()
             .h_full()
             .w_full()
-            .on_mouse_move(cx.listener(|_, _, _, cx| cx.notify()))
+            .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _window, cx| {
+                if let Some(drag) = this.drag {
+                    let dx = f32::from(ev.position.x) - drag.grab_x;
+                    let dy = f32::from(ev.position.y) - drag.grab_y;
+                    let nx = drag.win_x + dx.round() as i32;
+                    let ny = drag.win_y + dy.round() as i32;
+                    let w = OVERLAY_WIDTH.load(Ordering::SeqCst);
+                    overlay::apply_window_rect(crate::OVERLAY_TITLE, nx, ny, w, 48);
+                }
+                cx.notify();
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(
+                |this, _ev: &gpui::MouseUpEvent, _window, cx| {
+                    if let Some(drag) = this.drag.take() {
+                        // 松开落盘：从窗口现矩形取最终位置（越界拖动时的真实落点）
+                        if let Some((x, y, _, _)) = overlay::window_rect(crate::OVERLAY_TITLE) {
+                            let _ = (drag.win_x, drag.win_y);
+                            config::with(true, |c| c.floating_pos = Some((x, y)));
+                        }
+                        this.notify_visible(cx);
+                    }
+                },
+            ))
             .child(cover_cell)
             .child(lyrics_col)
+            .into_any_element()
     }
-}
-
-fn empty_sub_row(sub_size: gpui::Pixels, scale: f32) -> gpui::AnyElement {
-    gpui::div()
-        .text_size(sub_size)
-        .line_height(px(17.0 * scale))
-        .h(px(17.0 * scale))
-        .into_any_element()
 }
 
 fn plain_text(words: &[Word]) -> String {
     words.iter().map(|w| w.text.as_str()).collect()
-}
-
-/// 当前行：逐词卡拉OK（YRC 多词，可被"逐字扫描"开关降级）或整行变色。
-fn render_karaoke_line(
-    word_level: bool,
-    line: &Line,
-    pos_ms: u64,
-    pal: &Palette,
-    scale: f32,
-    slide: gpui::Pixels,
-) -> gpui::AnyElement {
-    let mut row = gpui::div()
-        .flex()
-        .flex_row()
-        .overflow_hidden()
-        .relative()
-        .top(slide)
-        .text_size(px(TEXT_SIZE_PX * scale))
-        .line_height(px(20.0 * scale));
-
-    if word_level && WORD_SCAN_ON.load(Ordering::SeqCst) && line.words.len() > 1 {
-        for word in &line.words {
-            let sung = pos_ms >= word.end_ms;
-            let active = pos_ms >= word.start_ms && !sung;
-            let color = if sung || active { pal.sung } else { pal.unsung };
-            row = row.child(
-                gpui::div()
-                    .flex_none()
-                    .text_color(rgb(color))
-                    .child(word.text.clone()),
-            );
-        }
-    } else {
-        let text = plain_text(&line.words);
-        let color = if pos_ms >= line.start_ms {
-            pal.sung
-        } else {
-            pal.unsung
-        };
-        row = row.child(
-            gpui::div()
-                .flex_none()
-                .text_color(rgb(color))
-                .child(text),
-        );
-    }
-
-    row.into_any_element()
 }
 
 /// SMTC 封面字节流 → 解码 → BGRA RenderImage（手册 3.3：需交换 R/B 通道）。
@@ -797,6 +771,14 @@ pub struct ControlPanel {
 }
 
 impl ControlPanel {
+    pub fn preview(cx: &mut Context<Self>) -> Self {
+        Self::new(Arc::new(Mutex::new(PanelShared {
+            title: "Dance The Night (From Barbie The Album)".into(),
+            artist: "Dua Lipa".into(), playing: true, cover: None,
+            position_ms: 168_000, duration_ms: Some(175_000), source_name: "网易云音乐",
+        })), cx)
+    }
+
     fn new(state: Arc<Mutex<PanelShared>>, cx: &mut Context<Self>) -> Self {
         // 面板重绘：进度条 100ms 一帧足够平滑
         cx.spawn(async move |this, cx| {
@@ -804,7 +786,9 @@ impl ControlPanel {
                 cx.background_executor()
                     .timer(Duration::from_millis(100))
                     .await;
-                let _ = this.update(cx, |_, cx| cx.notify());
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
             }
         })
         .detach();
@@ -840,7 +824,9 @@ impl Render for ControlPanel {
             0.0
         };
 
-        let mut panel = gpui::div()
+        let panel = gpui::div()
+            .relative()
+            .overflow_hidden()
             .flex()
             .flex_col()
             .justify_center()
@@ -863,21 +849,26 @@ impl Render for ControlPanel {
             .justify_center()
             .overflow_hidden()
             .flex_1()
-            .min_w_0();
+            .min_w_0()
+            .h(px(64.0));
         info_col = info_col.child(
             gpui::div()
                 .text_size(px(14.0))
                 .line_height(px(18.0))
+                .h(px(18.0))
+                .flex_none()
                 .text_color(rgb(0xF0F0F0))
-                .overflow_hidden()
+                .truncate()
                 .child(title),
         );
         info_col = info_col.child(
             gpui::div()
                 .text_size(px(11.5))
                 .line_height(px(15.0))
+                .h(px(15.0))
+                .flex_none()
                 .text_color(rgba(0xB9B9B9D9))
-                .overflow_hidden()
+                .truncate()
                 .child(artist),
         );
         // 来源行：红色音符 + 来源名
@@ -902,7 +893,7 @@ impl Render for ControlPanel {
                 ),
         );
 
-        let mut buttons = gpui::div().flex().flex_row().items_center().gap_1();
+        let mut buttons = gpui::div().flex_none().flex().flex_row().items_center().gap_1();
         for (glyph_default, cmd) in [("prev.svg", 3u8), ("pause.svg", 1u8), ("next.svg", 2u8)] {
             let glyph = if glyph_default == "pause.svg" && !playing {
                 "play.svg"
@@ -935,6 +926,9 @@ impl Render for ControlPanel {
         }
 
         let top_row = gpui::div()
+            .flex_none()
+            .h(px(64.0))
+            .w_full()
             .flex()
             .flex_row()
             .items_center()
@@ -968,66 +962,54 @@ impl Render for ControlPanel {
             .child(info_col)
             .child(buttons);
 
-        // 下排：当前时间 + 进度条（点击跳转）+ 总时长
+        // Capture only this track's bounds; using the panel's width makes the
+        // fill overrun the duration label and also gives wrong seek positions.
         let seek_bounds = std::rc::Rc::clone(&self.seek_bounds);
-        let seek_bounds_for_paint = std::rc::Rc::clone(&self.seek_bounds);
+        let sink = std::rc::Rc::clone(&self.seek_bounds);
         let track_bar = gpui::div()
             .id("seek-track")
-            .flex_1()
-            .min_w_0()
-            .h(px(14.0))
-            .flex()
-            .items_center()
+            .flex_1().min_w_0().h(px(14.0))
             .on_mouse_down(MouseButton::Left, move |ev: &gpui::MouseDownEvent, _, _| {
                 if let Some(bounds) = seek_bounds.get() {
-                    let x = ev.position.x - bounds.origin.x;
-                    let frac = (f32::from(x) / f32::from(bounds.size.width)).clamp(0.0, 1.0);
-                    if duration > 0 {
-                        SEEK_MS.store((frac * duration as f32) as i64, Ordering::SeqCst);
+                    if let Some(target) = seek_position(
+                        f32::from(ev.position.x - bounds.origin.x),
+                        f32::from(bounds.size.width), duration,
+                    ) {
+                        SEEK_MS.store(target as i64, Ordering::SeqCst);
                     }
                 }
             })
-            .child({
-                // 已播放部分的宽度按捕获的 bounds 实时换算（gpui 无百分比宽度）
-                let fill_w = match seek_bounds_for_paint.get() {
-                    Some(b) => f32::from(b.size.width) * fraction,
-                    None => 0.0,
-                };
-                gpui::div()
-                    .relative()
-                    .w_full()
-                    .h(px(3.0))
-                    .rounded_full()
-                    .bg(rgb(0x4D4D4D))
-                    .child(
-                        gpui::div()
-                            .absolute()
-                            .left_0()
-                            .top_0()
-                            .h_full()
-                            .rounded_full()
-                            .bg(rgb(0xE8E8E8))
-                            .w(px(fill_w)),
-                    )
-                    .child(
-                        gpui::div()
-                            .absolute()
-                            .h(px(9.0))
-                            .w(px(9.0))
-                            .rounded_full()
-                            .bg(rgb(0xEDEDED))
-                            .top(px(-3.0))
-                            .left(px((fill_w - 4.0).max(0.0))),
-                    )
-            });
+            .child(gpui::canvas(
+                move |bounds, _, _| { sink.set(Some(bounds)); },
+                move |bounds, _, window, _| {
+                    let width = f32::from(bounds.size.width);
+                    let y = bounds.origin.y + (bounds.size.height - px(3.0)) / 2.0;
+                    let bar = Bounds::new(point(bounds.origin.x, y), size(bounds.size.width, px(3.0)));
+                    let fill = Bounds::new(bar.origin, size(px(width * fraction), px(3.0)));
+                    window.paint_quad(gpui::fill(bar, rgb(0x4D4D4D)).corner_radii(px(1.5)));
+                    window.paint_quad(gpui::fill(fill, rgb(0xE8E8E8)).corner_radii(px(1.5)));
+                    let diameter = width.min(9.0).max(0.0);
+                    let x = (width * fraction - diameter / 2.0).clamp(0.0, (width - diameter).max(0.0));
+                    let thumb = Bounds::new(
+                        point(bounds.origin.x + px(x), bounds.origin.y + (bounds.size.height - px(diameter)) / 2.0),
+                        size(px(diameter), px(diameter)),
+                    );
+                    window.paint_quad(gpui::fill(thumb, rgb(0xEDEDED)).corner_radii(px(diameter / 2.0)));
+                },
+            ).size_full());
 
         let bottom_row = gpui::div()
+            .flex_none()
+            .h(px(14.0))
+            .w_full()
             .flex()
             .flex_row()
             .items_center()
             .gap_2()
             .child(
                 gpui::div()
+                    .flex_none()
+                    .whitespace_nowrap()
                     .text_size(px(10.0))
                     .text_color(rgba(0xB9B9B9D9))
                     .child(fmt_time(pos_ms)),
@@ -1035,23 +1017,35 @@ impl Render for ControlPanel {
             .child(track_bar)
             .child(
                 gpui::div()
+                    .flex_none()
+                    .whitespace_nowrap()
                     .text_size(px(10.0))
                     .text_color(rgba(0xB9B9B9D9))
                     .child(fmt_time(duration)),
             );
 
-        // 进度条 bounds 捕获（canvas prepaint，手册 3.4）
-        let sink = std::rc::Rc::clone(&self.seek_bounds);
-        let bounds_capture = gpui::canvas(
-            move |bounds, _window, _cx| {
-                sink.set(Some(bounds));
-            },
-            |_, _, _, _| {},
-        )
-        .absolute()
-        .size_full();
+        panel.child(top_row).child(bottom_row)
+    }
+}
 
-        panel = panel.child(top_row).child(bottom_row).child(bounds_capture);
-        panel
+
+fn seek_position(x: f32, width: f32, duration_ms: u64) -> Option<u64> {
+    if width <= 0.0 || duration_ms == 0 { return None; }
+    Some(((x / width).clamp(0.0, 1.0) * duration_ms as f32).round() as u64)
+}
+
+#[cfg(test)]
+mod panel_tests {
+    use super::*;
+
+    #[test]
+    fn seek_uses_track_local_coordinates_and_clamps_edges() {
+        assert_eq!(seek_position(0.0, 240.0, 180_000), Some(0));
+        assert_eq!(seek_position(120.0, 240.0, 180_000), Some(90_000));
+        assert_eq!(seek_position(240.0, 240.0, 180_000), Some(180_000));
+        assert_eq!(seek_position(-10.0, 240.0, 180_000), Some(0));
+        assert_eq!(seek_position(300.0, 240.0, 180_000), Some(180_000));
+        assert_eq!(seek_position(100.0, 0.0, 180_000), None);
+        assert_eq!(seek_position(100.0, 240.0, 0), None);
     }
 }

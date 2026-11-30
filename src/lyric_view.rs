@@ -1,0 +1,294 @@
+//! Fixed lyric viewport, continuous scan masks and retained line transitions.
+use std::time::{Duration, Instant};
+
+use gpui_kit::{self as gpui, px, point, size, Bounds, IntoElement, Styled};
+
+use crate::lyrics::{Line, Word};
+
+pub const FONT: &str = "Microsoft YaHei UI";
+const MAIN_SIZE: f32 = 15.0;
+const SUB_SIZE: f32 = 12.0;
+const MAIN_HEIGHT: f32 = 20.0;
+const SUB_HEIGHT: f32 = 17.0;
+
+#[derive(Clone)]
+pub struct Frame {
+    pub song: String,
+    pub line: Line,
+    pub next_start: Option<u64>,
+    pub secondary: String,
+    pub translated: bool,
+    pub scan: bool,
+    pub position_ms: u64,
+}
+
+impl Frame {
+    pub fn placeholder(text: String) -> Self {
+        Self {
+            song: String::new(),
+            line: Line {
+                start_ms: 0,
+                end_ms: 0,
+                words: vec![Word { start_ms: 0, end_ms: 0, text }],
+                translation: None,
+            },
+            next_start: None,
+            secondary: String::new(),
+            translated: false,
+            scan: false,
+            position_ms: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Colors {
+    pub base: u32,
+    pub sung: u32,
+    pub secondary: u32,
+}
+
+#[derive(Default)]
+pub struct Presentation {
+    current: Option<Frame>,
+    outgoing: Option<Frame>,
+    started: Option<Instant>,
+}
+
+impl Presentation {
+    pub fn update(&mut self, frame: Frame, now: Instant) {
+        if let Some(old) = &self.current {
+            let changed = old.song != frame.song || old.line.start_ms != frame.line.start_ms;
+            if changed {
+                // Only roll an adjacent playback line. Seeking, song changes and
+                // initial loading must not animate unrelated text into the same slot.
+                let adjacent = old.song == frame.song
+                    && !frame.song.is_empty()
+                    && old.next_start == Some(frame.line.start_ms)
+                    && frame.position_ms.abs_diff(old.position_ms) < 1_000;
+                self.outgoing = adjacent.then(|| old.clone());
+                self.started = adjacent.then_some(now);
+            }
+        }
+        self.current = Some(frame);
+        if !self.animating(now) {
+            self.outgoing = None;
+            self.started = None;
+        }
+    }
+
+    fn duration(&self) -> Duration {
+        Duration::from_millis(if self.outgoing.as_ref().is_some_and(|f| f.translated) {
+            680
+        } else {
+            560
+        })
+    }
+
+    pub fn animating(&self, now: Instant) -> bool {
+        self.started.is_some_and(|start| now.duration_since(start) < self.duration())
+    }
+
+    pub fn element(&self, colors: Colors, scale: f32, now: Instant) -> gpui::AnyElement {
+        let current = self.current.clone();
+        let outgoing = self.outgoing.clone();
+        let t = self.started.map(|start| {
+            now.duration_since(start).as_secs_f32() / self.duration().as_secs_f32()
+        }).unwrap_or(1.0).clamp(0.0, 1.0);
+        let pair = outgoing.as_ref().is_some_and(|f| f.translated);
+        let progress = if pair {
+            bezier_ease(t, 0.24, 0.80, 0.20, 1.0)
+        } else {
+            bezier_ease(t, 0.22, 0.72, 0.24, 1.0)
+        };
+
+        gpui::canvas(
+            |_, _, _| {},
+            move |bounds, _, window, cx| {
+                let Some(current) = current else { return };
+                let top = (f32::from(bounds.size.height) - (MAIN_HEIGHT + SUB_HEIGHT) * scale) / 2.0;
+                let mut rows = Vec::with_capacity(4);
+                if let Some(old) = outgoing {
+                    if pair {
+                        let pitch = MAIN_HEIGHT + SUB_HEIGHT;
+                        rows.push(Row::primary(&old, top / scale - pitch * progress, MAIN_SIZE, 1.0 - progress));
+                        rows.push(Row::secondary(&old, top / scale + MAIN_HEIGHT - pitch * progress, 1.0 - progress));
+                        rows.push(Row::primary(&current, top / scale + pitch * (1.0 - progress), MAIN_SIZE, progress));
+                        rows.push(Row::secondary(&current, top / scale + MAIN_HEIGHT + pitch * (1.0 - progress), progress));
+                    } else {
+                        rows.push(Row::primary(&old, top / scale - MAIN_HEIGHT * progress, MAIN_SIZE, 1.0 - progress));
+                        // The preview itself moves to the primary slot. Keeping its
+                        // position and interpolating size prevents the old replace/jump.
+                        rows.push(Row::primary(&current, top / scale + MAIN_HEIGHT * (1.0 - progress), SUB_SIZE + (MAIN_SIZE - SUB_SIZE) * progress, 1.0));
+                        rows.push(Row::secondary(&current, top / scale + MAIN_HEIGHT + SUB_HEIGHT * (1.0 - progress), progress));
+                    }
+                } else {
+                    rows.push(Row::primary(&current, top / scale, MAIN_SIZE, 1.0));
+                    rows.push(Row::secondary(&current, top / scale + MAIN_HEIGHT, 1.0));
+                }
+                window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+                    for row in rows {
+                        row.paint(bounds, colors, scale, window, cx);
+                    }
+                });
+            },
+        ).w_full().h_full().into_any_element()
+    }
+}
+
+struct Row {
+    text: String,
+    words: Option<Vec<Word>>,
+    position_ms: u64,
+    y: f32,
+    font_size: f32,
+    height: f32,
+    opacity: f32,
+    secondary: bool,
+}
+
+impl Row {
+    fn primary(frame: &Frame, y: f32, font_size: f32, opacity: f32) -> Self {
+        Self {
+            text: frame.line.words.iter().map(|w| w.text.as_str()).collect(),
+            words: frame.scan.then(|| frame.line.words.clone()),
+            position_ms: frame.position_ms,
+            y,
+            font_size,
+            height: MAIN_HEIGHT,
+            opacity,
+            secondary: false,
+        }
+    }
+
+    fn secondary(frame: &Frame, y: f32, opacity: f32) -> Self {
+        Self {
+            text: frame.secondary.clone(), words: None, position_ms: 0, y,
+            font_size: SUB_SIZE, height: SUB_HEIGHT, opacity, secondary: true,
+        }
+    }
+
+    fn paint(self, bounds: Bounds<gpui::Pixels>, colors: Colors, scale: f32, window: &mut gpui::Window, cx: &mut gpui::App) {
+        if self.text.is_empty() || self.opacity <= 0.0 { return; }
+        // Bound the number of glyph raster sizes retained during promotion.
+        let font_size = px((self.font_size * scale * 8.0).round() / 8.0);
+        let alpha = (self.opacity.clamp(0.0, 1.0) * 255.0).round() as u32;
+        let shape = |color: u32| window.text_system().shape_line(
+            self.text.clone().into(), font_size,
+            &[gpui::TextRun { len: self.text.len(), font: gpui::font(FONT),
+                color: gpui::rgba(color << 8 | alpha).into(), ..Default::default() }], None,
+        );
+        let base = shape(if self.secondary { colors.secondary } else { colors.base });
+        let scan_head = self.words.as_ref().map(|words| {
+            scan_head(words, self.position_ms, |index| f32::from(base.x_for_index(index)))
+        });
+        let scroll = scan_head.map(|head| scroll_offset(head, f32::from(base.width()), f32::from(bounds.size.width))).unwrap_or(0.0);
+        let origin = bounds.origin + point(px(-scroll), px(self.y * scale));
+        let line_height = px(self.height * scale);
+        let row_bounds = Bounds::new(point(bounds.origin.x, origin.y), size(bounds.size.width, line_height));
+        let sung = scan_head.map(|_| shape(colors.sung));
+        window.with_content_mask(Some(gpui::ContentMask { bounds: row_bounds }), |window| {
+            let _ = base.paint(origin, line_height, gpui::TextAlign::Left, None, window, cx);
+            if let (Some(head), Some(sung)) = (scan_head, sung) {
+                let fill = Bounds::new(origin, size(px(head.max(0.0)), line_height));
+                window.with_content_mask(Some(gpui::ContentMask { bounds: fill }), |window| {
+                    let _ = sung.paint(origin, line_height, gpui::TextAlign::Left, None, window, cx);
+                });
+            }
+        });
+    }
+}
+
+/// Map time to a fractional glyph position, including multi-character YRC words.
+fn scan_head(words: &[Word], position_ms: u64, x_for_index: impl Fn(usize) -> f32) -> f32 {
+    let mut byte_index = 0;
+    for word in words {
+        let start = x_for_index(byte_index);
+        byte_index += word.text.len();
+        if position_ms < word.start_ms { return start; }
+        if position_ms < word.end_ms {
+            let end = x_for_index(byte_index);
+            let progress = position_ms.saturating_sub(word.start_ms) as f32 / (word.end_ms - word.start_ms) as f32;
+            return start + (end - start) * progress;
+        }
+    }
+    x_for_index(byte_index)
+}
+
+fn scroll_offset(head: f32, content: f32, viewport: f32) -> f32 {
+    (head - viewport * 0.65).clamp(0.0, (content - viewport).max(0.0))
+}
+
+fn bezier_ease(t: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
+    let sample = |s: f32, a: f32, b: f32| 3.0 * (1.0 - s).powi(2) * s * a + 3.0 * (1.0 - s) * s * s * b + s.powi(3);
+    let (mut lo, mut hi) = (0.0, 1.0);
+    for _ in 0..16 {
+        let mid = (lo + hi) / 2.0;
+        if sample(mid, x1, x2) < t { lo = mid; } else { hi = mid; }
+    }
+    if t <= 0.0 { 0.0 } else if t >= 1.0 { 1.0 } else { sample((lo + hi) / 2.0, y1, y2) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multi_character_words_scan_fractionally_and_hold_during_gaps() {
+        let words = vec![
+            Word { start_ms: 1000, end_ms: 2000, text: "你好".into() },
+            Word { start_ms: 2500, end_ms: 3000, text: "世界".into() },
+        ];
+        let x = |byte| byte as f32 * 5.0;
+        assert_eq!(scan_head(&words, 500, x), 0.0);
+        assert_eq!(scan_head(&words, 1250, x), 7.5);
+        assert_eq!(scan_head(&words, 1500, x), 15.0);
+        assert_eq!(scan_head(&words, 2250, x), 30.0);
+        assert_eq!(scan_head(&words, 2750, x), 45.0);
+        assert_eq!(scan_head(&words, 3500, x), 60.0);
+    }
+
+    #[test]
+    fn long_lines_follow_scan_head_without_overscrolling() {
+        assert_eq!(scroll_offset(60.0, 500.0, 100.0), 0.0);
+        assert_eq!(scroll_offset(65.5, 500.0, 100.0), 0.5);
+        assert_eq!(scroll_offset(500.0, 500.0, 100.0), 400.0);
+        assert_eq!(scroll_offset(80.0, 80.0, 100.0), 0.0);
+    }
+
+    fn frame(start: u64, next: Option<u64>, pos: u64) -> Frame {
+        let mut frame = Frame::placeholder("测试".into());
+        frame.song = "same-song".into();
+        frame.line.start_ms = start;
+        frame.next_start = next;
+        frame.position_ms = pos;
+        frame
+    }
+
+    #[test]
+    fn adjacent_line_roll_retains_outgoing_and_completes_without_restart() {
+        let now = Instant::now();
+        let mut view = Presentation::default();
+        view.update(frame(1000, Some(2000), 1980), now);
+        assert!(!view.animating(now));
+        view.update(frame(2000, Some(3000), 2000), now);
+        assert_eq!(view.outgoing.as_ref().unwrap().line.start_ms, 1000);
+        view.update(frame(2000, Some(3000), 2300), now + Duration::from_millis(300));
+        assert_eq!(view.started, Some(now));
+        view.update(frame(2000, Some(3000), 2600), now + Duration::from_millis(600));
+        assert!(view.outgoing.is_none());
+    }
+
+    #[test]
+    fn seek_and_song_switch_do_not_roll_unrelated_lines() {
+        let now = Instant::now();
+        let mut view = Presentation::default();
+        view.update(frame(1000, Some(2000), 1000), now);
+        view.update(frame(2000, Some(3000), 2900), now);
+        assert!(!view.animating(now));
+        let mut next = frame(3000, None, 3000);
+        next.song = "another-song".into();
+        view.update(next, now);
+        assert!(!view.animating(now));
+    }
+}

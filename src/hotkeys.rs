@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 
 use windows::core::{PCWSTR, HSTRING};
 
-use crate::tray;
+use crate::{tray, ui};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -28,15 +28,19 @@ static mut CLASS_ATOM: u16 = 0;
 unsafe extern "system" fn hotkey_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == WM_HOTKEY && wparam.0 != 0 {
         let cmd = match wparam.0 as i32 {
-            HK_SHOW_HIDE => tray::CMD_TOGGLE_VISIBLE,
+            HK_SHOW_HIDE => {
+                let now = !ui::LYRICS_VISIBLE.load(Ordering::SeqCst);
+                ui::LYRICS_VISIBLE.store(now, Ordering::SeqCst);
+                tray::CMD_TOGGLE_VISIBLE
+            }
             HK_TRANSLATION => {
-                let now = !tray::TRANSLATION_ON.load(Ordering::SeqCst);
-                tray::TRANSLATION_ON.store(now, Ordering::SeqCst);
+                let now = !ui::SHOW_TRANSLATION.load(Ordering::SeqCst);
+                ui::SHOW_TRANSLATION.store(now, Ordering::SeqCst);
                 tray::CMD_TOGGLE_TRANSLATION
             }
             HK_WORD_SCAN => {
-                let now = !tray::WORD_SCAN_ON.load(Ordering::SeqCst);
-                tray::WORD_SCAN_ON.store(now, Ordering::SeqCst);
+                let now = !ui::WORD_SCAN_ON.load(Ordering::SeqCst);
+                ui::WORD_SCAN_ON.store(now, Ordering::SeqCst);
                 tray::CMD_TOGGLE_WORD_SCAN
             }
             _ => tray::CMD_NONE,

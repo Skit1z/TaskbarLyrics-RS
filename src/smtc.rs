@@ -4,7 +4,7 @@
 
 use std::future::IntoFuture;
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession,
@@ -157,7 +157,18 @@ async fn read_session(
     );
 
     let timeline = session.GetTimelineProperties().ok()?;
-    let position_ms = (timeline.Position().ok()?.Duration / 10_000).max(0) as u64;
+    let raw_position_ms = (timeline.Position().ok()?.Duration / 10_000).max(0) as u64;
+    // Position belongs to LastUpdatedTime, not to this poll. Re-anchoring an old
+    // whole-second position at every 300ms poll makes the scan run backwards.
+    let observed_at = Instant::now();
+    let now_ticks = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() / 100 + 116_444_736_000_000_000;
+    let age_ms = timeline.LastUpdatedTime().ok().map(|updated| {
+        now_ticks.saturating_sub(updated.UniversalTime.max(0) as u128) / 10_000
+    }).unwrap_or(0).min(u64::MAX as u128) as u64;
+    let position_ms = extrapolate_position(raw_position_ms, playing, age_ms);
     let end = timeline.EndTime().ok()?.Duration;
     let duration_ms = (end > 0).then(|| (end / 10_000).max(0) as u64);
 
@@ -172,6 +183,30 @@ async fn read_session(
         duration_ms,
         source,
         thumb,
-        observed_at: Instant::now(),
+        observed_at,
     })
+}
+
+fn extrapolate_position(raw_ms: u64, playing: bool, age_ms: u64) -> u64 {
+    raw_ms.saturating_add(if playing { age_ms } else { 0 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_timeline_samples_do_not_rewind_the_scan() {
+        let positions: Vec<_> = (0..4)
+            .map(|poll| extrapolate_position(10_000, true, poll * 300))
+            .collect();
+        assert_eq!(positions, [10_000, 10_300, 10_600, 10_900]);
+        assert_eq!(extrapolate_position(11_000, true, 200), 11_200);
+    }
+
+    #[test]
+    fn pause_and_seek_use_the_reported_position() {
+        assert_eq!(extrapolate_position(10_000, false, 9_000), 10_000);
+        assert_eq!(extrapolate_position(2_000, true, 20), 2_020);
+    }
 }

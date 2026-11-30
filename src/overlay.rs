@@ -4,13 +4,16 @@
 //! 全程物理像素，不受 DPI 缩放影响（手册 6.1 模式）。
 
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
-use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::Graphics::Gdi::{
+    ClientToScreen, GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClientRect, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
-    GetWindowTextW, GetWindowThreadProcessId, IsWindow,
+    EnumWindows, FindWindowW, GetAncestor, GetClassNameW, GetClientRect, GetForegroundWindow,
+    GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    GetWindowTextW, GetWindowThreadProcessId, IsWindow, IsWindowVisible, GA_ROOTOWNER, GW_HWNDPREV,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, GWL_EXSTYLE, GWL_STYLE,
     HWND_TOPMOST, SM_CYSCREEN, SM_CXSCREEN, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
     SWP_NOACTIVATE, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
@@ -23,6 +26,12 @@ pub fn set_visible(title: &str, visible: bool) {
     unsafe {
         let _ = ShowWindow(hwnd, if visible { SW_SHOW } else { SW_HIDE });
     }
+}
+
+/// Read-only diagnostic used by --check-taskbar, including from another process.
+pub fn overlay_is_visible() -> bool {
+    let title = windows::core::HSTRING::from(crate::OVERLAY_TITLE);
+    unsafe { FindWindowW(None, &title) }.is_ok_and(|hwnd| unsafe { IsWindowVisible(hwnd) }.as_bool())
 }
 
 /// 仅重申置顶 z 序（不动几何）：点击任务栏等把我们压下去时 40ms 内自愈。
@@ -139,6 +148,16 @@ pub fn apply_window_rect(title: &str, x: i32, y: i32, w: i32, h: i32) -> bool {
     true
 }
 
+/// 读 `title` 窗口的当前物理矩形 (x, y, w, h)（浮窗拖动落盘用）。
+pub fn window_rect(title: &str) -> Option<(i32, i32, i32, i32)> {
+    let hwnd = find_own_window(title)?;
+    let mut rect = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
+        return None;
+    }
+    Some((rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top))
+}
+
 /// 关闭（隐藏）窗口样式：去 DWM 边框/圆角 + 不抢焦点 + 剥离非客户区。
 /// 注意：不加 WS_EX_TRANSPARENT——歌词区需要接收点击（封面/面板交互）。
 /// 样式/DWM 属性只写一次（重复写会引发 DWM 逐帧重算，悬停高亮卡顿）；
@@ -218,22 +237,90 @@ fn place_window(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
     }
 }
 
-/// 是否有全屏应用正在前台（游戏/全屏视频/演示模式/UWP 全屏）。
-/// 原版歌词嵌在任务栏里，全屏时被系统连任务栏一起盖掉；我们的覆盖层是独立
-/// 置顶窗口，需要主动隐藏来复刻这一行为。这正是系统判定"全屏勿扰"的同一 API。
-pub fn is_fullscreen_app_active() -> bool {
-    use windows::Win32::UI::Shell::{
-        QUNS_APP, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+/// Whether the real taskbar is on screen and exposed. Notification quiet state
+/// does not reliably identify borderless games (and can hide ordinary desktops).
+pub fn taskbar_is_visible() -> bool {
+    let Ok(bar) = (unsafe { FindWindowW(windows::core::w!("Shell_TrayWnd"), None) }) else {
+        return false;
     };
-    // windows 0.61：无出参签名，直接返回 Result<状态>（let-else 不接受块尾表达式，用 match）
-    let state = match unsafe { windows::Win32::UI::Shell::SHQueryUserNotificationState() } {
-        Ok(s) => s,
-        Err(_) => return false,
-    };
-    matches!(
-        state,
-        QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE | QUNS_APP
-    )
+    if !unsafe { IsWindowVisible(bar) }.as_bool() { return false; }
+    let monitor = unsafe { MonitorFromWindow(bar, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() { return false; }
+    let mut bar_rect = RECT::default();
+    if unsafe { GetWindowRect(bar, &mut bar_rect) }.is_err()
+        || !taskbar_on_screen(bar_rect, info.rcMonitor)
+    { return false; }
+
+    let foreground = unsafe { GetForegroundWindow() };
+    if foreground.0.is_null() || foreground == bar { return true; }
+    let owner = unsafe { GetAncestor(foreground, GA_ROOTOWNER) };
+    let foreground = if owner.0.is_null() { foreground } else { owner };
+    let mut class = [0u16; 128];
+    let len = unsafe { GetClassNameW(foreground, &mut class) } as usize;
+    if matches!(String::from_utf16_lossy(&class[..len]).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd") {
+        return true;
+    }
+    if unsafe { MonitorFromWindow(foreground, MONITOR_DEFAULTTONEAREST) } != monitor {
+        return true;
+    }
+    let mut rect = RECT::default();
+    if unsafe { GetWindowRect(foreground, &mut rect) }.is_err()
+        || !covers_monitor(rect, info.rcMonitor)
+    { return true; }
+
+    // A taskbar explicitly raised over a fullscreen window (e.g. Start/menu or
+    // auto-hide reveal) may display lyrics. Never raise lyrics over a hidden bar.
+    let mut above = bar;
+    for _ in 0..1024 {
+        let Ok(next) = (unsafe { GetWindow(above, GW_HWNDPREV) }) else { return true };
+        if next.0.is_null() { return true; }
+        if next == foreground { return false; }
+        above = next;
+    }
+    false
+}
+
+fn covers_monitor(window: RECT, monitor: RECT) -> bool {
+    const TOLERANCE: i32 = 2;
+    window.left <= monitor.left + TOLERANCE
+        && window.top <= monitor.top + TOLERANCE
+        && window.right >= monitor.right - TOLERANCE
+        && window.bottom >= monitor.bottom - TOLERANCE
+}
+
+fn taskbar_on_screen(bar: RECT, monitor: RECT) -> bool {
+    // Auto-hidden taskbars often leave a 1–2px activation strip on screen.
+    let width = bar.right.min(monitor.right) - bar.left.max(monitor.left);
+    let height = bar.bottom.min(monitor.bottom) - bar.top.max(monitor.top);
+    width > 2 && height > 2
+}
+
+#[cfg(test)]
+mod visibility_tests {
+    use super::*;
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT { left, top, right, bottom }
+    }
+
+    #[test]
+    fn borderless_fullscreen_covers_monitor_but_maximized_window_does_not() {
+        let monitor = rect(0, 0, 1920, 1080);
+        assert!(covers_monitor(monitor, monitor));
+        assert!(covers_monitor(rect(-8, -8, 1928, 1088), monitor));
+        assert!(!covers_monitor(rect(-8, -8, 1928, 1040), monitor));
+        assert!(!covers_monitor(rect(1920, 0, 3840, 1080), monitor));
+    }
+
+    #[test]
+    fn auto_hidden_taskbar_strip_is_not_visible() {
+        let monitor = rect(0, 0, 1920, 1080);
+        assert!(taskbar_on_screen(rect(0, 1032, 1920, 1080), monitor));
+        assert!(!taskbar_on_screen(rect(0, 1078, 1920, 1126), monitor));
+        assert!(!taskbar_on_screen(rect(0, 1080, 1920, 1128), monitor));
+        let left_monitor = rect(-1920, 0, 0, 1080);
+        assert!(taskbar_on_screen(rect(-1920, 1032, 0, 1080), left_monitor));
+    }
 }
 
 /// 去掉 Win11 的 1px 边框与自动圆角（覆盖层要和任务栏融为一体）。

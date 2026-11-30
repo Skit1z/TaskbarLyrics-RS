@@ -117,6 +117,7 @@ impl SettingsWindow {
         cx.subscribe(&width_slider, |_, _, event: &SliderEvent, cx| {
             if let Some(v) = slider_value(event) {
                 OVERLAY_WIDTH.store(v as i32, Ordering::SeqCst);
+                crate::config::with(true, |c| c.overlay_width = v as i32);
                 cx.notify();
             }
         })
@@ -124,6 +125,7 @@ impl SettingsWindow {
         cx.subscribe(&scale_slider, |_, _, event: &SliderEvent, cx| {
             if let Some(v) = slider_value(event) {
                 SCALE_PERCENT.store(v as u32, Ordering::SeqCst);
+                crate::config::with(true, |c| c.scale_percent = v as u32);
                 cx.notify();
             }
         })
@@ -492,6 +494,7 @@ fn sources_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
         move |_, _, _| {
             let now = !crate::netease::SEARCH_FALLBACK.load(Ordering::SeqCst);
             crate::netease::SEARCH_FALLBACK.store(now, Ordering::SeqCst);
+            crate::config::with(true, |c| c.search_fallback = now);
         },
     ));
 
@@ -501,8 +504,8 @@ fn sources_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
 
 /// 歌词页：翻译/逐字扫描开关（与托盘菜单同源）
 fn lyrics_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
-    let translation = crate::tray::TRANSLATION_ON.load(Ordering::SeqCst);
-    let word_scan = crate::tray::WORD_SCAN_ON.load(Ordering::SeqCst);
+    let translation = crate::ui::SHOW_TRANSLATION.load(Ordering::SeqCst);
+    let word_scan = crate::ui::WORD_SCAN_ON.load(Ordering::SeqCst);
     let mut col = gpui::div().flex().flex_col().gap_2().mt_4();
 
     col = col.child(card_title("显示", "翻译行与逐词卡拉OK效果的开关（与托盘菜单同步）。"));
@@ -511,8 +514,9 @@ fn lyrics_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
         "当前行下方显示翻译或下一行预览",
         translation,
         move |_, _, _| {
-            let now = !crate::tray::TRANSLATION_ON.load(Ordering::SeqCst);
-            crate::tray::TRANSLATION_ON.store(now, Ordering::SeqCst);
+            let now = !crate::ui::SHOW_TRANSLATION.load(Ordering::SeqCst);
+            crate::ui::SHOW_TRANSLATION.store(now, Ordering::SeqCst);
+            crate::config::with(true, |c| c.show_translation = now);
         },
     ));
     col = col.child(toggle_row(
@@ -520,8 +524,9 @@ fn lyrics_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
         "关闭后按整行变色（网易云 YRC 逐词源仍可用）",
         word_scan,
         move |_, _, _| {
-            let now = !crate::tray::WORD_SCAN_ON.load(Ordering::SeqCst);
-            crate::tray::WORD_SCAN_ON.store(now, Ordering::SeqCst);
+            let now = !crate::ui::WORD_SCAN_ON.load(Ordering::SeqCst);
+            crate::ui::WORD_SCAN_ON.store(now, Ordering::SeqCst);
+            crate::config::with(true, |c| c.word_scan = now);
         },
     ));
 
@@ -637,6 +642,7 @@ fn offset_button(label: &'static str, delta: i64, cx: &mut Context<SettingsWindo
                 (crate::ui::TRACK_OFFSET_MS.load(Ordering::SeqCst) + delta).clamp(-5000, 5000)
             };
             crate::ui::TRACK_OFFSET_MS.store(now, Ordering::SeqCst);
+            crate::config::with(true, |c| c.offset_ms = now);
             cx.notify();
         }))
         .child(label.to_string())
@@ -864,6 +870,10 @@ fn appearance_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWindow>) 
                             .flex_1()
                             .on_mouse_down(gpui::MouseButton::Left, cx.listener(|_, _, _, cx| {
                                 FLOATING_MODE.store(false, Ordering::SeqCst);
+                                crate::config::with(true, |c| {
+                                    c.floating_mode = false;
+                                    c.floating_pos = None;
+                                });
                                 cx.notify();
                             }))
                             .child(mode_card("任务栏嵌入", "融入任务栏，随时看见歌词。", !floating)),
@@ -874,6 +884,7 @@ fn appearance_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWindow>) 
                             .flex_1()
                             .on_mouse_down(gpui::MouseButton::Left, cx.listener(|_, _, _, cx| {
                                 FLOATING_MODE.store(true, Ordering::SeqCst);
+                                crate::config::with(true, |c| c.floating_mode = true);
                                 cx.notify();
                             }))
                             .child(mode_card("悬浮窗口", "独立显示，自由摆放与调整。", floating)),

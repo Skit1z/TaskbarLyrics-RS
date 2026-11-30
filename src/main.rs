@@ -3,9 +3,11 @@
 //! gpui-kit 0.11（gpui-pre 快照）为唯一 gpui 来源；窗口 PopUp 无边框置顶，
 //! 启动后由 overlay.rs 用 Win32 物理像素贴到任务栏左侧并设为点击穿透。
 
+mod config;
 mod hotkeys;
 mod icons;
 mod lyrics;
+mod lyric_view;
 mod netease;
 mod overlay;
 mod settings;
@@ -26,12 +28,50 @@ pub const PANEL_W_PX: i32 = 340;
 pub const PANEL_H_PX: i32 = 116;
 
 fn main() {
+    if std::env::args().any(|arg| arg == "--check-taskbar") {
+        println!("taskbar_visible={}", overlay::taskbar_is_visible());
+        println!("overlay_visible={}", overlay::overlay_is_visible());
+        return;
+    }
     gpui_kit::application()
         .with_assets(icons::PanelAssets::new())
         .run(|cx: &mut App| {
         // init 注册 gpui-component（设置窗口的 Slider 等组件要用）；
         // 歌词覆盖层走裸 open_window（不挂 Root），不受主题插件白底影响
         gpui_kit::init(cx);
+        // 配置先行：原子量的初值来自 %APPDATA%\taskbar-lyrics-rs\config.json
+        config::load();
+        if std::env::args().any(|arg| arg == "--preview-panel") {
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None, size(px(PANEL_W_PX as f32), px(PANEL_H_PX as f32)), cx,
+                ))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("TaskbarLyrics 控制面板预览".into()), ..Default::default()
+                }),
+                kind: WindowKind::Normal,
+                focus: false,
+                is_resizable: false,
+                ..Default::default()
+            };
+            let _ = cx.open_window(options, |_, cx| cx.new(ui::ControlPanel::preview));
+            return;
+        }
+        if std::env::args().any(|arg| arg == "--preview-lyrics") {
+            let bounds = Bounds::centered(None, size(px(420.0), px(48.0)), cx);
+            let options = WindowOptions {
+                window_bounds: Some(if std::env::args().any(|arg| arg == "--fullscreen") {
+                    WindowBounds::Fullscreen(bounds)
+                } else { WindowBounds::Windowed(bounds) }),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("TaskbarLyrics 歌词动画预览".into()), ..Default::default()
+                }),
+                kind: WindowKind::Normal,
+                ..Default::default()
+            };
+            let _ = cx.open_window(options, |_, cx| cx.new(|_| ui::LyricOverlay::preview()));
+            return;
+        }
         if let Err(e) = hotkeys::install() {
             eprintln!("hotkeys: {e}");
         }
@@ -50,6 +90,7 @@ fn main() {
                 ..Default::default()
             }),
             focus: false,
+            show: false,
             kind: WindowKind::PopUp,
             is_movable: false,
             is_resizable: false,
@@ -70,7 +111,5 @@ fn main() {
             settings::toggle_window(cx);
         }
 
-        // 立即尝试贴到任务栏（失败时轮询循环会持续重试）
-        let _ = overlay::apply_overlay(OVERLAY_TITLE, OVERLAY_WIDTH_PX);
     });
 }
