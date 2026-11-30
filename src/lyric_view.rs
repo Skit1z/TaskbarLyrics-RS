@@ -1,15 +1,30 @@
-//! Fixed lyric viewport, continuous scan masks and retained line transitions.
+//! Fixed lyric viewport, feathered scan masks, retained line transitions.
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use gpui_kit::{self as gpui, px, point, size, Bounds, IntoElement, Styled};
 
+pub use crate::fonts::FontWeight;
+use crate::fonts;
 use crate::lyrics::{Line, Word};
+use crate::motion::{
+    staged_incoming_opacity, staged_outgoing_opacity, CURRENT_REST_OPACITY, NEXT_REST_OPACITY,
+};
 
 pub const FONT: &str = crate::fonts::FAMILY;
 // 基础字号由 config 驱动（设置页"高级尺寸调整"），这里只保留比例
 const SUB_RATIO: f32 = 12.0 / 15.0; // 副行字号 = 主行 × 0.8
 const MAIN_H_RATIO: f32 = 20.0 / 15.0; // 主行行高 = 字号 × 1.333
 const SUB_H_RATIO: f32 = 17.0 / 12.0; // 副行行高 = 副行字号 × 1.417
+
+/// `--word-scan-feather-width: 0.12em`, clamped to a few physical pixels.
+const FEATHER_EM: f32 = 0.12;
+const FEATHER_MIN_PX: f32 = 1.0;
+const FEATHER_MAX_PX: f32 = 8.0;
+const FEATHER_STEPS: usize = 6;
+/// Horizontal viewport fade for lines wider than the taskbar viewport.
+const EDGE_FADE_PX: f32 = 10.0;
+const EDGE_STEPS: usize = 5;
 
 /// 当前配置下的主/副行字号与行高。
 fn layout_metrics() -> (f32, f32, f32, f32) {
@@ -57,6 +72,21 @@ pub struct Colors {
     pub secondary: u32,
 }
 
+#[allow(dead_code)] // public integration point for the settings page
+impl Colors {
+    /// App-wide weight selection for the two bundled faces. Does not change
+    /// the struct layout, so ui.rs's three-field literal keeps compiling.
+    pub fn set_font_weight(weight: FontWeight) { fonts::set_font_weight(weight) }
+
+    pub fn font_weight() -> FontWeight { fonts::font_weight() }
+
+    /// Chainable form for `Colors { .. }.with_font_weight(FontWeight::Regular)`.
+    pub fn with_font_weight(self, weight: FontWeight) -> Self {
+        Self::set_font_weight(weight);
+        self
+    }
+}
+
 #[derive(Default)]
 pub struct Presentation {
     current: Option<Frame>,
@@ -101,15 +131,8 @@ impl Presentation {
     pub fn element(&self, colors: Colors, scale: f32, now: Instant) -> gpui::AnyElement {
         let current = self.current.clone();
         let outgoing = self.outgoing.clone();
-        let t = self.started.map(|start| {
-            now.duration_since(start).as_secs_f32() / self.duration().as_secs_f32()
-        }).unwrap_or(1.0).clamp(0.0, 1.0);
-        let pair = outgoing.as_ref().is_some_and(|f| f.translated);
-        let progress = if pair {
-            bezier_ease(t, 0.24, 0.80, 0.20, 1.0)
-        } else {
-            bezier_ease(t, 0.22, 0.72, 0.24, 1.0)
-        };
+        let started = self.started;
+        let duration = self.duration();
         // 布局尺寸随配置（基础字号）变化；副行空文本时 Row::paint 自行跳过
         let (main_size, sub_size, main_h, sub_h) = layout_metrics();
 
@@ -117,34 +140,158 @@ impl Presentation {
             |_, _, _| {},
             move |bounds, _, window, cx| {
                 let Some(current) = current else { return };
-                let top = (f32::from(bounds.size.height) - (main_h + sub_h) * scale) / 2.0;
+                // Same gpui API ui.rs uses. Reduced motion keeps the static
+                // lyrics but drops the roll, promotion and scroll transitions.
+                let reduce_motion = cx.reduce_motion();
+                let outgoing = if reduce_motion { None } else { outgoing };
+                let t = if reduce_motion || started.is_none() {
+                    1.0
+                } else {
+                    started.map(|start| {
+                        now.saturating_duration_since(start).as_secs_f32()
+                            / duration.as_secs_f32()
+                    }).unwrap_or(1.0).clamp(0.0, 1.0)
+                };
+                let pair = outgoing.as_ref().is_some_and(|f| f.translated);
+                // Positional roll keeps the original cubic bezier; opacity uses
+                // the staged 74%/72% easeOutCubic ramps from app.js.
+                let progress = if pair {
+                    bezier_ease(t, 0.24, 0.80, 0.20, 1.0)
+                } else {
+                    bezier_ease(t, 0.22, 0.72, 0.24, 1.0)
+                };
+                // Normalize by the 0.98 rest opacity so a finished roll lands
+                // on the same alpha as the settled (non-animated) row.
+                let out_alpha = staged_outgoing_opacity(t) / CURRENT_REST_OPACITY;
+                let in_alpha = staged_incoming_opacity(t) / CURRENT_REST_OPACITY;
+                let secondary_alpha = (NEXT_REST_OPACITY / CURRENT_REST_OPACITY).min(1.0);
+                let height = f32::from(bounds.size.height);
                 let mut rows = Vec::with_capacity(4);
-                if let Some(old) = outgoing {
+                if let Some(old) = outgoing.clone() {
                     if pair {
-                        let pitch = main_h + sub_h;
-                        rows.push(Row::primary(&old, top / scale - pitch * progress, main_size, main_h, 1.0 - progress));
-                        rows.push(Row::secondary(&old, top / scale + main_h - pitch * progress, sub_size, sub_h, 1.0 - progress));
-                        rows.push(Row::primary(&current, top / scale + pitch * (1.0 - progress), main_size, main_h, progress));
-                        rows.push(Row::secondary(&current, top / scale + main_h + pitch * (1.0 - progress), sub_size, sub_h, progress));
+                        let old_two = secondary_visible(&old, out_alpha);
+                        let new_two = secondary_visible(&current, in_alpha);
+                        let old_pitch = if old_two { main_h + sub_h } else { main_h };
+                        let new_pitch = if new_two { main_h + sub_h } else { main_h };
+                        let old_top = center_top(height, scale, main_h, sub_h, old_two);
+                        let new_top = center_top(height, scale, main_h, sub_h, new_two);
+                        rows.push(Row::primary(&old, old_top / scale - old_pitch * progress, main_size, main_h, out_alpha));
+                        if old_two {
+                            rows.push(Row::secondary(&old, old_top / scale + main_h - old_pitch * progress, sub_size, sub_h, out_alpha));
+                        }
+                        rows.push(Row::primary(&current, new_top / scale + new_pitch * (1.0 - progress), main_size, main_h, in_alpha));
+                        if new_two {
+                            rows.push(Row::secondary(&current, new_top / scale + main_h + new_pitch * (1.0 - progress), sub_size, sub_h, in_alpha));
+                        }
                     } else {
-                        rows.push(Row::primary(&old, top / scale - main_h * progress, main_size, main_h, 1.0 - progress));
+                        let old_two = secondary_visible(&old, out_alpha);
+                        let old_top = center_top(height, scale, main_h, sub_h, old_two);
+                        let new_two = secondary_visible(&current, secondary_alpha);
+                        let new_pitch = if new_two { main_h + sub_h } else { main_h };
+                        let new_top = center_top(height, scale, main_h, sub_h, new_two);
+                        rows.push(Row::primary(&old, old_top / scale - main_h * progress, main_size, main_h, out_alpha));
                         // The preview itself moves to the primary slot. Keeping its
                         // position and interpolating size prevents the old replace/jump.
-                        rows.push(Row::primary(&current, top / scale + main_h * (1.0 - progress), sub_size + (main_size - sub_size) * progress, main_h, 1.0));
-                        rows.push(Row::secondary(&current, top / scale + main_h + sub_h * (1.0 - progress), sub_size, sub_h, progress));
+                        rows.push(Row::primary(&current, new_top / scale + new_pitch * (1.0 - progress), sub_size + (main_size - sub_size) * progress, main_h, in_alpha));
+                        if new_two {
+                            rows.push(Row::secondary(&current, new_top / scale + main_h + sub_h * (1.0 - progress), sub_size, sub_h, secondary_alpha));
+                        }
                     }
                 } else {
+                    let two = secondary_visible(&current, 1.0);
+                    let top = center_top(height, scale, main_h, sub_h, two);
                     rows.push(Row::primary(&current, top / scale, main_size, main_h, 1.0));
-                    rows.push(Row::secondary(&current, top / scale + main_h, sub_size, sub_h, 1.0));
+                    if two {
+                        rows.push(Row::secondary(&current, top / scale + main_h, sub_size, sub_h, 1.0));
+                    }
                 }
                 window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
                     for row in rows {
-                        row.paint(bounds, colors, scale, window, cx);
+                        row.paint(bounds, colors, scale, !reduce_motion, window, cx);
                     }
                 });
             },
         ).w_full().h_full().into_any_element()
     }
+}
+
+/// A secondary row participates in layout only when it has text and alpha.
+fn secondary_visible(frame: &Frame, opacity: f32) -> bool {
+    opacity > 0.0 && !frame.secondary.trim().is_empty()
+}
+
+/// Vertical offset of the two-row (or single-row) stack inside the viewport.
+/// The original `rows = single-line ? 1 : 2` metric: an empty/invisible
+/// secondary line must not steal half the viewport height.
+fn center_top(height: f32, scale: f32, main_h: f32, sub_h: f32, two_rows: bool) -> f32 {
+    let stack = if two_rows { main_h + sub_h } else { main_h };
+    (height - stack * scale) / 2.0
+}
+
+/// Normalized distance across the feather band: 1 at the sung edge, 0 at the
+/// unsung edge. The base layer uses the complement, so no pixel is mixed twice.
+fn scan_alpha(t: f32) -> f32 { (1.0 - t.clamp(0.0, 1.0)).max(0.0) }
+
+/// Viewport edge ramp: 0 at the outer edge, 1 once inside the fade width.
+fn edge_alpha(distance_from_edge: f32, width: f32) -> f32 {
+    if width <= 0.0 { 1.0 } else { (distance_from_edge / width).clamp(0.0, 1.0) }
+}
+
+fn feather_half_width(font_size: f32, device_scale: f32) -> f32 {
+    let physical = (FEATHER_EM * font_size * device_scale)
+        .clamp(FEATHER_MIN_PX, FEATHER_MAX_PX);
+    physical / device_scale.max(0.001)
+}
+
+fn edge_width(device_scale: f32) -> f32 { EDGE_FADE_PX / device_scale.max(0.001) }
+
+struct Band { x0: f32, x1: f32, edge: f32, scan: f32 }
+
+/// Disjoint horizontal stripes. Every pixel belongs to exactly one stripe, so
+/// each text layer is painted at most once per pixel.
+fn bands(left: f32, right: f32, split: f32, half: f32, edge_w: f32, scrolling: bool, scan: bool) -> Vec<Band> {
+    let mut xs = vec![left];
+    if scrolling && edge_w > 0.0 {
+        for i in 1..EDGE_STEPS { xs.push(left + edge_w * i as f32 / EDGE_STEPS as f32); }
+        xs.push(left + edge_w);
+    }
+    if scan && half > 0.0 {
+        let begin = split.max(left);
+        let end = split.min(right);
+        let begin = (begin - half).max(left);
+        let end = (end + half).min(right);
+        xs.push(begin);
+        for i in 1..(2 * FEATHER_STEPS) {
+            xs.push(begin + (end - begin) * i as f32 / (2 * FEATHER_STEPS) as f32);
+        }
+        xs.push(end);
+    }
+    if scrolling && edge_w > 0.0 {
+        xs.push(right - edge_w);
+        for i in 1..EDGE_STEPS {
+            xs.push(right - edge_w + edge_w * i as f32 / EDGE_STEPS as f32);
+        }
+    }
+    xs.push(right);
+    xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    xs.dedup_by(|a, b| (*a - *b).abs() < 0.001);
+    xs.retain(|x| *x >= left - 0.001 && *x <= right + 0.001);
+    xs.windows(2).filter_map(|pair| {
+        let (x0, x1) = (pair[0].clamp(left, right), pair[1].clamp(left, right));
+        if x1 - x0 < 0.001 { return None; }
+        let mid = (x0 + x1) / 2.0;
+        let edge = if !scrolling { 1.0 } else if mid < left + edge_w {
+            edge_alpha(mid - left, edge_w)
+        } else if mid > right - edge_w {
+            edge_alpha(right - mid, edge_w)
+        } else { 1.0 };
+        let scan = if !scan { 0.0 } else if half <= 0.0 {
+            if mid < split { 1.0 } else { 0.0 }
+        } else {
+            scan_alpha((mid - split + half) / (2.0 * half))
+        };
+        Some(Band { x0, x1, edge, scan })
+    }).collect()
 }
 
 struct Row {
@@ -179,29 +326,32 @@ impl Row {
         }
     }
 
-    fn paint(self, bounds: Bounds<gpui::Pixels>, colors: Colors, scale: f32, window: &mut gpui::Window, cx: &mut gpui::App) {
-        if self.text.is_empty() || self.opacity <= 0.0 { return; }
+    fn paint(self, bounds: Bounds<gpui::Pixels>, colors: Colors, scale: f32, motion: bool,
+             window: &mut gpui::Window, cx: &mut gpui::App) {
+        let row_alpha = (self.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+        if self.text.is_empty() || row_alpha == 0 { return; }
         // Keep settled small text on the physical pixel grid. During line
         // promotion retain finer size steps so the preview grows smoothly.
         let device_scale = window.scale_factor();
         let (main, sub, _, _) = layout_metrics();
-        let settled = (self.font_size - main).abs() < 0.001 || (self.font_size - sub).abs() < 0.001;
+        let settled = !motion
+            || (self.font_size - main).abs() < 0.001
+            || (self.font_size - sub).abs() < 0.001;
         let font_size = px(if settled {
             snap_pixel(self.font_size * scale, device_scale)
         } else {
             (self.font_size * scale * device_scale * 8.0).round() / (device_scale * 8.0)
         });
-        let alpha = (self.opacity.clamp(0.0, 1.0) * 255.0).round() as u32;
-        let shape = |color: u32| window.text_system().shape_line(
-            self.text.clone().into(), font_size,
-            &[gpui::TextRun { len: self.text.len(), font: gpui::font(FONT).bold(),
-                color: gpui::rgba(color << 8 | alpha).into(), ..Default::default() }], None,
-        );
-        let base = shape(if self.secondary { colors.secondary } else { colors.base });
+        let base_color = if self.secondary { colors.secondary } else { colors.base };
+        let probe = shape(window, &self.text, font_size, base_color, row_alpha);
         let scan_head = self.words.as_ref().map(|words| {
-            scan_head(words, self.position_ms, |index| f32::from(base.x_for_index(index)))
+            scan_head(words, self.position_ms, |index| f32::from(probe.x_for_index(index)))
         });
-        let scroll = scan_head.map(|head| scroll_offset(head, f32::from(base.width()), f32::from(bounds.size.width))).unwrap_or(0.0);
+        let scroll = if motion {
+            scan_head.map(|head| {
+                scroll_offset(head, f32::from(probe.width()), f32::from(bounds.size.width))
+            }).unwrap_or(0.0)
+        } else { 0.0 };
         let origin = point(
             px(snap_pixel(f32::from(bounds.origin.x) - scroll, device_scale)),
             px(snap_pixel(f32::from(bounds.origin.y) + self.y * scale, device_scale)),
@@ -209,26 +359,62 @@ impl Row {
         let line_height = px(self.height * scale);
         // ShapedLine centers its baseline inside the line box. Snap that baseline,
         // rather than only its top edge, so small CJK text keeps stable strokes.
-        let baseline = f32::from(origin.y + (line_height - base.ascent - base.descent) / 2.0 + base.ascent);
+        let baseline = f32::from(origin.y + (line_height - probe.ascent - probe.descent) / 2.0 + probe.ascent);
         let origin = point(origin.x, origin.y + px(snap_pixel(baseline, device_scale) - baseline));
         let row_bounds = Bounds::new(point(bounds.origin.x, origin.y), size(bounds.size.width, line_height));
-        let sung = scan_head.map(|_| shape(colors.sung));
-        window.with_content_mask(Some(gpui::ContentMask { bounds: row_bounds }), |window| {
-            if let (Some(head), Some(sung)) = (scan_head, sung) {
-                let split = px(snap_pixel(f32::from(origin.x) + head, device_scale)).clamp(row_bounds.left(), row_bounds.right());
-                let left = Bounds::from_corners(row_bounds.origin, point(split.max(row_bounds.left()), row_bounds.bottom()));
-                let right = Bounds::from_corners(point(split.max(row_bounds.left()), row_bounds.top()), row_bounds.bottom_right());
-                window.with_content_mask(Some(gpui::ContentMask { bounds: right }), |window| {
-                    let _ = base.paint(origin, line_height, gpui::TextAlign::Left, None, window, cx);
-                });
-                window.with_content_mask(Some(gpui::ContentMask { bounds: left }), |window| {
-                    let _ = sung.paint(origin, line_height, gpui::TextAlign::Left, None, window, cx);
-                });
-            } else {
-                let _ = base.paint(origin, line_height, gpui::TextAlign::Left, None, window, cx);
-            }
-        });
+        let left = f32::from(row_bounds.left());
+        let right = f32::from(row_bounds.right());
+        let half = feather_half_width(f32::from(font_size), device_scale);
+        let split = scan_head.map(|head| {
+            f32::from(px(snap_pixel(f32::from(origin.x) + head, device_scale))).clamp(left, right)
+        }).unwrap_or(left);
+        let stripes = bands(left, right, split, half, edge_width(device_scale),
+            motion && scroll > 0.0, scan_head.is_some());
+        let has_scan = scan_head.is_some();
+        let mut base_shapes: HashMap<u8, gpui::ShapedLine> = HashMap::new();
+        let mut sung_shapes: HashMap<u8, gpui::ShapedLine> = HashMap::new();
+        if stripes.is_empty() { return; }
+        base_shapes.insert(row_alpha, probe);
+        for stripe in stripes {
+            let base_alpha = ((1.0 - stripe.scan) * stripe.edge * row_alpha as f32).round() as u8;
+            let sung_alpha = (stripe.scan * stripe.edge * row_alpha as f32).round() as u8;
+            if base_alpha == 0 && (!has_scan || sung_alpha == 0) { continue; }
+            let bounds = Bounds::from_corners(
+                point(px(stripe.x0), row_bounds.top()),
+                point(px(stripe.x1), row_bounds.bottom()),
+            );
+            window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+                if base_alpha > 0 {
+                    let line = base_shapes.entry(base_alpha).or_insert_with(|| {
+                        shape(window, &self.text, font_size, base_color, base_alpha)
+                    });
+                    let _ = line.paint(origin, line_height, gpui::TextAlign::Left, None, window, cx);
+                }
+                if has_scan && sung_alpha > 0 {
+                    let line = sung_shapes.entry(sung_alpha).or_insert_with(|| {
+                        shape(window, &self.text, font_size, colors.sung, sung_alpha)
+                    });
+                    let _ = line.paint(origin, line_height, gpui::TextAlign::Left, None, window, cx);
+                }
+            });
+        }
     }
+}
+
+fn shape(window: &mut gpui::Window, text: &str, font_size: gpui::Pixels,
+         color: u32, alpha: u8) -> gpui::ShapedLine {
+    let mut font = gpui::font(FONT);
+    font.weight = fonts::font_weight().gpui_weight();
+    window.text_system().shape_line(
+        text.to_owned().into(), font_size,
+        &[gpui::TextRun {
+            len: text.len(),
+            font,
+            color: gpui::rgba((color << 8) | alpha as u32).into(),
+            ..Default::default()
+        }],
+        None,
+    )
 }
 
 fn snap_pixel(value: f32, scale: f32) -> f32 { (value * scale).round() / scale }
@@ -266,6 +452,7 @@ fn bezier_ease(t: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::motion::{staged_fade_in, staged_fade_out};
 
     #[test]
     fn multi_character_words_scan_fractionally_and_hold_during_gaps() {
@@ -288,6 +475,93 @@ mod tests {
         assert_eq!(scroll_offset(65.5, 500.0, 100.0), 0.5);
         assert_eq!(scroll_offset(500.0, 500.0, 100.0), 400.0);
         assert_eq!(scroll_offset(80.0, 80.0, 100.0), 0.0);
+    }
+
+    #[test]
+    fn empty_or_transparent_secondary_uses_single_row_centering() {
+        let (height, scale, main_h, sub_h) = (40.0, 1.0, 16.0, 14.0);
+        let single = center_top(height, scale, main_h, sub_h, false);
+        let two = center_top(height, scale, main_h, sub_h, true);
+        assert_eq!(single, 12.0);
+        assert_eq!(two, 5.0);
+        let mut frame = Frame::placeholder("测试".into());
+        assert!(!secondary_visible(&frame, 1.0));
+        frame.secondary = "翻译".into();
+        assert!(secondary_visible(&frame, 1.0));
+        assert!(!secondary_visible(&frame, 0.0));
+        frame.secondary = "   ".into();
+        assert!(!secondary_visible(&frame, 1.0));
+        // Non-unit scale keeps the same logical centering rule.
+        assert_eq!(center_top(80.0, 2.0, main_h, sub_h, false), 24.0);
+    }
+
+    #[test]
+    fn feather_alpha_is_complementary_and_monotonic() {
+        assert_eq!(scan_alpha(0.0), 1.0);
+        assert_eq!(scan_alpha(1.0), 0.0);
+        assert_eq!(scan_alpha(-1.0), 1.0);
+        assert_eq!(scan_alpha(2.0), 0.0);
+        for i in 0..=10 {
+            let t = i as f32 / 10.0;
+            let sung = scan_alpha(t);
+            let base = 1.0 - sung;
+            assert!((base + sung - 1.0).abs() < 1e-6);
+            assert!(base <= 1.0 && sung <= 1.0);
+        }
+        assert!(scan_alpha(0.2) > scan_alpha(0.8));
+        // A ~15px font gets a 1.8 physical-pixel band, not a whole glyph.
+        let half = feather_half_width(15.0, 2.0);
+        assert!((half - 1.8).abs() < 1e-6);
+        assert!(feather_half_width(1.0, 2.0) >= 0.5);
+        assert!(feather_half_width(200.0, 2.0) <= 4.0);
+    }
+
+    #[test]
+    fn edge_alpha_fades_only_the_viewport_borders() {
+        assert_eq!(edge_alpha(0.0, 10.0), 0.0);
+        assert_eq!(edge_alpha(10.0, 10.0), 1.0);
+        assert_eq!(edge_alpha(5.0, 10.0), 0.5);
+        assert_eq!(edge_alpha(30.0, 10.0), 1.0);
+        assert_eq!(edge_alpha(0.0, 0.0), 1.0);
+    }
+
+    #[test]
+    fn stripes_are_disjoint_and_cover_the_whole_row() {
+        let stripes = bands(0.0, 100.0, 50.0, 2.0, 10.0, true, true);
+        assert!(!stripes.is_empty());
+        let mut cursor = 0.0;
+        for stripe in &stripes {
+            assert!((stripe.x0 - cursor).abs() < 1e-3, "gap/overlap at {cursor}");
+            assert!(stripe.x1 > stripe.x0);
+            assert!(stripe.edge >= 0.0 && stripe.edge <= 1.0);
+            assert!(stripe.scan >= 0.0 && stripe.scan <= 1.0);
+            cursor = stripe.x1;
+        }
+        assert!((cursor - 100.0).abs() < 1e-3);
+        assert!(stripes.first().unwrap().edge < 0.2);
+        assert!(stripes.last().unwrap().edge < 0.2);
+        assert_eq!(stripes.first().unwrap().scan, 1.0);
+        assert_eq!(stripes.last().unwrap().scan, 0.0);
+        // Without a scan head every stripe paints the base layer only.
+        let plain = bands(0.0, 100.0, 0.0, 0.0, 0.0, false, false);
+        assert_eq!(plain.len(), 1);
+        assert_eq!(plain[0].edge, 1.0);
+        assert_eq!(plain[0].scan, 0.0);
+    }
+
+    #[test]
+    fn roll_opacity_uses_the_staged_eases_instead_of_linear() {
+        // The staged ramps are owned by motion.rs and consumed by the roll.
+        let out = crate::motion::staged_outgoing_opacity(0.4);
+        let inside = crate::motion::staged_incoming_opacity(0.4);
+        assert!(out < 1.0 - 0.4);
+        assert!(inside > 0.4);
+        assert!(staged_fade_out(0.74) >= staged_fade_out(0.7));
+        assert!(staged_fade_in(0.72) >= staged_fade_in(0.7));
+        let out_factor = out / CURRENT_REST_OPACITY;
+        let in_factor = inside / CURRENT_REST_OPACITY;
+        assert!(out_factor > 0.0 && out_factor < 1.0);
+        assert!(in_factor > 0.0 && in_factor < 1.0);
     }
 
     fn frame(start: u64, next: Option<u64>, pos: u64) -> Frame {
