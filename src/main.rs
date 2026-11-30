@@ -23,6 +23,7 @@ mod overlay;
 mod panel_probe;
 mod panel_trace;
 mod settings;
+mod settings_pages;
 mod single_instance;
 mod smtc;
 mod spectrum;

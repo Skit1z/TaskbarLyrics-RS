@@ -19,18 +19,18 @@ use crate::ui::{FLOATING_MODE, OVERLAY_WIDTH, SCALE_PERCENT};
 const SIDEBAR_W: f32 = 210.0;
 
 /// 设置窗口当前色板：`tool_window_theme` 驱动（System 跟随 AppsUseLightTheme）。
-struct ToolColors {
-    bg: u32,
-    sidebar_item_hover: u32, // ARGB
-    sidebar_item_active: u32, // ARGB
-    selected_bg: u32, // ARGB
-    text_main: u32,
-    text_sub: u32,
-    card_bg: u32,
-    card_border: u32,
+pub(crate) struct ToolColors {
+    pub(crate) bg: u32,
+    pub(crate) sidebar_item_hover: u32, // ARGB
+    pub(crate) sidebar_item_active: u32, // ARGB
+    pub(crate) selected_bg: u32, // ARGB
+    pub(crate) text_main: u32,
+    pub(crate) text_sub: u32,
+    pub(crate) card_bg: u32,
+    pub(crate) card_border: u32,
 }
 
-fn system_uses_light_theme() -> bool {
+pub(crate) fn system_uses_light_theme() -> bool {
     #[cfg(target_os = "windows")]
     {
         use windows::core::{HSTRING, PCWSTR};
@@ -58,7 +58,7 @@ fn system_uses_light_theme() -> bool {
     }
 }
 
-fn colors() -> ToolColors {
+pub(crate) fn colors() -> ToolColors {
     let theme = crate::config::peek(|c| c.tool_window_theme.clone());
     let dark = crate::config::resolve_tool_window_theme(&theme, system_uses_light_theme())
         == crate::config::ToolTheme::Dark;
@@ -106,20 +106,20 @@ const PAGES: [&str; 15] = [
 ];
 
 pub struct SettingsWindow {
-    page: usize,
-    width_slider: Entity<SliderState>,
-    scale_slider: Entity<SliderState>,
+    pub(crate) page: usize,
+    pub(crate) width_slider: Entity<SliderState>,
+    pub(crate) scale_slider: Entity<SliderState>,
     /// 23 个频谱参数滑杆：与调试窗口共用 config 元数据。
-    spectrum_sliders: Vec<(SpectrumParam, Entity<SliderState>)>,
+    pub(crate) spectrum_sliders: Vec<(SpectrumParam, Entity<SliderState>)>,
     /// 单曲偏移页：搜索框 + 过滤 + 分页。
-    offset_search: Entity<InputState>,
-    offset_page: usize,
-    offset_source: String,
-    offset_sort: TrackOffsetSort,
+    pub(crate) offset_search: Entity<InputState>,
+    pub(crate) offset_page: usize,
+    pub(crate) offset_source: String,
+    pub(crate) offset_sort: TrackOffsetSort,
     /// 文字与颜色页：任意 hex 颜色输入框（即时校验 + 预览 + 写回）。
-    color_input: Entity<InputState>,
+    pub(crate) color_input: Entity<InputState>,
     /// 快捷键页：9 个可编辑绑定输入框，顺序与 `MediaHotkeyAction::ALL` 一致。
-    hotkey_inputs: Vec<Entity<InputState>>,
+    pub(crate) hotkey_inputs: Vec<Entity<InputState>>,
 }
 
 static mut SETTINGS_HANDLE: Option<gpui::AnyWindowHandle> = None;
@@ -342,7 +342,7 @@ impl SettingsWindow {
     }
 }
 
-fn slider_value(event: &SliderEvent) -> Option<f32> {
+pub(crate) fn slider_value(event: &SliderEvent) -> Option<f32> {
     match event {
         SliderEvent::Change(v) | SliderEvent::Release(v) => Some(v.end()),
     }
@@ -506,22 +506,23 @@ impl Render for SettingsWindow {
                 ),
         );
 
+        use crate::settings_pages as pages;
         match page {
-            0 => main = main.child(getting_started_page()),
-            1 => main = main.child(sources_page(cx)),
-            2 => main = main.child(lyrics_page(cx)),
-            3 => main = main.child(appearance_page(self, cx)),
-            4 => main = main.child(general_page(cx)),
-            5 => main = main.child(hotkeys_page(self, cx)),
-            6 => main = main.child(offset_page(self, cx)),
-            7 => main = main.child(advanced_page(cx)),
-            8 => main = main.child(matching_page(cx)),
-            9 => main = main.child(about_page()),
-            10 => main = main.child(player_compat_page()),
-            11 => main = main.child(typography_page(self, cx)),
-            12 => main = main.child(theme_page(cx)),
-            13 => main = main.child(spectrum_tuning_page(self, cx)),
-            14 => main = main.child(display_page(cx)),
+            0 => main = main.child(pages::onboarding::getting_started_page()),
+            1 => main = main.child(pages::sources::sources_page(cx)),
+            2 => main = main.child(pages::lyrics::lyrics_page(cx)),
+            3 => main = main.child(pages::appearance::appearance_page(self, cx)),
+            4 => main = main.child(pages::general::general_page(cx)),
+            5 => main = main.child(pages::general::hotkeys_page(self, cx)),
+            6 => main = main.child(pages::general::offset_page(self, cx)),
+            7 => main = main.child(pages::general::advanced_page(cx)),
+            8 => main = main.child(pages::lyrics::matching_page(cx)),
+            9 => main = main.child(pages::onboarding::about_page()),
+            10 => main = main.child(pages::sources::player_compat_page()),
+            11 => main = main.child(pages::appearance::typography_page(self, cx)),
+            12 => main = main.child(pages::appearance::theme_page(cx)),
+            13 => main = main.child(pages::spectrum::spectrum_tuning_page(self, cx)),
+            14 => main = main.child(pages::appearance::display_page(cx)),
             _ => main = main.child(placeholder_body()),
         }
 
@@ -532,7 +533,7 @@ impl Render for SettingsWindow {
     }
 }
 
-fn subtitle_for(page: usize) -> String {
+pub(crate) fn subtitle_for(page: usize) -> String {
     match page {
         0 => "快速了解如何开始使用桌面歌词。".to_string(),
         1 => "管理正在使用的音乐播放器与歌词来源。".to_string(),
@@ -553,7 +554,7 @@ fn subtitle_for(page: usize) -> String {
     }
 }
 
-fn placeholder_body() -> gpui::AnyElement {
+pub(crate) fn placeholder_body() -> gpui::AnyElement {
     gpui::div()
         .mt_4()
         .p_4()
@@ -567,7 +568,7 @@ fn placeholder_body() -> gpui::AnyElement {
 }
 
 /// 开关行：点击切换，右侧显示状态。
-fn toggle_row(
+pub(crate) fn toggle_row(
     title: &'static str,
     desc: &'static str,
     on: bool,
@@ -614,7 +615,7 @@ fn toggle_row(
 }
 
 /// 开始使用：三步引导
-fn getting_started_page() -> gpui::AnyElement {
+pub(crate) fn getting_started_page() -> gpui::AnyElement {
     let steps = [
         ("1", "播放音乐", "打开网易云音乐等播放器播放任意歌曲，任务栏左侧会自动出现歌词与封面。"),
         ("2", "确认系统识别", "歌词依赖系统媒体接口（SMTC）。网易云需安装 InfLink-rs 插件以提供播放进度与歌曲 ID。"),
@@ -665,7 +666,7 @@ fn getting_started_page() -> gpui::AnyElement {
 }
 
 /// 播放源：SMTC 播放器说明 + 歌词来源开关
-fn sources_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
+pub(crate) fn sources_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
     let fallback = crate::netease::SEARCH_FALLBACK.load(Ordering::SeqCst);
     let mut col = gpui::div().flex().flex_col().gap_2().mt_4();
 
@@ -803,7 +804,7 @@ fn sources_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
 }
 
 /// 歌词页：翻译/逐字扫描开关（与托盘菜单同源）
-fn lyrics_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
+pub(crate) fn lyrics_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
     let translation = crate::ui::SHOW_TRANSLATION.load(Ordering::SeqCst);
     let word_scan = crate::ui::WORD_SCAN_ON.load(Ordering::SeqCst);
     let mut col = gpui::div().flex().flex_col().gap_2().mt_4();
@@ -835,7 +836,7 @@ fn lyrics_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
 }
 
 /// 常规页：开机自启 + 控制面板触发 + 显示器避让
-fn general_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
+pub(crate) fn general_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
     let startup = crate::startup::is_enabled();
     let (enable, method, cover, lyrics, floating, bg, avoidance) = crate::config::peek(|c| {
         (
@@ -938,7 +939,7 @@ fn general_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
 }
 
 /// 快捷键页：9 个可编辑绑定 + 冲突/占用状态，写回后立即热重注册。
-fn hotkeys_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
+pub(crate) fn hotkeys_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
     use crate::hotkeys::{self, MediaHotkeyAction};
 
     let bindings = hotkeys::active_bindings();
@@ -1057,7 +1058,7 @@ fn hotkeys_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWindow>) -> 
 }
 
 /// 单曲偏移页：全局偏移 + track-offsets.json 的按曲记忆（搜索/过滤/排序/分页）。
-fn offset_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
+pub(crate) fn offset_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
     let offset = crate::ui::TRACK_OFFSET_MS.load(Ordering::SeqCst);
     let app: &gpui::App = cx;
     let search = this.offset_search.read(app).value().to_string();
@@ -1284,7 +1285,7 @@ fn offset_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWindow>) -> g
     col.into_any_element()
 }
 
-fn pick_button(
+pub(crate) fn pick_button(
     label: &'static str,
     value: &'static str,
     current: &str,
@@ -1312,7 +1313,7 @@ fn pick_button(
         .into_any_element()
 }
 
-fn sort_button(
+pub(crate) fn sort_button(
     label: &'static str,
     value: TrackOffsetSort,
     current: TrackOffsetSort,
@@ -1340,7 +1341,7 @@ fn sort_button(
         .into_any_element()
 }
 
-fn offset_button(label: &'static str, delta: i64, cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
+pub(crate) fn offset_button(label: &'static str, delta: i64, cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
     gpui::div()
         .flex_none()
         .w(px(56.0))
@@ -1368,7 +1369,7 @@ fn offset_button(label: &'static str, delta: i64, cx: &mut Context<SettingsWindo
 }
 
 /// 关于页
-fn about_page() -> gpui::AnyElement {
+pub(crate) fn about_page() -> gpui::AnyElement {
     let mut col = gpui::div().flex().flex_col().gap_2().mt_4();
     col = col.child(
         gpui::div()
@@ -1415,7 +1416,7 @@ fn about_page() -> gpui::AnyElement {
     col.into_any_element()
 }
 
-fn card_title(title: &'static str, desc: &str) -> gpui::AnyElement {
+pub(crate) fn card_title(title: &'static str, desc: &str) -> gpui::AnyElement {
     gpui::div()
         .flex()
         .flex_col()
@@ -1431,7 +1432,7 @@ fn card_title(title: &'static str, desc: &str) -> gpui::AnyElement {
 }
 
 /// “显示与外观”页（功能版）
-fn appearance_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
+pub(crate) fn appearance_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
     let width_val = OVERLAY_WIDTH.load(Ordering::SeqCst);
     let scale_val = SCALE_PERCENT.load(Ordering::SeqCst);
     let floating = FLOATING_MODE.load(Ordering::SeqCst);
@@ -1908,7 +1909,7 @@ fn appearance_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWindow>) 
 }
 
 /// 基础值步进行：标签 + −/值/+（高级尺寸调整）。
-fn stepper_row(
+pub(crate) fn stepper_row(
     label: &'static str,
     desc: &str,
     value_text: String,
@@ -1960,7 +1961,7 @@ fn stepper_row(
 }
 
 /// 预设选择行：一组互斥按钮，点击即写回 config 并推进 revision。
-fn option_row(
+pub(crate) fn option_row(
     label: &'static str,
     desc: &'static str,
     options: &'static [(&'static str, &'static str)],
@@ -2021,7 +2022,7 @@ fn option_row(
 }
 
 /// 小按钮 + 点击后通知窗口刷新（新设置控件统一走这里，保证 revision 后画面同步）。
-fn action_button_notify(
+pub(crate) fn action_button_notify(
     label: &'static str,
     cx: &mut Context<SettingsWindow>,
     on_click: impl Fn() + 'static,
@@ -2044,7 +2045,7 @@ fn action_button_notify(
 }
 
 /// 小按钮（匹配页/来源页动作）
-fn action_button(
+pub(crate) fn action_button(
     label: &'static str,
     on_click: impl Fn(&gpui::MouseDownEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> gpui::AnyElement {
@@ -2063,7 +2064,7 @@ fn action_button(
 }
 
 /// AppId 关键字 → 展示名。
-fn source_label(kw: &str) -> String {
+pub(crate) fn source_label(kw: &str) -> String {
     let k = kw.to_ascii_lowercase();
     if k.contains("cloudmusic") {
         return "网易云音乐".into();
@@ -2087,7 +2088,7 @@ fn source_label(kw: &str) -> String {
 }
 
 /// 把关键字在顺序表里移动一格；不存在则插入到 0/-1 位（上移=新增优先）。
-fn reorder(list: &mut Vec<String>, kw: &str, delta: i32) {
+pub(crate) fn reorder(list: &mut Vec<String>, kw: &str, delta: i32) {
     if let Some(pos) = list.iter().position(|x| x == kw) {
         let new = (pos as i32 + delta).clamp(0, list.len() as i32 - 1) as usize;
         list.remove(pos);
@@ -2100,7 +2101,7 @@ fn reorder(list: &mut Vec<String>, kw: &str, delta: i32) {
 }
 
 /// 歌词匹配页：当前歌曲搜索候选 + "使用并记住" + 已记住清单 + 本地歌词目录
-fn matching_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
+pub(crate) fn matching_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
     let st = crate::netease::MATCH_STATE.lock().unwrap().clone();
     let mut col = gpui::div().flex().flex_col().gap_2().mt_4();
 
@@ -2236,7 +2237,7 @@ fn matching_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
 }
 
 /// “高级”页：诊断工具 / 数据维护 / 歌词匹配诊断（对齐原版 advanced 页）。
-fn advanced_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
+pub(crate) fn advanced_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
     let mut col = gpui::div().flex().flex_col().gap_2().mt_4();
 
     // 卡片：诊断工具
@@ -2398,7 +2399,7 @@ fn advanced_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
 }
 
 /// 键值行（高级页诊断明细）。
-fn row_kv(label: &str, value: &str) -> gpui::AnyElement {
+pub(crate) fn row_kv(label: &str, value: &str) -> gpui::AnyElement {
     gpui::div()
         .flex()
         .flex_row()
@@ -2423,7 +2424,7 @@ fn row_kv(label: &str, value: &str) -> gpui::AnyElement {
 }
 
 /// 播放器兼容参考：对齐原版“播放器兼容”说明页。
-fn player_compat_page() -> gpui::AnyElement {
+pub(crate) fn player_compat_page() -> gpui::AnyElement {
     let rows = [
         ("网易云音乐", "cloudmusic", "完整", "需 InfLink-rs 补全精确进度与歌曲 ID"),
         ("QQ 音乐", "qqmusic", "完整", "SMTC 提供标题/歌手/进度"),
@@ -2475,7 +2476,7 @@ fn player_compat_page() -> gpui::AnyElement {
 }
 
 /// 文字与颜色：字体家族/字重/前景色模式/任意 hex 预设与输入框。
-fn typography_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
+pub(crate) fn typography_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
     let (family, weight, mode, color, palette) = crate::config::peek(|c| {
         (
             c.font_family.clone(),
@@ -2652,7 +2653,7 @@ fn typography_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWindow>) 
 }
 
 /// 主题与色板：工具窗口主题 + 整组配色预设。
-fn theme_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
+pub(crate) fn theme_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
     let (theme, palette_name) = crate::config::peek(|c| {
         (c.tool_window_theme.clone(), c.color_palette_name.clone())
     });
@@ -2731,7 +2732,7 @@ fn theme_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
 }
 
 /// #RRGGBB / #AARRGGBB → GPUI 颜色；解析失败用中性灰。
-fn parse_hex_rgb(value: &str) -> gpui::Rgba {
+pub(crate) fn parse_hex_rgb(value: &str) -> gpui::Rgba {
     let hex = value.trim_start_matches('#');
     let (r, g, b) = if hex.len() >= 6 {
         (
@@ -2746,7 +2747,7 @@ fn parse_hex_rgb(value: &str) -> gpui::Rgba {
 }
 
 /// 频谱调参页：23 个滑杆，按原版分组显示，改动即时写回 config。
-fn spectrum_tuning_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
+pub(crate) fn spectrum_tuning_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
     let cfg = crate::config::peek(|c| c.clone());
     let tuned = crate::config::clamp_spectrum(&cfg);
     let mut col = gpui::div().flex().flex_col().gap_2().mt_4();
@@ -2812,7 +2813,7 @@ fn spectrum_tuning_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWind
 }
 
 /// 显示器选择：空列表 = 全部显示器；勾选后仅列出的显示器显示歌词。
-fn display_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
+pub(crate) fn display_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
     let selected = crate::config::peek(|c| c.selected_display_ids.clone());
     let displays = available_displays();
     let mut col = gpui::div().flex().flex_col().gap_2().mt_4();
@@ -2870,7 +2871,7 @@ fn display_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
 }
 
 /// 枚举系统显示器设备名（Win32 EnumDisplayMonitors）；失败时返回空列表。
-fn available_displays() -> Vec<String> {
+pub(crate) fn available_displays() -> Vec<String> {
     #[cfg(target_os = "windows")]
     {
         use windows::core::BOOL;
