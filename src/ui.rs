@@ -378,6 +378,9 @@ impl LyricOverlay {
                 config::with(true, |c| c.spectrum_mode = mode);
                 self.notify_visible(cx);
             }
+            tray::CMD_OPEN_MONITOR => {
+                crate::monitor::toggle_window(cx);
+            }
             _ => {}
         }
 

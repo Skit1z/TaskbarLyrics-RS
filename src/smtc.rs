@@ -56,6 +56,23 @@ impl TrackSnapshot {
     }
 }
 
+/// SMTC 监视器/设置页用的只读会话明细。
+#[derive(Clone)]
+pub struct SessionInfo {
+    pub app_id: String,
+    pub title: String,
+    pub artist: String,
+    pub playing: bool,
+    /// SMTC 报告的位置（锚定在 LastUpdatedTime）
+    pub raw_position_ms: u64,
+    /// LastUpdatedTime 距今的毫秒数
+    pub age_ms: u64,
+    /// 报告位置 + 播放龄
+    pub extrapolated_ms: u64,
+    pub duration_ms: Option<u64>,
+    pub song_id: Option<u64>,
+}
+
 pub struct Smtc {
     manager: GlobalSystemMediaTransportControlsSessionManager,
     /// 最近一次识别到的会话（用于发送播放控制命令）。
@@ -72,30 +89,115 @@ impl Smtc {
         })
     }
 
-    /// 轮询一次。优先网易云会话；无网易云时退回第一个可读会话。
-    /// 选中的会话会保存下来供 send_command 使用。
-    pub async fn poll(&self) -> Option<TrackSnapshot> {
-        let sessions = self.manager.GetSessions().ok()?;
+    /// 全部会话明细（监视器/设置页；不触碰 current，不产生命令副作用）。
+    pub async fn list_sessions(&self) -> Vec<SessionInfo> {
+        let sessions = match self.manager.GetSessions() {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
         let count = sessions.Size().unwrap_or(0);
-
-        // 先按优先级挑会话
-        let mut chosen: Option<GlobalSystemMediaTransportControlsSession> = None;
-        let mut fallback: Option<GlobalSystemMediaTransportControlsSession> = None;
+        let mut out = Vec::with_capacity(count as usize);
         for i in 0..count {
             let Ok(session) = sessions.GetAt(i) else { continue };
-            let source = session
+            let app_id = session
                 .SourceAppUserModelId()
                 .map(|h| h.to_string())
                 .unwrap_or_default();
-            let is_netease = source.to_ascii_lowercase().contains("cloudmusic");
-            if is_netease {
-                chosen = Some(session);
-                break;
-            } else if fallback.is_none() {
-                fallback = Some(session);
+            let Ok(op) = session.TryGetMediaPropertiesAsync() else { continue };
+            let Ok(props) = op.into_future().await else { continue };
+            let title = props.Title().map(|t| t.to_string()).unwrap_or_default();
+            let artist = props.Artist().map(|a| a.to_string()).unwrap_or_default();
+            let playing = session
+                .GetPlaybackInfo()
+                .ok()
+                .and_then(|info| info.PlaybackStatus().ok())
+                .is_some_and(|status| {
+                    matches!(
+                        status,
+                        GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing
+                    )
+                });
+            let timeline = match session.GetTimelineProperties() {
+                Ok(t) => t,
+                Err(_) => continue,
+            };
+            let raw_position_ms = (timeline.Position().map(|p| p.Duration).unwrap_or(0) / 10_000).max(0) as u64;
+            let now_ticks = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+                / 100
+                + 116_444_736_000_000_000;
+            let age_ms = timeline
+                .LastUpdatedTime()
+                .ok()
+                .map(|updated| {
+                    now_ticks.saturating_sub(updated.UniversalTime.max(0) as u128) / 10_000
+                })
+                .unwrap_or(0)
+                .min(u64::MAX as u128) as u64;
+            let duration_ms = (timeline.EndTime().map(|e| e.Duration).unwrap_or(0) > 0)
+                .then(|| (timeline.EndTime().map(|e| e.Duration).unwrap_or(0) / 10_000).max(0) as u64);
+            let mut song_id = None;
+            if let Ok(genres) = props.Genres() {
+                for genre in genres {
+                    if let Some(id) = genre.to_string().strip_prefix("NCM-") {
+                        song_id = id.trim().parse::<u64>().ok();
+                        break;
+                    }
+                }
+            }
+            out.push(SessionInfo {
+                app_id,
+                title,
+                artist,
+                playing,
+                raw_position_ms,
+                age_ms,
+                extrapolated_ms: extrapolate_position(raw_position_ms, playing, age_ms),
+                duration_ms,
+                song_id,
+            });
+        }
+        out
+    }
+
+    /// 轮询一次。按配置的来源顺序挑会话（空 = 网易云优先）；无匹配退回第一个可读会话。
+    /// 选中的会话会保存下来供 send_command 使用。
+    pub async fn poll(&self) -> Option<TrackSnapshot> {
+        let order = crate::config::peek(|c| c.source_order.clone());
+        let sessions = self.manager.GetSessions().ok()?;
+        let count = sessions.Size().unwrap_or(0);
+
+        // 先按优先级挑会话（order 空 = 默认网易云优先）
+        let mut chosen: Option<GlobalSystemMediaTransportControlsSession> = None;
+        let mut fallback: Option<GlobalSystemMediaTransportControlsSession> = None;
+        'outer: for keyword in order.iter().chain(std::iter::once(&"cloudmusic".to_string())) {
+            let kw = keyword.to_ascii_lowercase();
+            for i in 0..count {
+                let Ok(session) = sessions.GetAt(i) else { continue };
+                let source = session
+                    .SourceAppUserModelId()
+                    .map(|h| h.to_string())
+                    .unwrap_or_default();
+                if source.to_ascii_lowercase().contains(&kw) {
+                    chosen = Some(session);
+                    break 'outer;
+                }
             }
         }
-        let session = chosen.or(fallback)?;
+        let session = match chosen {
+            Some(s) => s,
+            None => {
+                for i in 0..count {
+                    if let Ok(session) = sessions.GetAt(i) {
+                        fallback = Some(session);
+                        break;
+                    }
+                }
+                fallback?
+            }
+        };
         *self.current.lock().unwrap() = Some(session.clone());
         let source = session
             .SourceAppUserModelId()

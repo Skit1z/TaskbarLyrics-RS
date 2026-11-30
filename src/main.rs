@@ -8,6 +8,7 @@ mod hotkeys;
 mod icons;
 mod lyrics;
 mod lyric_view;
+mod monitor;
 mod netease;
 mod overlay;
 mod settings;
