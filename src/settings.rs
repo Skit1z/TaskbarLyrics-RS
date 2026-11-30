@@ -17,13 +17,75 @@ use crate::config::{SpectrumParam, TrackOffsetSort};
 use crate::ui::{FLOATING_MODE, OVERLAY_WIDTH, SCALE_PERCENT};
 
 const SIDEBAR_W: f32 = 210.0;
-const BG: u32 = 0xFFFFFF;
-const SIDEBAR_ITEM_HOVER: u32 = 0x0A0A0A0E; // ARGB
-const SIDEBAR_ITEM_ACTIVE: u32 = 0x14141418; // ARGB
-const TEXT_MAIN: u32 = 0x1A1A1A;
-const TEXT_SUB: u32 = 0x8A8A8A;
-const CARD_BG: u32 = 0xF7F7F7;
-const CARD_BORDER: u32 = 0xE4E4E4;
+
+/// 设置窗口当前色板：`tool_window_theme` 驱动（System 跟随 AppsUseLightTheme）。
+struct ToolColors {
+    bg: u32,
+    sidebar_item_hover: u32, // ARGB
+    sidebar_item_active: u32, // ARGB
+    selected_bg: u32, // ARGB
+    text_main: u32,
+    text_sub: u32,
+    card_bg: u32,
+    card_border: u32,
+}
+
+fn system_uses_light_theme() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::core::{HSTRING, PCWSTR};
+        use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+        let subkey = HSTRING::from("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+        let name = HSTRING::from("AppsUseLightTheme");
+        let mut value: u32 = 0;
+        let mut size = 4u32;
+        let ok = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                PCWSTR(name.as_ptr()),
+                RRF_RT_REG_DWORD,
+                None,
+                Some(&mut value as *mut _ as _),
+                Some(&mut size),
+            )
+        };
+        ok.is_ok() && value == 1
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        true
+    }
+}
+
+fn colors() -> ToolColors {
+    let theme = crate::config::peek(|c| c.tool_window_theme.clone());
+    let dark = crate::config::resolve_tool_window_theme(&theme, system_uses_light_theme())
+        == crate::config::ToolTheme::Dark;
+    if dark {
+        ToolColors {
+            bg: 0x18181B,
+            sidebar_item_hover: 0x14FFFFFF,
+            sidebar_item_active: 0x20FFFFFF,
+            selected_bg: 0x14FFFFFF,
+            text_main: 0xF4F4F5,
+            text_sub: 0xA1A1AA,
+            card_bg: 0x27272A,
+            card_border: 0x3F3F46,
+        }
+    } else {
+        ToolColors {
+            bg: 0xFFFFFF,
+            sidebar_item_hover: 0x0A0A0A0E,
+            sidebar_item_active: 0x14141418,
+            selected_bg: 0x00000008,
+            text_main: 0x1A1A1A,
+            text_sub: 0x8A8A8A,
+            card_bg: 0xF7F7F7,
+            card_border: 0xE4E4E4,
+        }
+    }
+}
 
 const PAGES: [&str; 15] = [
     "开始使用",
@@ -54,6 +116,10 @@ pub struct SettingsWindow {
     offset_page: usize,
     offset_source: String,
     offset_sort: TrackOffsetSort,
+    /// 文字与颜色页：任意 hex 颜色输入框（即时校验 + 预览 + 写回）。
+    color_input: Entity<InputState>,
+    /// 快捷键页：9 个可编辑绑定输入框，顺序与 `MediaHotkeyAction::ALL` 一致。
+    hotkey_inputs: Vec<Entity<InputState>>,
 }
 
 static mut SETTINGS_HANDLE: Option<gpui::AnyWindowHandle> = None;
@@ -184,6 +250,59 @@ impl SettingsWindow {
         })
         .detach();
 
+        // 文字与颜色页：任意 #RGB/#RRGGBB/#AARRGGBB 输入，合法即写回自定义前景色。
+        let color_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("#RGB / #RRGGBB / #AARRGGBB")
+                .validate(|text, _| crate::config::normalize_hex_color(text).is_some())
+        });
+        let initial_color = crate::config::peek(|c| c.foreground_color.clone());
+        color_input.update(cx, |state, cx| state.set_value(initial_color, window, cx));
+        cx.subscribe(&color_input, |_, input: Entity<InputState>, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                let app: &gpui::App = cx;
+                let text = input.read(app).value().to_string();
+                if let Some(normalized) = crate::config::normalize_hex_color(&text) {
+                    crate::config::with(false, |c| {
+                        c.foreground_color_mode = "Custom".into();
+                        c.foreground_color = normalized;
+                    });
+                }
+                cx.notify();
+            }
+        })
+        .detach();
+
+        // 快捷键页：9 个绑定输入框；合法写回后立即热重注册。
+        let mut hotkey_inputs = Vec::new();
+        for (action, _, label) in crate::hotkeys::active_bindings() {
+            let input = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("例如 Alt+Shift+K")
+                    .validate(|text, _| crate::hotkeys::parse_binding(text).is_some())
+            });
+            input.update(cx, |state, cx| state.set_value(label, window, cx));
+            cx.subscribe(&input, move |_, input: Entity<InputState>, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change | InputEvent::PressEnter { .. }) {
+                    let app: &gpui::App = cx;
+                    let text = input.read(app).value().to_string();
+                    if crate::hotkeys::parse_binding(&text).is_some() {
+                        let written = crate::config::with(false, |c| {
+                            crate::config::set_hotkey_binding(&mut c.hotkey_bindings, action.id(), &text)
+                        });
+                        if written {
+                            if let Err(error) = crate::hotkeys::install() {
+                                eprintln!("[settings] hotkey install failed: {error}");
+                            }
+                        }
+                    }
+                    cx.notify();
+                }
+            })
+            .detach();
+            hotkey_inputs.push(input);
+        }
+
         // 会话快照刷新（来源优先级页展示用）：独立 Smtc 连接，2s 一轮
         cx.spawn(async move |this, cx| {
             let mut conn: Option<crate::smtc::Smtc> = None;
@@ -217,6 +336,8 @@ impl SettingsWindow {
             offset_page: 1,
             offset_source: "All".into(),
             offset_sort: TrackOffsetSort::Updated,
+            color_input,
+            hotkey_inputs,
         }
     }
 }
@@ -239,8 +360,8 @@ impl Render for SettingsWindow {
             .flex()
             .flex_row()
             .size_full()
-            .bg(rgb(BG))
-            .text_color(rgb(TEXT_MAIN))
+            .bg(rgb(colors().bg))
+            .text_color(rgb(colors().text_main))
             .font_family(crate::fonts::FAMILY);
 
         // ===== 侧栏 =====
@@ -250,9 +371,9 @@ impl Render for SettingsWindow {
             .flex_none()
             .w(px(SIDEBAR_W))
             .h_full()
-            .bg(rgb(BG))
+            .bg(rgb(colors().bg))
             .border_r_1()
-            .border_color(rgba(CARD_BORDER << 8 | 0x80))
+            .border_color(rgba(colors().card_border << 8 | 0x80))
             .pt_3()
             .px_2();
 
@@ -291,7 +412,7 @@ impl Render for SettingsWindow {
                             gpui::div()
                                 .text_size(px(10.5))
                                 .line_height(px(13.0))
-                                .text_color(rgb(TEXT_SUB))
+                                .text_color(rgb(colors().text_sub))
                                 .child("桌面歌词工具"),
                         ),
                 ),
@@ -311,21 +432,21 @@ impl Render for SettingsWindow {
                     .rounded(px(6.0))
                     .text_size(px(12.5))
                     .when(active, |item| {
-                        item.bg(rgba(SIDEBAR_ITEM_ACTIVE))
+                        item.bg(rgba(colors().sidebar_item_active))
                     })
-                    .hover(|s| s.bg(rgba(SIDEBAR_ITEM_HOVER)))
+                    .hover(|s| s.bg(rgba(colors().sidebar_item_hover)))
                     .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _, _, cx| {
                         this.page = i;
                         cx.notify();
                     }))
                     .child(if active {
                         gpui::div()
-                            .text_color(rgb(TEXT_MAIN))
+                            .text_color(rgb(colors().text_main))
                             .child((*label).to_string())
                             .into_any_element()
                     } else {
                         gpui::div()
-                            .text_color(rgba(TEXT_MAIN << 8 | 0xB4))
+                            .text_color(rgba(colors().text_main << 8 | 0xB4))
                             .child((*label).to_string())
                             .into_any_element()
                     }),
@@ -342,13 +463,13 @@ impl Render for SettingsWindow {
                 .h(px(32.0))
                 .rounded(px(6.0))
                 .border_1()
-                .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+                .border_color(rgba(colors().card_border << 8 | 0xFF))
                 .flex()
                 .items_center()
                 .justify_center()
                 .text_size(px(12.0))
-                .text_color(rgb(TEXT_MAIN))
-                .hover(|s| s.bg(rgba(SIDEBAR_ITEM_HOVER)))
+                .text_color(rgb(colors().text_main))
+                .hover(|s| s.bg(rgba(colors().sidebar_item_hover)))
                 .child("⟳ 恢复默认"),
         );
 
@@ -380,7 +501,7 @@ impl Render for SettingsWindow {
                     gpui::div()
                         .text_size(px(12.0))
                         .line_height(px(16.0))
-                        .text_color(rgb(TEXT_SUB))
+                        .text_color(rgb(colors().text_sub))
                         .child(subtitle_for(page)),
                 ),
         );
@@ -391,13 +512,13 @@ impl Render for SettingsWindow {
             2 => main = main.child(lyrics_page(cx)),
             3 => main = main.child(appearance_page(self, cx)),
             4 => main = main.child(general_page(cx)),
-            5 => main = main.child(hotkeys_page()),
+            5 => main = main.child(hotkeys_page(self, cx)),
             6 => main = main.child(offset_page(self, cx)),
             7 => main = main.child(advanced_page(cx)),
             8 => main = main.child(matching_page(cx)),
             9 => main = main.child(about_page()),
             10 => main = main.child(player_compat_page()),
-            11 => main = main.child(typography_page(cx)),
+            11 => main = main.child(typography_page(self, cx)),
             12 => main = main.child(theme_page(cx)),
             13 => main = main.child(spectrum_tuning_page(self, cx)),
             14 => main = main.child(display_page(cx)),
@@ -438,8 +559,8 @@ fn placeholder_body() -> gpui::AnyElement {
         .p_4()
         .rounded(px(8.0))
         .border_1()
-        .border_color(rgba(CARD_BORDER << 8 | 0xFF))
-        .text_color(rgb(TEXT_SUB))
+        .border_color(rgba(colors().card_border << 8 | 0xFF))
+        .text_color(rgb(colors().text_sub))
         .text_size(px(12.5))
         .child("该页面正在按原版 1:1 复刻中，敬请期待后续版本。")
         .into_any_element()
@@ -460,7 +581,7 @@ fn toggle_row(
         .p_3()
         .rounded(px(8.0))
         .border_1()
-        .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+        .border_color(rgba(colors().card_border << 8 | 0xFF))
         .child(
             gpui::div()
                 .flex()
@@ -470,7 +591,7 @@ fn toggle_row(
                 .child(
                     gpui::div()
                         .text_size(px(11.0))
-                        .text_color(rgb(TEXT_SUB))
+                        .text_color(rgb(colors().text_sub))
                         .child(desc.to_string()),
                 ),
         )
@@ -510,7 +631,7 @@ fn getting_started_page() -> gpui::AnyElement {
                 .p_3()
                 .rounded(px(8.0))
                 .border_1()
-                .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+                .border_color(rgba(colors().card_border << 8 | 0xFF))
                 .child(
                     gpui::div()
                         .flex_none()
@@ -534,7 +655,7 @@ fn getting_started_page() -> gpui::AnyElement {
                         .child(
                             gpui::div()
                                 .text_size(px(11.0))
-                                .text_color(rgb(TEXT_SUB))
+                                .text_color(rgb(colors().text_sub))
                                 .child(desc.to_string()),
                         ),
                 ),
@@ -566,12 +687,12 @@ fn sources_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
                 .p_3()
                 .rounded(px(8.0))
                 .border_1()
-                .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+                .border_color(rgba(colors().card_border << 8 | 0xFF))
                 .child(gpui::div().text_size(px(12.0)).child(name.to_string()))
                 .child(
                     gpui::div()
                         .text_size(px(11.0))
-                        .text_color(rgb(TEXT_SUB))
+                        .text_color(rgb(colors().text_sub))
                         .child(status.to_string()),
                 ),
         );
@@ -621,9 +742,9 @@ fn sources_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
                 .p_3()
                 .rounded(px(8.0))
                 .border_1()
-                .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+                .border_color(rgba(colors().card_border << 8 | 0xFF))
                 .text_size(px(11.5))
-                .text_color(rgb(TEXT_SUB))
+                .text_color(rgb(colors().text_sub))
                 .child("没有活动的 SMTC 会话——打开任意音乐播放器后刷新可见。"),
         );
     }
@@ -640,7 +761,7 @@ fn sources_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
                 .p_3()
                 .rounded(px(8.0))
                 .border_1()
-                .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+                .border_color(rgba(colors().card_border << 8 | 0xFF))
                 .child(
                     gpui::div()
                         .flex()
@@ -654,7 +775,7 @@ fn sources_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
                         .child(
                             gpui::div()
                                 .text_size(px(10.5))
-                                .text_color(rgb(TEXT_SUB))
+                                .text_color(rgb(colors().text_sub))
                                 .child(kw.clone()),
                         ),
                 )
@@ -816,32 +937,119 @@ fn general_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
     col.into_any_element()
 }
 
-/// 快捷键页：三组已注册热键说明
-fn hotkeys_page() -> gpui::AnyElement {
-    let rows = [
-        ("显示 / 隐藏歌词", "Alt + Shift + D"),
-        ("开启 / 关闭翻译", "Alt + Shift + T"),
-        ("开启 / 关闭逐字扫描", "Alt + Shift + S"),
-    ];
+/// 快捷键页：9 个可编辑绑定 + 冲突/占用状态，写回后立即热重注册。
+fn hotkeys_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
+    use crate::hotkeys::{self, MediaHotkeyAction};
+
+    let bindings = hotkeys::active_bindings();
+    let pairs: Vec<(MediaHotkeyAction, crate::hotkeys::HotkeyBinding)> =
+        bindings.iter().map(|(a, b, _)| (*a, *b)).collect();
+    let conflicts = hotkeys::conflicting_actions(&pairs);
+    let statuses = hotkeys::status_snapshot();
+    let app: &gpui::App = cx;
+    let defaults: Vec<String> = MediaHotkeyAction::ALL
+        .into_iter()
+        .map(|a| hotkeys::binding_label(hotkeys::default_binding(a)))
+        .collect();
+
     let mut col = gpui::div().flex().flex_col().gap_2().mt_4();
-    col = col.child(card_title("全局快捷键", "已注册为系统级热键，任意窗口前台均可触发。"));
-    for (name, keys) in rows {
+    col = col.child(card_title(
+        "全局快捷键",
+        "9 个系统级热键；直接编辑绑定，输入合法组合即写回并重新注册；冲突与被占用状态实时显示。",
+    ));
+
+    for (index, (action, _, label)) in bindings.iter().enumerate() {
+        let typed = this.hotkey_inputs[index].read(app).value().to_string();
+        let parsed = hotkeys::parse_binding(&typed);
+        let pending_conflict = parsed.is_some()
+            && pairs
+                .iter()
+                .enumerate()
+                .any(|(i, (_, binding))| i != index && parsed == Some(*binding));
+        let status_text = if parsed.is_none() {
+            "格式无效".to_string()
+        } else if conflicts.contains(action) || pending_conflict {
+            "与其它动作冲突".to_string()
+        } else {
+            statuses[index].1.label().to_string()
+        };
+        let status_color = if parsed.is_none() || conflicts.contains(action) || pending_conflict {
+            rgb(0xDC2626)
+        } else {
+            rgb(colors().text_sub)
+        };
+        let default_label = defaults[index].clone();
+        let input = this.hotkey_inputs[index].clone();
+
         col = col.child(
             gpui::div()
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_between()
+                .gap_3()
                 .p_3()
                 .rounded(px(8.0))
                 .border_1()
-                .border_color(rgba(CARD_BORDER << 8 | 0xFF))
-                .child(gpui::div().text_size(px(12.0)).child(name.to_string()))
+                .border_color(rgba(colors().card_border << 8 | 0xFF))
                 .child(
                     gpui::div()
-                        .text_size(px(11.0))
-                        .text_color(rgb(TEXT_SUB))
-                        .child(keys.to_string()),
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(gpui::div().text_size(px(12.0)).child(action.display_name().to_string()))
+                        .child(
+                            gpui::div()
+                                .text_size(px(10.5))
+                                .text_color(rgb(colors().text_sub))
+                                .child(format!("已保存：{label}")),
+                        ),
+                )
+                .child(
+                    gpui::div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .w(px(190.0))
+                        .child(Input::new(&input))
+                        .child(
+                            gpui::div()
+                                .text_size(px(11.0))
+                                .text_color(status_color)
+                                .child(status_text),
+                        )
+                        .child(
+                            gpui::div()
+                                .flex_none()
+                                .px_2()
+                                .py_1()
+                                .rounded(px(6.0))
+                                .border_1()
+                                .border_color(rgba(colors().card_border << 8 | 0xFF))
+                                .text_size(px(11.0))
+                                .hover(|s| s.bg(rgba(colors().sidebar_item_hover)))
+                                .on_mouse_down(gpui::MouseButton::Left, cx.listener({
+                                    let input = input.clone();
+                                    let action_id = action.id();
+                                    let default_label = default_label.clone();
+                                    move |_, _, window, cx| {
+                                        input.update(cx, |state, cx| {
+                                            state.set_value(default_label.clone(), window, cx)
+                                        });
+                                        crate::config::with(false, |c| {
+                                            crate::config::set_hotkey_binding(
+                                                &mut c.hotkey_bindings,
+                                                action_id,
+                                                &default_label,
+                                            );
+                                        });
+                                        let _ = crate::hotkeys::install();
+                                        cx.notify();
+                                    }
+                                }))
+                                .child("重置"),
+                        ),
                 ),
         );
     }
@@ -882,7 +1090,7 @@ fn offset_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWindow>) -> g
             .p_3()
             .rounded(px(8.0))
             .border_1()
-            .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+            .border_color(rgba(colors().card_border << 8 | 0xFF))
             .child(
                 gpui::div()
                     .flex_none()
@@ -929,14 +1137,14 @@ fn offset_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWindow>) -> g
             .flex_row()
             .items_center()
             .gap_2()
-            .child(gpui::div().text_size(px(11.0)).text_color(rgb(TEXT_SUB)).child("排序"))
+            .child(gpui::div().text_size(px(11.0)).text_color(rgb(colors().text_sub)).child("排序"))
             .child(sort_button("最近修改", TrackOffsetSort::Updated, sort, cx))
             .child(sort_button("标题", TrackOffsetSort::Title, sort, cx))
             .child(sort_button("偏移", TrackOffsetSort::Offset, sort, cx))
             .child(
                 gpui::div()
                     .text_size(px(11.0))
-                    .text_color(rgb(TEXT_SUB))
+                    .text_color(rgb(colors().text_sub))
                     .child(format!(
                         "共 {} 条（全部 {} 条）",
                         page.total_count, page.unfiltered_count
@@ -950,9 +1158,9 @@ fn offset_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWindow>) -> g
                 .p_3()
                 .rounded(px(8.0))
                 .border_1()
-                .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+                .border_color(rgba(colors().card_border << 8 | 0xFF))
                 .text_size(px(11.5))
-                .text_color(rgb(TEXT_SUB))
+                .text_color(rgb(colors().text_sub))
                 .child(if page.unfiltered_count == 0 {
                     "还没有按曲偏移。播放歌曲后在托盘调整，或先从全局偏移开始。"
                 } else {
@@ -976,7 +1184,7 @@ fn offset_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWindow>) -> g
                 .p_3()
                 .rounded(px(8.0))
                 .border_1()
-                .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+                .border_color(rgba(colors().card_border << 8 | 0xFF))
                 .child(
                     gpui::div()
                         .flex()
@@ -989,7 +1197,7 @@ fn offset_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWindow>) -> g
                         .child(
                             gpui::div()
                                 .text_size(px(10.5))
-                                .text_color(rgb(TEXT_SUB))
+                                .text_color(rgb(colors().text_sub))
                                 .child(format!(
                                     "{} · {} · {:.0}s",
                                     source_label(&lyric_source),
@@ -1039,7 +1247,7 @@ fn offset_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWindow>) -> g
             .child(
                 gpui::div()
                     .text_size(px(11.0))
-                    .text_color(rgb(TEXT_SUB))
+                    .text_color(rgb(colors().text_sub))
                     .child(format!("第 {page_no} / {page_count} 页")),
             )
             .child(
@@ -1089,12 +1297,12 @@ fn pick_button(
         .rounded(px(6.0))
         .border_1()
         .border_color(if active {
-            rgba(TEXT_MAIN << 8 | 0xFF)
+            rgba(colors().text_main << 8 | 0xFF)
         } else {
-            rgba(CARD_BORDER << 8 | 0xFF)
+            rgba(colors().card_border << 8 | 0xFF)
         })
         .text_size(px(11.0))
-        .hover(|s| s.bg(rgba(SIDEBAR_ITEM_HOVER)))
+        .hover(|s| s.bg(rgba(colors().sidebar_item_hover)))
         .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _, _, cx| {
             this.offset_source = value.to_string();
             this.offset_page = 1;
@@ -1117,12 +1325,12 @@ fn sort_button(
         .rounded(px(6.0))
         .border_1()
         .border_color(if active {
-            rgba(TEXT_MAIN << 8 | 0xFF)
+            rgba(colors().text_main << 8 | 0xFF)
         } else {
-            rgba(CARD_BORDER << 8 | 0xFF)
+            rgba(colors().card_border << 8 | 0xFF)
         })
         .text_size(px(11.0))
-        .hover(|s| s.bg(rgba(SIDEBAR_ITEM_HOVER)))
+        .hover(|s| s.bg(rgba(colors().sidebar_item_hover)))
         .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _, _, cx| {
             this.offset_sort = value;
             this.offset_page = 1;
@@ -1139,12 +1347,12 @@ fn offset_button(label: &'static str, delta: i64, cx: &mut Context<SettingsWindo
         .h(px(26.0))
         .rounded(px(6.0))
         .border_1()
-        .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+        .border_color(rgba(colors().card_border << 8 | 0xFF))
         .flex()
         .items_center()
         .justify_center()
         .text_size(px(11.0))
-        .hover(|s| s.bg(rgba(SIDEBAR_ITEM_HOVER)))
+        .hover(|s| s.bg(rgba(colors().sidebar_item_hover)))
         .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |_, _, _, cx| {
             let now = if delta == 0 {
                 0
@@ -1171,7 +1379,7 @@ fn about_page() -> gpui::AnyElement {
             .p_3()
             .rounded(px(8.0))
             .border_1()
-            .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+            .border_color(rgba(colors().card_border << 8 | 0xFF))
             .child(
                 gpui::div()
                     .w(px(44.0))
@@ -1198,7 +1406,7 @@ fn about_page() -> gpui::AnyElement {
                     .child(
                         gpui::div()
                             .text_size(px(11.0))
-                            .text_color(rgb(TEXT_SUB))
+                            .text_color(rgb(colors().text_sub))
                             .child("任务栏歌词 · 单进程 GPU 渲染 · 内存占用约为原版 1/10"),
                     ),
             ),
@@ -1216,7 +1424,7 @@ fn card_title(title: &'static str, desc: &str) -> gpui::AnyElement {
         .child(
             gpui::div()
                 .text_size(px(11.0))
-                .text_color(rgb(TEXT_SUB))
+                .text_color(rgb(colors().text_sub))
                 .child(desc.to_string()),
         )
         .into_any_element()
@@ -1240,7 +1448,7 @@ fn appearance_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWindow>) 
             .p_3()
             .rounded(px(8.0))
             .border_1()
-            .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+            .border_color(rgba(colors().card_border << 8 | 0xFF))
             .child(
                 gpui::div()
                     .flex()
@@ -1254,14 +1462,14 @@ fn appearance_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWindow>) 
                     .child(
                         gpui::div()
                             .text_size(px(11.0))
-                            .text_color(rgb(TEXT_SUB))
+                            .text_color(rgb(colors().text_sub))
                             .child("请直接查看歌词窗口，真实效果会随参数同步更新。"),
                     ),
             )
             .child(
                 gpui::div()
                     .text_size(px(11.5))
-                    .text_color(rgb(TEXT_MAIN))
+                    .text_color(rgb(colors().text_main))
                     .child("显示歌词窗口"),
             ),
     );
@@ -1278,22 +1486,22 @@ fn appearance_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWindow>) 
             .rounded(px(8.0))
             .border_1()
             .border_color(if selected {
-                rgba(TEXT_MAIN << 8 | 0xFF)
+                rgba(colors().text_main << 8 | 0xFF)
             } else {
-                rgba(CARD_BORDER << 8 | 0xFF)
+                rgba(colors().card_border << 8 | 0xFF)
             })
-            .when(selected, |card| card.bg(rgba(0x00000008)))
+            .when(selected, |card| card.bg(rgba(colors().selected_bg)))
             .child(
                 gpui::div()
                     .w(px(44.0))
                     .h(px(30.0))
                     .rounded(px(4.0))
-                    .bg(rgba(0x00000010))
+                    .bg(rgba(colors().selected_bg))
                     .flex()
                     .items_center()
                     .justify_center()
                     .text_size(px(9.0))
-                    .text_color(rgb(TEXT_SUB))
+                    .text_color(rgb(colors().text_sub))
                     .child(if title == "任务栏嵌入" { "任务栏" } else { "浮窗" }),
             )
             .child(
@@ -1310,7 +1518,7 @@ fn appearance_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWindow>) 
                     .child(
                         gpui::div()
                             .text_size(px(11.0))
-                            .text_color(rgb(TEXT_SUB))
+                            .text_color(rgb(colors().text_sub))
                             .child(desc.to_string()),
                     ),
             )
@@ -1320,10 +1528,10 @@ fn appearance_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWindow>) 
                     .h(px(14.0))
                     .rounded_full()
                     .border_1()
-                    .border_color(rgba(TEXT_MAIN << 8 | 0xFF))
+                    .border_color(rgba(colors().text_main << 8 | 0xFF))
                     .when(selected, |dot| {
                         dot.flex().items_center().justify_center().child(
-                            gpui::div().w(px(8.0)).h(px(8.0)).rounded_full().bg(rgb(TEXT_MAIN)),
+                            gpui::div().w(px(8.0)).h(px(8.0)).rounded_full().bg(rgb(colors().text_main)),
                         )
                     }),
             )
@@ -1337,7 +1545,7 @@ fn appearance_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWindow>) 
             .p_3()
             .rounded(px(8.0))
             .border_1()
-            .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+            .border_color(rgba(colors().card_border << 8 | 0xFF))
             .child(
                 gpui::div()
                     .flex()
@@ -1353,7 +1561,7 @@ fn appearance_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWindow>) 
                             .child(
                                 gpui::div()
                                     .text_size(px(11.0))
-                                    .text_color(rgb(TEXT_SUB))
+                                    .text_color(rgb(colors().text_sub))
                                     .child("选择歌词显示的位置，调整当前模式的尺寸、交互与外观。"),
                             ),
                     )
@@ -1364,7 +1572,7 @@ fn appearance_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWindow>) 
                             .items_center()
                             .gap_2()
                             .text_size(px(11.0))
-                            .text_color(rgb(TEXT_SUB))
+                            .text_color(rgb(colors().text_sub))
                             .child("模式设置分别保留"),
                     ),
             )
@@ -1413,7 +1621,7 @@ fn appearance_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWindow>) 
             .p_3()
             .rounded(px(8.0))
             .border_1()
-            .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+            .border_color(rgba(colors().card_border << 8 | 0xFF))
             .child(gpui::div().text_size(px(12.5)).child("尺寸"))
             .child(
                 gpui::div()
@@ -1431,7 +1639,7 @@ fn appearance_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWindow>) 
                             .child(
                                 gpui::div()
                                     .text_size(px(10.5))
-                                    .text_color(rgb(TEXT_SUB))
+                                    .text_color(rgb(colors().text_sub))
                                     .child("横向任务栏调宽度。"),
                             ),
                     )
@@ -1441,7 +1649,7 @@ fn appearance_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWindow>) 
                             .flex_none()
                             .w(px(52.0))
                             .text_size(px(12.0))
-                            .text_color(rgb(TEXT_MAIN))
+                            .text_color(rgb(colors().text_main))
                             .child(format!("{width_val} px")),
                     ),
             )
@@ -1461,7 +1669,7 @@ fn appearance_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWindow>) 
                             .child(
                                 gpui::div()
                                     .text_size(px(10.5))
-                                    .text_color(rgb(TEXT_SUB))
+                                    .text_color(rgb(colors().text_sub))
                                     .child(format!(
                                         "字号 {:.1} px · 封面 {:.0} px · 间距 {:.0} px",
                                         font_base * scale_f,
@@ -1499,7 +1707,7 @@ fn appearance_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWindow>) 
                             .child(
                                 gpui::div()
                                     .text_size(px(10.5))
-                                    .text_color(rgb(TEXT_SUB))
+                                    .text_color(rgb(colors().text_sub))
                                     .child("悬浮窗口模式的宽度。"),
                             ),
                     )
@@ -1519,7 +1727,7 @@ fn appearance_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWindow>) 
                                 gpui::div()
                                     .w(px(52.0))
                                     .text_size(px(12.0))
-                                    .text_color(rgb(TEXT_MAIN))
+                                    .text_color(rgb(colors().text_main))
                                     .child(format!("{floating_width} px")),
                             )
                             .child(action_button("+", move |_, _, _| {
@@ -1539,7 +1747,7 @@ fn appearance_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWindow>) 
             .p_3()
             .rounded(px(8.0))
             .border_1()
-            .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+            .border_color(rgba(colors().card_border << 8 | 0xFF))
             .child(
                 gpui::div()
                     .flex()
@@ -1555,7 +1763,7 @@ fn appearance_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWindow>) 
                             .child(
                                 gpui::div()
                                     .text_size(px(11.0))
-                                    .text_color(rgb(TEXT_SUB))
+                                    .text_color(rgb(colors().text_sub))
                                     .child("在整体缩放之前编辑基础值。"),
                             ),
                     )
@@ -1608,7 +1816,7 @@ fn appearance_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWindow>) 
             .p_3()
             .rounded(px(8.0))
             .border_1()
-            .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+            .border_color(rgba(colors().card_border << 8 | 0xFF))
             .child(card_title(
                 "歌词布局",
                 "两种显示模式共用行数、对齐与封面布局。",
@@ -1645,7 +1853,7 @@ fn appearance_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWindow>) 
             .p_3()
             .rounded(px(8.0))
             .border_1()
-            .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+            .border_color(rgba(colors().card_border << 8 | 0xFF))
             .child(card_title(
                 "歌词背景与边框",
                 "为歌词窗口添加底色面板与描边（默认关）。",
@@ -1683,7 +1891,7 @@ fn appearance_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWindow>) 
             .p_3()
             .rounded(px(8.0))
             .border_1()
-            .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+            .border_color(rgba(colors().card_border << 8 | 0xFF))
             .flex()
             .flex_col()
             .gap_0p5()
@@ -1691,7 +1899,7 @@ fn appearance_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWindow>) 
             .child(
                 gpui::div()
                     .text_size(px(11.0))
-                    .text_color(rgb(TEXT_SUB))
+                    .text_color(rgb(colors().text_sub))
                     .child("任务栏模式固定在任务栏左侧；浮窗模式按住歌词区拖动摆放，位置自动记住。"),
             ),
     );
@@ -1722,7 +1930,7 @@ fn stepper_row(
                 .child(
                     gpui::div()
                         .text_size(px(10.5))
-                        .text_color(rgb(TEXT_SUB))
+                        .text_color(rgb(colors().text_sub))
                         .child(desc.to_string()),
                 ),
         )
@@ -1741,7 +1949,7 @@ fn stepper_row(
                         .w(px(64.0))
                         .text_align(gpui::TextAlign::Center)
                         .text_size(px(12.0))
-                        .text_color(rgb(TEXT_MAIN))
+                        .text_color(rgb(colors().text_main))
                         .child(value_text),
                 )
                 .child(action_button("+", move |_, _, _| {
@@ -1768,7 +1976,7 @@ fn option_row(
         .p_3()
         .rounded(px(8.0))
         .border_1()
-        .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+        .border_color(rgba(colors().card_border << 8 | 0xFF))
         .child(
             gpui::div()
                 .flex()
@@ -1778,7 +1986,7 @@ fn option_row(
                 .child(
                     gpui::div()
                         .text_size(px(10.5))
-                        .text_color(rgb(TEXT_SUB))
+                        .text_color(rgb(colors().text_sub))
                         .child(desc.to_string()),
                 ),
         );
@@ -1794,13 +2002,13 @@ fn option_row(
                 .rounded(px(6.0))
                 .border_1()
                 .border_color(if selected {
-                    rgba(TEXT_MAIN << 8 | 0xFF)
+                    rgba(colors().text_main << 8 | 0xFF)
                 } else {
-                    rgba(CARD_BORDER << 8 | 0xFF)
+                    rgba(colors().card_border << 8 | 0xFF)
                 })
-                .bg(if selected { rgba(0x00000010) } else { rgba(0x00000000) })
+                .bg(if selected { rgb(colors().card_bg) } else { rgb(colors().bg) })
                 .text_size(px(11.0))
-                .hover(|s| s.bg(rgba(SIDEBAR_ITEM_HOVER)))
+                .hover(|s| s.bg(rgba(colors().sidebar_item_hover)))
                 .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |_, _, _, cx| {
                     on_select(value.clone());
                     cx.notify();
@@ -1914,7 +2122,7 @@ fn matching_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
             .p_3()
             .rounded(px(8.0))
             .border_1()
-            .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+            .border_color(rgba(colors().card_border << 8 | 0xFF))
             .child(gpui::div().text_size(px(12.0)).child(track_label))
             .child(action_button("重新搜索", |_, _, _| {
                 crate::ui::REFETCH.store(true, Ordering::SeqCst);
@@ -1925,7 +2133,7 @@ fn matching_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
         col = col.child(
             gpui::div()
                 .text_size(px(11.0))
-                .text_color(rgb(TEXT_SUB))
+                .text_color(rgb(colors().text_sub))
                 .child(st.status.clone()),
         );
         let (t, a) = (st.title.clone(), st.artist.clone());
@@ -1943,7 +2151,7 @@ fn matching_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
                     .p_3()
                     .rounded(px(8.0))
                     .border_1()
-                    .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+                    .border_color(rgba(colors().card_border << 8 | 0xFF))
                     .child(gpui::div().text_size(px(12.0)).child(label))
                     .child(action_button("使用", move |_, _, _| {
                         crate::config::with(false, |c| {
@@ -1963,7 +2171,7 @@ fn matching_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
         col = col.child(
             gpui::div()
                 .text_size(px(11.0))
-                .text_color(rgb(TEXT_SUB))
+                .text_color(rgb(colors().text_sub))
                 .child("切换歌曲或点\"重新搜索\"获取候选列表。"),
         );
     }
@@ -1983,7 +2191,7 @@ fn matching_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
                     .p_3()
                     .rounded(px(8.0))
                     .border_1()
-                    .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+                    .border_color(rgba(colors().card_border << 8 | 0xFF))
                     .child(gpui::div().text_size(px(12.0)).child(o.label.clone()))
                     .child(action_button("移除", move |_, _, _| {
                         crate::config::with(false, |c| {
@@ -2010,11 +2218,11 @@ fn matching_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
             .p_3()
             .rounded(px(8.0))
             .border_1()
-            .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+            .border_color(rgba(colors().card_border << 8 | 0xFF))
             .child(
                 gpui::div()
                     .text_size(px(11.5))
-                    .text_color(rgb(TEXT_SUB))
+                    .text_color(rgb(colors().text_sub))
                     .child(dir.display().to_string()),
             )
             .child(action_button("打开文件夹", move |_, _, _| {
@@ -2040,7 +2248,7 @@ fn advanced_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
             .p_3()
             .rounded(px(8.0))
             .border_1()
-            .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+            .border_color(rgba(colors().card_border << 8 | 0xFF))
             .child(card_title(
                 "诊断工具",
                 "帮助排查播放同步与频谱问题。",
@@ -2060,7 +2268,7 @@ fn advanced_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
                             .child(
                                 gpui::div()
                                     .text_size(px(10.5))
-                                    .text_color(rgb(TEXT_SUB))
+                                    .text_color(rgb(colors().text_sub))
                                     .child("打开临时监视窗口；关闭即停止运行。"),
                             ),
                     )
@@ -2083,7 +2291,7 @@ fn advanced_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
                             .child(
                                 gpui::div()
                                     .text_size(px(10.5))
-                                    .text_color(rgb(TEXT_SUB))
+                                    .text_color(rgb(colors().text_sub))
                                     .child("滑杆实时调整频谱参数，改动自动保存。"),
                             ),
                     )
@@ -2102,7 +2310,7 @@ fn advanced_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
             .p_3()
             .rounded(px(8.0))
             .border_1()
-            .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+            .border_color(rgba(colors().card_border << 8 | 0xFF))
             .child(card_title(
                 "数据维护",
                 "清除缓存不会删除应用设置。",
@@ -2122,7 +2330,7 @@ fn advanced_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
                             .child(
                                 gpui::div()
                                     .text_size(px(10.5))
-                                    .text_color(rgb(TEXT_SUB))
+                                    .text_color(rgb(colors().text_sub))
                                     .child("清除后首次匹配会略慢。"),
                             ),
                     )
@@ -2141,7 +2349,7 @@ fn advanced_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
         .p_3()
         .rounded(px(8.0))
         .border_1()
-        .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+        .border_color(rgba(colors().card_border << 8 | 0xFF))
         .child(card_title(
             "歌词匹配",
             "为当前 SMTC 曲目查找歌词候选并对比匹配链路。",
@@ -2155,7 +2363,7 @@ fn advanced_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
                 .child(
                     gpui::div()
                         .text_size(px(10.5))
-                        .text_color(rgb(TEXT_SUB))
+                        .text_color(rgb(colors().text_sub))
                         .child("尚未运行——点击\"查找歌词\"查看匹配明细。"),
                 )
                 .child(action_button("查找歌词", |_, _, _| {
@@ -2200,7 +2408,7 @@ fn row_kv(label: &str, value: &str) -> gpui::AnyElement {
                 .w(px(64.0))
                 .flex_none()
                 .text_size(px(11.0))
-                .text_color(rgb(TEXT_SUB))
+                .text_color(rgb(colors().text_sub))
                 .child(label.to_string()),
         )
         .child(
@@ -2208,7 +2416,7 @@ fn row_kv(label: &str, value: &str) -> gpui::AnyElement {
                 .flex_1()
                 .min_w_0()
                 .text_size(px(11.0))
-                .text_color(rgb(TEXT_MAIN))
+                .text_color(rgb(colors().text_main))
                 .child(value.to_string()),
         )
         .into_any_element()
@@ -2240,7 +2448,7 @@ fn player_compat_page() -> gpui::AnyElement {
                 .p_3()
                 .rounded(px(8.0))
                 .border_1()
-                .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+                .border_color(rgba(colors().card_border << 8 | 0xFF))
                 .child(
                     gpui::div()
                         .flex()
@@ -2258,7 +2466,7 @@ fn player_compat_page() -> gpui::AnyElement {
                 .child(
                     gpui::div()
                         .text_size(px(10.5))
-                        .text_color(rgb(TEXT_SUB))
+                        .text_color(rgb(colors().text_sub))
                         .child(format!("{note} · AppId 关键字：{}", if app_id.is_empty() { "—" } else { app_id })),
                 ),
         );
@@ -2266,8 +2474,8 @@ fn player_compat_page() -> gpui::AnyElement {
     col.into_any_element()
 }
 
-/// 文字与颜色：字体家族/字重/前景色模式/预设色。
-fn typography_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
+/// 文字与颜色：字体家族/字重/前景色模式/任意 hex 预设与输入框。
+fn typography_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
     let (family, weight, mode, color, palette) = crate::config::peek(|c| {
         (
             c.font_family.clone(),
@@ -2293,7 +2501,10 @@ fn typography_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
             ("Consolas", "Consolas"),
         ],
         &family,
-        std::sync::Arc::new(|v| crate::config::with(false, |c| c.font_family = v)),
+        std::sync::Arc::new(|v| {
+            crate::fonts::set_family(&v);
+            crate::config::with(false, |c| c.font_family = v);
+        }),
         cx,
     ));
     col = col.child(option_row(
@@ -2336,6 +2547,60 @@ fn typography_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
         })),
         cx,
     ));
+
+    // 任意 hex 输入 + 即时预览：合法值自动写回 config.foreground_color（统一 #AARRGGBB）。
+    let app: &gpui::App = cx;
+    let typed_color = this.color_input.read(app).value().to_string();
+    let preview = crate::config::normalize_hex_color(&typed_color);
+    col = col.child(
+        gpui::div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_3()
+            .p_3()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(rgba(colors().card_border << 8 | 0xFF))
+            .child(
+                gpui::div()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(gpui::div().text_size(px(12.0)).child("自定义颜色"))
+                    .child(
+                        gpui::div()
+                            .text_size(px(10.5))
+                            .text_color(rgb(colors().text_sub))
+                            .child("#RGB / #RRGGBB / #AARRGGBB；合法输入立即保存并预览。"),
+                    ),
+            )
+            .child(gpui::div().w(px(190.0)).child(Input::new(&this.color_input)))
+            .child(
+                gpui::div()
+                    .w(px(26.0))
+                    .h(px(26.0))
+                    .flex_none()
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(rgba(colors().card_border << 8 | 0xFF))
+                    .bg(preview.as_deref().map(parse_hex_rgb).unwrap_or_else(|| rgb(colors().card_border))),
+            )
+            .child(
+                gpui::div()
+                    .text_size(px(11.0))
+                    .text_color(if preview.is_some() {
+                        rgb(colors().text_sub)
+                    } else {
+                        rgb(0xDC2626)
+                    })
+                    .child(match &preview {
+                        Some(value) => format!("预览 {value}"),
+                        None => "颜色格式无效".to_string(),
+                    }),
+            ),
+    );
+
     col = col.child(
         gpui::div()
             .flex()
@@ -2345,7 +2610,7 @@ fn typography_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
             .p_3()
             .rounded(px(8.0))
             .border_1()
-            .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+            .border_color(rgba(colors().card_border << 8 | 0xFF))
             .child(gpui::div().text_size(px(11.5)).child("预设色板"))
             .child({
                 let mut swatches = gpui::div().flex().flex_row().gap_1();
@@ -2359,12 +2624,12 @@ fn typography_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
                             .rounded(px(4.0))
                             .border_1()
                             .border_color(if selected {
-                                rgba(TEXT_MAIN << 8 | 0xFF)
+                                rgba(colors().text_main << 8 | 0xFF)
                             } else {
-                                rgba(CARD_BORDER << 8 | 0xFF)
+                                rgba(colors().card_border << 8 | 0xFF)
                             })
                             .bg(parse_hex_rgb(&value))
-                            .hover(|s| s.border_color(rgba(TEXT_MAIN << 8 | 0xFF)))
+                            .hover(|s| s.border_color(rgba(colors().text_main << 8 | 0xFF)))
                             .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |_, _, _, cx| {
                                 crate::config::with(false, |c| {
                                     c.foreground_color_mode = "Custom".into();
@@ -2379,7 +2644,7 @@ fn typography_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
             .child(
                 gpui::div()
                     .text_size(px(10.5))
-                    .text_color(rgb(TEXT_SUB))
+                    .text_color(rgb(colors().text_sub))
                     .child(color.clone()),
             ),
     );
@@ -2411,9 +2676,9 @@ fn theme_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
         ("晴空", &["#0F172A", "#475569", "#F8FAFC", "#DC2626", "#EA580C", "#CA8A04", "#16A34A", "#0891B2", "#2563EB", "#9333EA"]),
         ("森林", &["#ECFDF5", "#6EE7B7", "#064E3B", "#FCA5A5", "#FDBA74", "#FDE047", "#34D399", "#5EEAD4", "#93C5FD", "#D8B4FE"]),
     ];
-    for (name, colors) in palettes {
+    for (name, swatch_colors) in palettes {
         let selected = *name == palette_name;
-        let list: Vec<String> = colors.iter().map(|s| s.to_string()).collect();
+        let list: Vec<String> = swatch_colors.iter().map(|s| s.to_string()).collect();
         let name_owned = name.to_string();
         col = col.child(
             gpui::div()
@@ -2425,9 +2690,9 @@ fn theme_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
                 .rounded(px(8.0))
                 .border_1()
                 .border_color(if selected {
-                    rgba(TEXT_MAIN << 8 | 0xFF)
+                    rgba(colors().text_main << 8 | 0xFF)
                 } else {
-                    rgba(CARD_BORDER << 8 | 0xFF)
+                    rgba(colors().card_border << 8 | 0xFF)
                 })
                 .child(
                     gpui::div()
@@ -2441,7 +2706,7 @@ fn theme_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
                         .gap_1()
                         .child({
                             let mut swatches = gpui::div().flex().flex_row().gap_1();
-                            for color in colors.iter().take(6) {
+                            for color in swatch_colors.iter().take(6) {
                                 swatches = swatches.child(
                                     gpui::div()
                                         .w(px(16.0))
@@ -2501,11 +2766,11 @@ fn spectrum_tuning_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWind
             .p_3()
             .rounded(px(8.0))
             .border_1()
-            .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+            .border_color(rgba(colors().card_border << 8 | 0xFF))
             .child(
                 gpui::div()
                     .text_size(px(11.0))
-                    .text_color(rgb(TEXT_SUB))
+                    .text_color(rgb(colors().text_sub))
                     .child("完整控制见「高级 → 打开调参」调试窗口；两者共用同一份参数。"),
             )
             .child(action_button_notify("恢复默认", cx, || {
@@ -2538,7 +2803,7 @@ fn spectrum_tuning_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWind
                         .w(px(78.0))
                         .flex_none()
                         .text_size(px(11.0))
-                        .text_color(if modified { rgb(0x2B7BD3) } else { rgb(TEXT_SUB) })
+                        .text_color(if modified { rgb(0x2B7BD3) } else { rgb(colors().text_sub) })
                         .child(format!("{value:.4}")),
                 ),
         );
@@ -2569,9 +2834,9 @@ fn display_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
                 .p_3()
                 .rounded(px(8.0))
                 .border_1()
-                .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+                .border_color(rgba(colors().card_border << 8 | 0xFF))
                 .text_size(px(11.5))
-                .text_color(rgb(TEXT_SUB))
+                .text_color(rgb(colors().text_sub))
                 .child("未能枚举显示器，可稍后重试或直接编辑配置中的 selected_display_ids。"),
         );
     }
@@ -2587,7 +2852,7 @@ fn display_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
                 .p_3()
                 .rounded(px(8.0))
                 .border_1()
-                .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+                .border_color(rgba(colors().card_border << 8 | 0xFF))
                 .child(gpui::div().text_size(px(12.0)).child(id.clone()))
                 .child(action_button_notify(if checked { "取消选择" } else { "选择" }, cx, move || {
                     crate::config::with(false, |c| {

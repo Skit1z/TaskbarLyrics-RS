@@ -11,6 +11,8 @@ use crate::motion::{
     staged_incoming_opacity, staged_outgoing_opacity, CURRENT_REST_OPACITY, NEXT_REST_OPACITY,
 };
 
+/// 兼容常量：ui.rs 的控制面板仍按此静态族名绘制；歌词本身在 `shape()` 中
+/// 改为读取 `fonts::family()`，因此切换字体家族只影响歌词渲染。
 pub const FONT: &str = crate::fonts::FAMILY;
 // 基础字号由 config 驱动（设置页"高级尺寸调整"），这里只保留比例
 const SUB_RATIO: f32 = 12.0 / 15.0; // 副行字号 = 主行 × 0.8
@@ -403,7 +405,8 @@ impl Row {
 
 fn shape(window: &mut gpui::Window, text: &str, font_size: gpui::Pixels,
          color: u32, alpha: u8) -> gpui::ShapedLine {
-    let mut font = gpui::font(FONT);
+    // 字体家族取自全局选择（不可用的系统字体已在 fonts::set_family 回退内置）。
+    let mut font = gpui::font(fonts::family());
     font.weight = fonts::font_weight().gpui_weight();
     window.text_system().shape_line(
         text.to_owned().into(), font_size,

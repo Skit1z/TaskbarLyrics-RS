@@ -1,8 +1,129 @@
 //! The same unmodified font files bundled with TaskbarLyrics, registered privately.
+//! The *selected* family is app-wide state so the lyric renderer can pick a
+//! system font without changing every `gpui::font(...)` call site. When the
+//! requested family is not installed, the bundled Source Han Sans SC is used.
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{OnceLock, RwLock};
 
 pub const FAMILY: &str = "Source Han Sans SC";
+
+/// 全局字体家族：默认即随包字体；`set_family` 会做可用性回退。
+/// 保存 `&'static str` 是为了让 `family()` 能直接交给 `gpui::font`。
+static FAMILY_STATE: OnceLock<RwLock<&'static str>> = OnceLock::new();
+
+fn family_state() -> &'static RwLock<&'static str> {
+    FAMILY_STATE.get_or_init(|| RwLock::new(FAMILY))
+}
+
+/// 纯选择逻辑：空名或明确不可用时使用随包字体。
+fn choose_family<'a>(name: &'a str, available: bool) -> &'a str {
+    let name = name.trim();
+    if available && !name.is_empty() && !name.eq_ignore_ascii_case(FAMILY) {
+        name
+    } else {
+        FAMILY
+    }
+}
+
+/// 系统字体是否安装（Windows 字体注册表）。gpui 本身也会再做一次字形回退。
+#[cfg(target_os = "windows")]
+fn system_font_available(name: &str) -> bool {
+    use windows::core::{HSTRING, PWSTR};
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegEnumValueW, RegOpenKeyExW, RegQueryInfoKeyW, HKEY, HKEY_LOCAL_MACHINE,
+        KEY_READ,
+    };
+
+    let subkey = HSTRING::from(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts");
+    let mut hkey = HKEY(std::ptr::null_mut());
+    unsafe {
+        if RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            windows::core::PCWSTR(subkey.as_ptr()),
+            None,
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let mut count = 0u32;
+        let queried = RegQueryInfoKeyW(
+            hkey,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&mut count),
+            None,
+            None,
+            None,
+            None,
+        );
+        if queried.is_err() {
+            let _ = RegCloseKey(hkey);
+            return false;
+        }
+        let needle = name.trim().to_ascii_lowercase();
+        let mut found = false;
+        for index in 0..count {
+            let mut buffer = [0u16; 256];
+            let mut len = buffer.len() as u32;
+            if RegEnumValueW(
+                hkey,
+                index,
+                Some(PWSTR(buffer.as_mut_ptr())),
+                &mut len,
+                None,
+                None,
+                None,
+                None,
+            )
+            .is_err()
+            {
+                continue;
+            }
+            let entry = String::from_utf16_lossy(&buffer[..len as usize]).to_ascii_lowercase();
+            // 注册表键名形如 "Microsoft YaHei (TrueType)" / "Segoe UI (TrueType)"。
+            if entry == needle
+                || entry.starts_with(&needle)
+                || entry.contains(&format!("{needle} ("))
+            {
+                found = true;
+                break;
+            }
+        }
+        let _ = RegCloseKey(hkey);
+        found
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn system_font_available(name: &str) -> bool {
+    // 非 Windows 构建无法查询字体注册表，交给 gpui 自身的字形回退。
+    !name.trim().is_empty()
+}
+
+/// 选择字体家族；不可用时回退内置字体。配置载入与设置页切换都走这里。
+pub fn set_family(name: &str) {
+    let available = system_font_available(name) || name.trim().eq_ignore_ascii_case(FAMILY);
+    let chosen = choose_family(name, available);
+    let leaked: &'static str = if chosen == FAMILY {
+        FAMILY
+    } else {
+        Box::leak(chosen.to_string().into_boxed_str())
+    };
+    *family_state().write().unwrap() = leaked;
+}
+
+/// 当前生效的字体家族（`gpui::font` 可直接使用）。
+pub fn family() -> &'static str {
+    *family_state().read().unwrap()
+}
 
 /// User-facing weight choice. Bold is the historic default (the original
 /// taskbar style uses `--font-weight: 500`, but the Rust port has always
@@ -63,5 +184,23 @@ mod tests {
         assert_eq!(FontWeight::default(), FontWeight::Bold);
         assert_eq!(FontWeight::Regular.code(), 0);
         assert_eq!(FontWeight::Bold.code(), 1);
+    }
+
+    #[test]
+    fn family_selection_falls_back_to_bundled_font() {
+        assert_eq!(choose_family("   ", true), FAMILY);
+        assert_eq!(choose_family("Not Installed", false), FAMILY);
+        assert_eq!(choose_family(FAMILY, false), FAMILY);
+        assert_eq!(choose_family("Microsoft YaHei UI", true), "Microsoft YaHei UI");
+    }
+
+    #[test]
+    fn family_is_app_wide_and_restorable() {
+        let before = family();
+        set_family("Definitely Missing Font");
+        assert_eq!(family(), FAMILY);
+        set_family(FAMILY);
+        assert_eq!(family(), FAMILY);
+        *family_state().write().unwrap() = before;
     }
 }
