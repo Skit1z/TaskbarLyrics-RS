@@ -30,6 +30,8 @@ pub static SCALE_PERCENT: AtomicU32 = AtomicU32::new(100);
 pub static SPECTRUM_MODE: AtomicU8 = AtomicU8::new(0);
 /// 歌词匹配页"使用并记住"后置位：下一轮强制按记忆重取歌词
 pub static REFETCH: AtomicBool = AtomicBool::new(false);
+/// 高级页"查找歌词"后置位：下一轮复跑匹配诊断写入 netease::MATCH_DIAG
+pub static REQUEST_DIAG: AtomicBool = AtomicBool::new(false);
 /// Actual taskbar visibility, maintained independently of media/network requests.
 pub static TASKBAR_HIDDEN: AtomicBool = AtomicBool::new(true);
 
@@ -249,6 +251,22 @@ impl LyricOverlay {
                     None => None,
                 };
 
+                // 高级页"查找歌词"：后台复跑匹配链写入诊断静态（设置窗 2s 轮询刷新显示）
+                if REQUEST_DIAG.swap(false, Ordering::SeqCst) {
+                    let target = this.update(cx, |state, _| {
+                        state.track.as_ref().map(|t| {
+                            (t.title.clone(), t.artist.clone(), t.song_id)
+                        })
+                    });
+                    if let Ok(Some((title, artist, song_id))) = target {
+                        cx.background_executor()
+                            .spawn(async move {
+                                netease::diagnose_into_static(title, artist, song_id)
+                            })
+                            .detach();
+                    }
+                }
+
                 // 匹配页"使用并记住"：强制按新记忆重取当前歌曲歌词
                 if REFETCH.swap(false, Ordering::SeqCst) {
                     let target = this.update(cx, |state, cx| {
@@ -439,7 +457,9 @@ impl LyricOverlay {
         {
             if FLOATING_MODE.load(Ordering::SeqCst) {
                 if let Some(rect) = overlay::taskbar_rect() {
-                    let w = OVERLAY_WIDTH.load(Ordering::SeqCst).min(rect.right - rect.left);
+                    // 浮窗宽度独立配置（对齐原版 floatingWidth）
+                    let w = config::peek(|c| c.floating_width.clamp(200, 2000) as i32)
+                        .min(rect.right - rect.left);
                     let (fx, fy) = config::peek(|c| c.floating_pos)
                         .unwrap_or((rect.left + 60, (rect.top - 64).max(0)));
                     if overlay::apply_window_rect(crate::OVERLAY_TITLE, fx, fy, w, 48) {
@@ -611,17 +631,29 @@ impl Render for LyricOverlay {
         let track = self.track.clone();
         let lyrics = self.lyrics.clone();
         let scale = SCALE_PERCENT.load(Ordering::SeqCst) as f32 / 100.0;
-        let cover_px = px(COVER_SIZE_PX * scale);
+        // 尺寸全部来自"高级尺寸调整"基础值 × 整体缩放（对齐原版）
+        let (cover_base, gap_base, radius_base, show_cover, single_line) = config::peek(|c| {
+            (
+                c.cover_size.clamp(12.0, 200.0),
+                c.cover_gap.clamp(0.0, 240.0),
+                c.cover_radius.clamp(0.0, 100.0),
+                c.show_cover,
+                c.single_line,
+            )
+        });
+        let cover_px = px(cover_base * scale);
+        let gap_px = gap_base * scale;
+        let radius_px = radius_base.min(cover_base / 2.0) * scale;
 
-        // 封面：方形，点击开关控制面板
+        // 封面：方形，点击开关控制面板；show_cover=false 时整列隐藏
         let mut cover_cell = gpui::div()
             .flex_none()
             .w(cover_px)
             .h(cover_px)
             .mt(px(6.0 * scale))
             .ml(px(6.0 * scale))
-            .mr(px(8.0 * scale))
-            .rounded(px(5.0))
+            .mr(px(gap_px))
+            .rounded(px(radius_px))
             .overflow_hidden()
             .flex()
             .items_center()
@@ -648,7 +680,8 @@ impl Render for LyricOverlay {
             if lyrics.is_pure_music() {
                 Frame::placeholder("纯音乐".into())
             } else if let Some(line) = lyrics.line_at(position) {
-                let secondary = if SHOW_TRANSLATION.load(Ordering::SeqCst) {
+                // 单行模式副行留空（行高占位不变，对齐原版 singleLineLyrics）
+                let secondary = if SHOW_TRANSLATION.load(Ordering::SeqCst) && !single_line {
                     line.translation.clone()
                         .or_else(|| lyrics.next_line(position).map(|next| plain_text(&next.words)))
                         .unwrap_or_default()
@@ -756,7 +789,7 @@ impl Render for LyricOverlay {
                 ));
         }
 
-        gpui::div()
+        let mut root = gpui::div()
             .flex()
             .flex_row()
             .overflow_hidden()
@@ -784,10 +817,32 @@ impl Render for LyricOverlay {
                         this.notify_visible(cx);
                     }
                 },
-            ))
-            .child(cover_cell)
-            .child(lyrics_col)
-            .into_any_element()
+            ));
+
+        // 歌词窗口背景与边框（设置页"歌词背景与边框"，对齐原版 showBackground/showBorder）
+        let (bg_on, bg_opacity, border_on) = config::peek(|c| {
+            (c.show_background, c.background_opacity.clamp(0.0, 1.0), c.show_border)
+        });
+        if bg_on {
+            // 明暗主题自适应底色（浅色任务栏配浅底、深色配深底），透明度按配置
+            let base = if self.light_ui { 0xF5F5F5u32 } else { 0x1C1C1C };
+            root = root.bg(rgba(
+                (base << 8) | (bg_opacity * 255.0).round() as u32,
+            ));
+        }
+        if border_on {
+            let border = if self.light_ui { 0x00000026 } else { 0xFFFFFF33 };
+            root = root
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(rgba(border));
+        }
+        if show_cover {
+            root.child(cover_cell).child(lyrics_col)
+        } else {
+            root.child(lyrics_col)
+        }
+        .into_any_element()
     }
 }
 
@@ -817,16 +872,24 @@ async fn load_cover(thumb: IRandomAccessStreamReference) -> Option<Arc<gpui::Ren
     for px in bgra.chunks_exact_mut(4) {
         px.swap(0, 2);
     }
-    // 圆角烤进位图：gpui 的 rounded+overflow_hidden 不裁剪 img 子元素（实测方角），
-    // 圆角率 12.5%（覆盖层 40px 显示→5px、面板 64px 显示→8px，与原版一致）
-    round_alpha_corners(&mut bgra, w, h);
+    // 圆角烤进位图：gpui 的 rounded+overflow_hidden 不裁剪 img 子元素（实测方角）。
+    // 圆角率 = 基础圆角 / 基础封面大小（缩放前比值，面板与覆盖层同率显示）
+    let fraction = config::peek(|c| {
+        let radius = c.cover_radius.clamp(0.0, 100.0);
+        let cover = c.cover_size.clamp(12.0, 200.0);
+        (radius / cover).clamp(0.0, 0.5)
+    });
+    round_alpha_corners(&mut bgra, w, h, fraction);
     let frame = image::Frame::new(image::RgbaImage::from_raw(w, h, bgra)?);
     Some(Arc::new(gpui::RenderImage::new(vec![frame])))
 }
 
-/// 抗锯齿圆角 alpha 蒙版（四角 12.5% 半径圆）。
-fn round_alpha_corners(bgra: &mut [u8], w: u32, h: u32) {
-    let r = (w.min(h) as f32 * 0.125).max(1.0);
+/// 抗锯齿圆角 alpha 蒙版（四角 fraction 比例半径圆）。
+fn round_alpha_corners(bgra: &mut [u8], w: u32, h: u32, fraction: f32) {
+    let r = (w.min(h) as f32 * fraction).max(0.0);
+    if r < 1.0 {
+        return;
+    }
     let rx = r as u32;
     for y in 0..h {
         let top = y < rx;

@@ -6,10 +6,19 @@ use gpui_kit::{self as gpui, px, point, size, Bounds, IntoElement, Styled};
 use crate::lyrics::{Line, Word};
 
 pub const FONT: &str = "Microsoft YaHei UI";
-const MAIN_SIZE: f32 = 15.0;
-const SUB_SIZE: f32 = 12.0;
-const MAIN_HEIGHT: f32 = 20.0;
-const SUB_HEIGHT: f32 = 17.0;
+// 基础字号由 config 驱动（设置页"高级尺寸调整"），这里只保留比例
+const SUB_RATIO: f32 = 12.0 / 15.0; // 副行字号 = 主行 × 0.8
+const MAIN_H_RATIO: f32 = 20.0 / 15.0; // 主行行高 = 字号 × 1.333
+const SUB_H_RATIO: f32 = 17.0 / 12.0; // 副行行高 = 副行字号 × 1.417
+
+/// 当前配置下的主/副行字号与行高。
+fn layout_metrics() -> (f32, f32, f32, f32) {
+    crate::config::peek(|c| {
+        let main = c.font_size.clamp(6.0, 96.0);
+        let sub = main * SUB_RATIO;
+        (main, sub, main * MAIN_H_RATIO, sub * SUB_H_RATIO)
+    })
+}
 
 #[derive(Clone)]
 pub struct Frame {
@@ -101,30 +110,32 @@ impl Presentation {
         } else {
             bezier_ease(t, 0.22, 0.72, 0.24, 1.0)
         };
+        // 布局尺寸随配置（基础字号）变化；副行空文本时 Row::paint 自行跳过
+        let (main_size, sub_size, main_h, sub_h) = layout_metrics();
 
         gpui::canvas(
             |_, _, _| {},
             move |bounds, _, window, cx| {
                 let Some(current) = current else { return };
-                let top = (f32::from(bounds.size.height) - (MAIN_HEIGHT + SUB_HEIGHT) * scale) / 2.0;
+                let top = (f32::from(bounds.size.height) - (main_h + sub_h) * scale) / 2.0;
                 let mut rows = Vec::with_capacity(4);
                 if let Some(old) = outgoing {
                     if pair {
-                        let pitch = MAIN_HEIGHT + SUB_HEIGHT;
-                        rows.push(Row::primary(&old, top / scale - pitch * progress, MAIN_SIZE, 1.0 - progress));
-                        rows.push(Row::secondary(&old, top / scale + MAIN_HEIGHT - pitch * progress, 1.0 - progress));
-                        rows.push(Row::primary(&current, top / scale + pitch * (1.0 - progress), MAIN_SIZE, progress));
-                        rows.push(Row::secondary(&current, top / scale + MAIN_HEIGHT + pitch * (1.0 - progress), progress));
+                        let pitch = main_h + sub_h;
+                        rows.push(Row::primary(&old, top / scale - pitch * progress, main_size, main_h, 1.0 - progress));
+                        rows.push(Row::secondary(&old, top / scale + main_h - pitch * progress, sub_size, sub_h, 1.0 - progress));
+                        rows.push(Row::primary(&current, top / scale + pitch * (1.0 - progress), main_size, main_h, progress));
+                        rows.push(Row::secondary(&current, top / scale + main_h + pitch * (1.0 - progress), sub_size, sub_h, progress));
                     } else {
-                        rows.push(Row::primary(&old, top / scale - MAIN_HEIGHT * progress, MAIN_SIZE, 1.0 - progress));
+                        rows.push(Row::primary(&old, top / scale - main_h * progress, main_size, main_h, 1.0 - progress));
                         // The preview itself moves to the primary slot. Keeping its
                         // position and interpolating size prevents the old replace/jump.
-                        rows.push(Row::primary(&current, top / scale + MAIN_HEIGHT * (1.0 - progress), SUB_SIZE + (MAIN_SIZE - SUB_SIZE) * progress, 1.0));
-                        rows.push(Row::secondary(&current, top / scale + MAIN_HEIGHT + SUB_HEIGHT * (1.0 - progress), progress));
+                        rows.push(Row::primary(&current, top / scale + main_h * (1.0 - progress), sub_size + (main_size - sub_size) * progress, main_h, 1.0));
+                        rows.push(Row::secondary(&current, top / scale + main_h + sub_h * (1.0 - progress), sub_size, sub_h, progress));
                     }
                 } else {
-                    rows.push(Row::primary(&current, top / scale, MAIN_SIZE, 1.0));
-                    rows.push(Row::secondary(&current, top / scale + MAIN_HEIGHT, 1.0));
+                    rows.push(Row::primary(&current, top / scale, main_size, main_h, 1.0));
+                    rows.push(Row::secondary(&current, top / scale + main_h, sub_size, sub_h, 1.0));
                 }
                 window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
                     for row in rows {
@@ -148,23 +159,23 @@ struct Row {
 }
 
 impl Row {
-    fn primary(frame: &Frame, y: f32, font_size: f32, opacity: f32) -> Self {
+    fn primary(frame: &Frame, y: f32, font_size: f32, height: f32, opacity: f32) -> Self {
         Self {
             text: frame.line.words.iter().map(|w| w.text.as_str()).collect(),
             words: frame.scan.then(|| frame.line.words.clone()),
             position_ms: frame.position_ms,
             y,
             font_size,
-            height: MAIN_HEIGHT,
+            height,
             opacity,
             secondary: false,
         }
     }
 
-    fn secondary(frame: &Frame, y: f32, opacity: f32) -> Self {
+    fn secondary(frame: &Frame, y: f32, font_size: f32, height: f32, opacity: f32) -> Self {
         Self {
             text: frame.secondary.clone(), words: None, position_ms: 0, y,
-            font_size: SUB_SIZE, height: SUB_HEIGHT, opacity, secondary: true,
+            font_size, height, opacity, secondary: true,
         }
     }
 

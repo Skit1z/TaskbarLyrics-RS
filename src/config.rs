@@ -38,6 +38,36 @@ pub struct Config {
     /// 浮窗模式下的手动位置（物理像素 x,y）；None = 默认位
     #[serde(default)]
     pub floating_pos: Option<(i32, i32)>,
+    /// 浮窗模式宽度（与任务栏模式的 overlay_width 分开，对齐原版 floatingWidth）
+    #[serde(default = "default_width")]
+    pub floating_width: i32,
+    /// 基础字号（缩放前，原版默认 14，范围 6..96，0.1 步进）
+    #[serde(default = "default_font_size")]
+    pub font_size: f32,
+    /// 基础封面大小（缩放前，原版默认 34，范围 12..200）
+    #[serde(default = "default_cover_size")]
+    pub cover_size: f32,
+    /// 基础封面间距（封面与歌词距离，缩放前，0..240）
+    #[serde(default = "default_cover_gap")]
+    pub cover_gap: f32,
+    /// 基础封面圆角（0..100，不超过封面一半）
+    #[serde(default = "default_cover_radius")]
+    pub cover_radius: f32,
+    /// 显示封面
+    #[serde(default = "default_true")]
+    pub show_cover: bool,
+    /// 单行歌词（只显示当前行）
+    #[serde(default)]
+    pub single_line: bool,
+    /// 歌词窗口背景（任务栏嵌入模式）
+    #[serde(default)]
+    pub show_background: bool,
+    /// 背景不透明度 0..1（原版默认 0.55）
+    #[serde(default = "default_bg_opacity")]
+    pub background_opacity: f32,
+    /// 歌词窗口边框
+    #[serde(default)]
+    pub show_border: bool,
     /// SMTC 来源优先级（AppId 小写关键字，如 "cloudmusic"），靠前优先
     #[serde(default)]
     pub source_order: Vec<String>,
@@ -77,6 +107,21 @@ fn default_min_freq() -> f64 {
 fn default_max_freq() -> f64 {
     4000.0
 }
+fn default_font_size() -> f32 {
+    14.0
+}
+fn default_cover_size() -> f32 {
+    34.0
+}
+fn default_cover_gap() -> f32 {
+    8.0
+}
+fn default_cover_radius() -> f32 {
+    6.0
+}
+fn default_bg_opacity() -> f32 {
+    0.55
+}
 
 impl Default for Config {
     fn default() -> Self {
@@ -90,6 +135,16 @@ impl Default for Config {
             offset_ms: 0,
             search_fallback: true,
             floating_pos: None,
+            floating_width: default_width(),
+            font_size: default_font_size(),
+            cover_size: default_cover_size(),
+            cover_gap: default_cover_gap(),
+            cover_radius: default_cover_radius(),
+            show_cover: true,
+            single_line: false,
+            show_background: false,
+            background_opacity: default_bg_opacity(),
+            show_border: false,
             source_order: Vec::new(),
             lyric_overrides: Vec::new(),
             local_lyrics_dir: None,

@@ -101,9 +101,9 @@ impl SettingsWindow {
         });
         let scale_slider = cx.new(|_| {
             SliderState::new()
-                .min(50.0)
-                .max(200.0)
-                .step(1.0)
+                .min(25.0)
+                .max(300.0)
+                .step(5.0)
         });
         scale_slider.update(cx, |s, cx| {
             s.set_value(
@@ -336,6 +336,7 @@ impl Render for SettingsWindow {
 4 => main = main.child(general_page(cx)),
 5 => main = main.child(hotkeys_page()),
 6 => main = main.child(offset_page(cx)),
+7 => main = main.child(advanced_page(cx)),
 8 => main = main.child(matching_page(cx)),
 9 => main = main.child(about_page()),
             _ => main = main.child(placeholder_body()),
@@ -1002,7 +1003,13 @@ fn appearance_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWindow>) 
             ),
     );
 
-    // 卡片：尺寸
+    // 卡片：尺寸（窗口长度 + 整体缩放 + 有效值预览 + 重置）
+    let (font_base, cover_base, gap_base, radius_base, floating_width) = crate::config::peek(|c| {
+        (
+            c.font_size, c.cover_size, c.cover_gap, c.cover_radius, c.floating_width,
+        )
+    });
+    let scale_f = scale_val as f32 / 100.0;
     col = col.child(
         gpui::div()
             .flex()
@@ -1030,7 +1037,7 @@ fn appearance_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWindow>) 
                                 gpui::div()
                                     .text_size(px(10.5))
                                     .text_color(rgb(TEXT_SUB))
-                                    .child("横向调整宽度。"),
+                                    .child("横向任务栏调宽度。"),
                             ),
                     )
                     .child(gpui::div().flex_1().min_w_0().child(gpui_kit::component::slider::Slider::new(&this.width_slider)))
@@ -1061,9 +1068,10 @@ fn appearance_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWindow>) 
                                     .text_size(px(10.5))
                                     .text_color(rgb(TEXT_SUB))
                                     .child(format!(
-                                        "字号 {} px · 封面 {} px",
-                                        (14.0 * scale_val as f32 / 100.0) as i32,
-                                        (36.0 * scale_val as f32 / 100.0) as i32
+                                        "字号 {:.1} px · 封面 {:.0} px · 间距 {:.0} px",
+                                        font_base * scale_f,
+                                        cover_base * scale_f,
+                                        gap_base * scale_f
                                     )),
                             ),
                     )
@@ -1074,11 +1082,207 @@ fn appearance_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWindow>) 
                             .w(px(52.0))
                             .text_size(px(12.0))
                             .child(format!("{scale_val} %")),
+                    )
+                    .child(action_button("重置100", |_, _, _| {
+                        crate::ui::SCALE_PERCENT.store(100, Ordering::SeqCst);
+                        crate::config::with(true, |c| c.scale_percent = 100);
+                    })),
+            )
+            .child(
+                gpui::div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        gpui::div()
+                            .flex_none()
+                            .w(px(120.0))
+                            .flex()
+                            .flex_col()
+                            .child(gpui::div().text_size(px(12.0)).child("浮窗宽度"))
+                            .child(
+                                gpui::div()
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(TEXT_SUB))
+                                    .child("悬浮窗口模式的宽度。"),
+                            ),
+                    )
+                    .child(gpui::div().flex_1().min_w_0())
+                    .child(
+                        gpui::div()
+                            .flex_none()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(action_button("−", move |_, _, _| {
+                                let v = (crate::config::peek(|c| c.floating_width) - 20).max(200);
+                                crate::config::with(true, |c| c.floating_width = v);
+                            }))
+                            .child(
+                                gpui::div()
+                                    .w(px(52.0))
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(TEXT_MAIN))
+                                    .child(format!("{floating_width} px")),
+                            )
+                            .child(action_button("+", move |_, _, _| {
+                                let v = (crate::config::peek(|c| c.floating_width) + 20).min(2000);
+                                crate::config::with(true, |c| c.floating_width = v);
+                            })),
                     ),
             ),
     );
 
-    // 卡片：位置（占位）
+    // 卡片：高级尺寸调整（基础值，缩放前生效；对齐原版 AdvancedSizeAdjustment）
+    col = col.child(
+        gpui::div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+            .child(
+                gpui::div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        gpui::div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(gpui::div().text_size(px(12.5)).child("高级尺寸调整"))
+                            .child(
+                                gpui::div()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(TEXT_SUB))
+                                    .child("在整体缩放之前编辑基础值。"),
+                            ),
+                    )
+                    .child(action_button("重置基础尺寸", |_, _, _| {
+                        crate::config::with(true, |c| {
+                            c.font_size = 14.0;
+                            c.cover_size = 34.0;
+                            c.cover_gap = 8.0;
+                            c.cover_radius = 6.0;
+                        });
+                    })),
+            )
+            .child(stepper_row(
+                "基础字号",
+                "小数渲染值保留，范围 6 - 96 px",
+                format!("{font_base:.1} px"),
+                |c| c.font_size = (c.font_size - 0.5).max(6.0),
+                |c| c.font_size = (c.font_size + 0.5).min(96.0),
+            ))
+            .child(stepper_row(
+                "基础封面大小",
+                "布局对齐到整像素，范围 12 - 200 px",
+                format!("{cover_base:.0} px"),
+                |c| c.cover_size = (c.cover_size - 1.0).max(12.0),
+                |c| c.cover_size = (c.cover_size + 1.0).min(200.0),
+            ))
+            .child(stepper_row(
+                "基础封面间距",
+                "缩放前封面与歌词的距离",
+                format!("{gap_base:.0} px"),
+                |c| c.cover_gap = (c.cover_gap - 1.0).max(0.0),
+                |c| c.cover_gap = (c.cover_gap + 1.0).min(240.0),
+            ))
+            .child(stepper_row(
+                "基础封面圆角",
+                "不超过基础封面大小的一半",
+                format!("{radius_base:.0} px"),
+                |c| c.cover_radius = (c.cover_radius - 1.0).max(0.0),
+                |c| c.cover_radius = (c.cover_radius + 1.0).min(100.0),
+            )),
+    );
+
+    // 卡片：歌词布局（单行/双行 + 显示封面）
+    let (single_line, show_cover) = crate::config::peek(|c| (c.single_line, c.show_cover));
+    col = col.child(
+        gpui::div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+            .child(card_title(
+                "歌词布局",
+                "两种显示模式共用行数、对齐与封面布局。",
+            ))
+            .child(toggle_row(
+                "单行歌词",
+                "只显示当前歌词行（关闭 = 双行：当前行 + 翻译或下一行）",
+                single_line,
+                |_, _, _| {
+                    let now = !crate::config::peek(|c| c.single_line);
+                    crate::config::with(true, |c| c.single_line = now);
+                },
+            ))
+            .child(toggle_row(
+                "显示封面",
+                "关闭后歌词占满整行",
+                show_cover,
+                |_, _, _| {
+                    let now = !crate::config::peek(|c| c.show_cover);
+                    crate::config::with(true, |c| c.show_cover = now);
+                },
+            )),
+    );
+
+    // 卡片：歌词背景与边框（任务栏嵌入模式外观）
+    let (show_background, bg_opacity, show_border) = crate::config::peek(|c| {
+        (c.show_background, c.background_opacity, c.show_border)
+    });
+    col = col.child(
+        gpui::div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+            .child(card_title(
+                "歌词背景与边框",
+                "为歌词窗口添加底色面板与描边（默认关）。",
+            ))
+            .child(toggle_row(
+                "显示背景",
+                "歌词区域加半透明底色面板",
+                show_background,
+                |_, _, _| {
+                    let now = !crate::config::peek(|c| c.show_background);
+                    crate::config::with(true, |c| c.show_background = now);
+                },
+            ))
+            .child(stepper_row(
+                "背景不透明度",
+                &format!("当前 {:.0}%", bg_opacity * 100.0),
+                format!("{:.0} %", bg_opacity * 100.0),
+                |c| c.background_opacity = (c.background_opacity - 0.05).max(0.1),
+                |c| c.background_opacity = (c.background_opacity + 0.05).min(1.0),
+            ))
+            .child(toggle_row(
+                "显示边框",
+                "歌词区域加 1px 描边",
+                show_border,
+                |_, _, _| {
+                    let now = !crate::config::peek(|c| c.show_border);
+                    crate::config::with(true, |c| c.show_border = now);
+                },
+            )),
+    );
+
+    // 卡片：位置
     col = col.child(
         gpui::div()
             .p_3()
@@ -1093,11 +1297,63 @@ fn appearance_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWindow>) 
                 gpui::div()
                     .text_size(px(11.0))
                     .text_color(rgb(TEXT_SUB))
-                    .child("任务栏模式下歌词保留在任务栏，播放面板在附近独立出现。对齐微调将随 M5 一并提供。"),
+                    .child("任务栏模式固定在任务栏左侧；浮窗模式按住歌词区拖动摆放，位置自动记住。"),
             ),
     );
 
     col.into_any_element()
+}
+
+/// 基础值步进行：标签 + −/值/+（高级尺寸调整）。
+fn stepper_row(
+    label: &'static str,
+    desc: &str,
+    value_text: String,
+    on_minus: impl Fn(&mut crate::config::Config) + Send + 'static,
+    on_plus: impl Fn(&mut crate::config::Config) + Send + 'static,
+) -> gpui::AnyElement {
+    gpui::div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(
+            gpui::div()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(gpui::div().text_size(px(12.0)).child(label.to_string()))
+                .child(
+                    gpui::div()
+                        .text_size(px(10.5))
+                        .text_color(rgb(TEXT_SUB))
+                        .child(desc.to_string()),
+                ),
+        )
+        .child(
+            gpui::div()
+                .flex_none()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(action_button("−", move |_, _, _| {
+                    crate::config::with(true, |c| on_minus(c));
+                }))
+                .child(
+                    gpui::div()
+                        .w(px(64.0))
+                        .text_align(gpui::TextAlign::Center)
+                        .text_size(px(12.0))
+                        .text_color(rgb(TEXT_MAIN))
+                        .child(value_text),
+                )
+                .child(action_button("+", move |_, _, _| {
+                    crate::config::with(true, |c| on_plus(c));
+                })),
+        )
+        .into_any_element()
 }
 
 /// 小按钮（匹配页/来源页动作）
@@ -1290,4 +1546,188 @@ fn matching_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
 
     let _ = cx;
     col.into_any_element()
+}
+
+/// “高级”页：诊断工具 / 数据维护 / 歌词匹配诊断（对齐原版 advanced 页）。
+fn advanced_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
+    let mut col = gpui::div().flex().flex_col().gap_2().mt_4();
+
+    // 卡片：诊断工具
+    col = col.child(
+        gpui::div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+            .child(card_title(
+                "诊断工具",
+                "帮助排查播放同步与频谱问题。",
+            ))
+            .child(
+                gpui::div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        gpui::div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(gpui::div().text_size(px(12.0)).child("SMTC 时间线监视器"))
+                            .child(
+                                gpui::div()
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(TEXT_SUB))
+                                    .child("打开临时监视窗口；关闭即停止运行。"),
+                            ),
+                    )
+                    .child(action_button("打开监视器", |_, _, cx| {
+                        crate::monitor::toggle_window(cx);
+                    })),
+            )
+            .child(
+                gpui::div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        gpui::div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(gpui::div().text_size(px(12.0)).child("频谱调参"))
+                            .child(
+                                gpui::div()
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(TEXT_SUB))
+                                    .child("滑杆实时调整频谱参数，改动自动保存。"),
+                            ),
+                    )
+                    .child(action_button("打开调参", |_, _, cx| {
+                        crate::spectrum::toggle_debug_window(cx);
+                    })),
+            ),
+    );
+
+    // 卡片：数据维护
+    col = col.child(
+        gpui::div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+            .child(card_title(
+                "数据维护",
+                "清除缓存不会删除应用设置。",
+            ))
+            .child(
+                gpui::div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        gpui::div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(gpui::div().text_size(px(12.0)).child("歌词与封面缓存"))
+                            .child(
+                                gpui::div()
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(TEXT_SUB))
+                                    .child("清除后首次匹配会略慢。"),
+                            ),
+                    )
+                    .child(action_button("清除缓存", |_, _, _| {
+                        crate::netease::clear_cache();
+                    })),
+            ),
+    );
+
+    // 卡片：歌词匹配诊断
+    let diag = crate::netease::MATCH_DIAG.lock().unwrap().clone();
+    let mut diag_card = gpui::div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .p_3()
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+        .child(card_title(
+            "歌词匹配",
+            "为当前 SMTC 曲目查找歌词候选并对比匹配链路。",
+        ))
+        .child(
+            gpui::div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    gpui::div()
+                        .text_size(px(10.5))
+                        .text_color(rgb(TEXT_SUB))
+                        .child("尚未运行——点击\"查找歌词\"查看匹配明细。"),
+                )
+                .child(action_button("查找歌词", |_, _, _| {
+                    crate::ui::REQUEST_DIAG.store(true, std::sync::atomic::Ordering::SeqCst);
+                })),
+        );
+    if let Some(d) = &diag {
+        diag_card = diag_card
+            .child(row_kv("当前曲目", &d.track))
+            .child(row_kv("搜索变体", &d.queries.join(" → ")))
+            .child(row_kv(
+                "匹配结果",
+                &if d.candidates.is_empty() {
+                    "无".into()
+                } else {
+                    d.candidates
+                        .iter()
+                        .map(|c| format!("#{} {} - {}", c.id, c.name, c.artist))
+                        .collect::<Vec<_>>()
+                        .join("；")
+                },
+            ))
+            .child(row_kv("最终结果", &d.source));
+    }
+    col = col.child(diag_card);
+
+    let _ = cx;
+    col.into_any_element()
+}
+
+/// 键值行（高级页诊断明细）。
+fn row_kv(label: &str, value: &str) -> gpui::AnyElement {
+    gpui::div()
+        .flex()
+        .flex_row()
+        .gap_2()
+        .child(
+            gpui::div()
+                .w(px(64.0))
+                .flex_none()
+                .text_size(px(11.0))
+                .text_color(rgb(TEXT_SUB))
+                .child(label.to_string()),
+        )
+        .child(
+            gpui::div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(11.0))
+                .text_color(rgb(TEXT_MAIN))
+                .child(value.to_string()),
+        )
+        .into_any_element()
 }

@@ -200,6 +200,122 @@ pub fn search_candidates_blocking(title: &str, artist: &str) -> Vec<Candidate> {
     })
 }
 
+// ===== 歌词缓存（高级页"清除缓存"；只缓存网络结果，本地/记忆不占位） =====
+
+use std::collections::HashMap;
+
+static LYRICS_CACHE: std::sync::LazyLock<Mutex<HashMap<String, std::sync::Arc<Lyrics>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub fn cache_get(key: &str) -> Option<std::sync::Arc<Lyrics>> {
+    LYRICS_CACHE.lock().unwrap().get(key).cloned()
+}
+
+pub fn cache_put(key: String, lyrics: std::sync::Arc<Lyrics>) {
+    let mut cache = LYRICS_CACHE.lock().unwrap();
+    if cache.len() >= 32 {
+        // 简单淘汰：删任意一个（首个）
+        if let Some(k) = cache.keys().next().cloned() {
+            cache.remove(&k);
+        }
+    }
+    cache.insert(key, lyrics);
+}
+
+/// 高级页"清除缓存"：清空歌词缓存。
+pub fn clear_cache() {
+    LYRICS_CACHE.lock().unwrap().clear();
+}
+
+// ===== 匹配诊断（高级页"查找歌词"） =====
+
+#[derive(Clone, Default)]
+pub struct MatchDiagnosis {
+    /// 当前曲目 "title - artist"
+    pub track: String,
+    /// 依次尝试的搜索变体
+    pub queries: Vec<String>,
+    /// 搜索到的候选
+    pub candidates: Vec<Candidate>,
+    /// 最终命中的来源："记忆匹配" / "本地歌词" / "歌曲 ID" / "标题搜索" / "无"
+    pub source: String,
+}
+
+/// 高级页展示的诊断结果（"查找歌词"按钮写入）。
+pub static MATCH_DIAG: Mutex<Option<MatchDiagnosis>> = Mutex::new(None);
+
+/// 在后台线程复跑取词链并写入 MATCH_DIAG。
+pub fn diagnose_into_static(title: String, artist: String, song_id: Option<u64>) {
+    let diag = diagnose_blocking(&title, &artist, song_id);
+    *MATCH_DIAG.lock().unwrap() = Some(diag);
+}
+
+/// 复跑一遍取词链但不落缓存，返回诊断明细。
+pub fn diagnose_blocking(title: &str, artist: &str, song_id: Option<u64>) -> MatchDiagnosis {
+    let mut out = MatchDiagnosis {
+        track: if artist.is_empty() {
+            title.to_string()
+        } else {
+            format!("{} - {}", title, artist)
+        },
+        ..Default::default()
+    };
+    if title.trim().is_empty() {
+        out.source = "当前无播放曲目".into();
+        return out;
+    }
+
+    // 1) 记忆
+    let remembered = crate::config::peek(|c| c.override_for(title, artist).map(|o| (o.song_id, o.label.clone())));
+    let remembered = remembered.clone();
+    if let Some((id, label)) = &remembered {
+        out.source = format!("记忆匹配（#{id} {}）", label);
+        out.queries.push("歌词匹配页记忆".into());
+    }
+    // 2) 本地
+    if out.source.is_empty() && local_lyrics(title, artist).is_some() {
+        out.source = "本地歌词目录".into();
+        out.queries.push("Documents\\TaskbarLyrics".into());
+    }
+    // 3) 网络：ID / 搜索
+    let id = if let Some(id) = remembered.map(|(id, _)| id).or(song_id) {
+        if out.source.is_empty() {
+            out.source = format!("歌曲 ID（InfLink #{id}）");
+        }
+        Some(id)
+    } else if SEARCH_FALLBACK.load(Ordering::SeqCst) {
+        let query = if artist.is_empty() {
+            title.to_string()
+        } else {
+            format!("{title} {artist}")
+        };
+        out.queries.push(format!("搜索：{query}"));
+        let candidates = search_candidates_blocking(title, artist);
+        out.candidates = candidates.iter().take(5).cloned().collect();
+        match candidates.first() {
+            Some(c) => {
+                out.source = format!("标题搜索（#{}, {} - {}）", c.id, c.name, c.artist);
+                Some(c.id)
+            }
+            None => {
+                out.source = "无（没有找到候选）".into();
+                None
+            }
+        }
+    } else {
+        out.queries.push("搜索兜底已关闭".into());
+        out.source = "无（搜索兜底关闭且无 ID）".into();
+        None
+    };
+    if let Some(id) = id {
+        let have = runtime().block_on(lyric_by_id(id)).is_ok();
+        if !have {
+            out.source += "（但该 ID 无歌词）";
+        }
+    }
+    out
+}
+
 // ===== 本地歌词目录 =====
 
 /// 本地歌词目录：config 指定值，缺省 %USERPROFILE%\Documents\TaskbarLyrics。
@@ -283,12 +399,24 @@ fn urlencoding_encode(text: &str) -> String {
 }
 
 /// 供后台线程调用的同步入口。返回组装好的歌词。
-/// 链路：手动匹配记忆 > 本地 .lrc > 歌曲 ID（InfLink）> 标题搜索（可关）。
+/// 链路：内存缓存 > 手动匹配记忆 > 本地 .lrc > 歌曲 ID（InfLink）> 标题搜索（可关）。
 pub fn fetch_lyrics_blocking(
     title: &str,
     artist: &str,
     song_id: Option<u64>,
 ) -> Option<Lyrics> {
+    let key = crate::config::Config::override_key(title, artist);
+    if let Some(hit) = cache_get(&key) {
+        return Some((*hit).clone());
+    }
+    let fetched = fetch_uncached(title, artist, song_id);
+    if let Some(lyrics) = &fetched {
+        cache_put(key, std::sync::Arc::new(lyrics.clone()));
+    }
+    fetched
+}
+
+fn fetch_uncached(title: &str, artist: &str, song_id: Option<u64>) -> Option<Lyrics> {
     runtime().block_on(async move {
         // 1) 手动匹配记忆（歌词匹配页"使用并记住"）
         let remembered = crate::config::peek(|c| c.override_for(title, artist).map(|o| o.song_id));
