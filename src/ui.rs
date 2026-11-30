@@ -28,6 +28,8 @@ pub static OVERLAY_WIDTH: AtomicI32 = AtomicI32::new(420);
 pub static SCALE_PERCENT: AtomicU32 = AtomicU32::new(100);
 /// 频谱显示模式：0=无 1=仅纯音乐 2=纯音乐或没找到歌词 3=始终（托盘"显示频谱"）
 pub static SPECTRUM_MODE: AtomicU8 = AtomicU8::new(0);
+/// 歌词匹配页"使用并记住"后置位：下一轮强制按记忆重取歌词
+pub static REFETCH: AtomicBool = AtomicBool::new(false);
 /// Actual taskbar visibility, maintained independently of media/network requests.
 pub static TASKBAR_HIDDEN: AtomicBool = AtomicBool::new(true);
 
@@ -247,6 +249,30 @@ impl LyricOverlay {
                     None => None,
                 };
 
+                // 匹配页"使用并记住"：强制按新记忆重取当前歌曲歌词
+                if REFETCH.swap(false, Ordering::SeqCst) {
+                    let target = this.update(cx, |state, cx| {
+                        if let Some(track) = state.track.clone() {
+                            state.lyrics = None;
+                            state.fetching = true;
+                            state.lyrics_key = track.key();
+                            cx.notify();
+                            Some((track.key(), track.title, track.artist, track.song_id))
+                        } else {
+                            None
+                        }
+                    });
+                    if let Ok(Some((key, title, artist, song_id))) = target {
+                        let lyrics = cx
+                            .background_executor()
+                            .spawn(async move {
+                                netease::fetch_lyrics_blocking(&title, &artist, song_id)
+                            })
+                            .await;
+                        let _ = this.update(cx, |state, cx| state.set_lyrics(&key, lyrics, cx));
+                    }
+                }
+
                 let action = this
                     .update(cx, |state, cx| state.poll_tick(snapshot, cx))
                     .ok()
@@ -254,14 +280,24 @@ impl LyricOverlay {
 
                 match action {
                     Some(TickAction::FetchLyrics(req)) => {
+                        let key = req.key.clone();
+                        let (t, a) = (req.title.clone(), req.artist.clone());
+                        // 候选搜索与取词并行（匹配页展示用，与是否取到词无关）
+                        let search = cx.background_executor().spawn({
+                            let (t, a) = (t.clone(), a.clone());
+                            async move { netease::search_candidates_blocking(&t, &a) }
+                        });
                         let lyrics = cx
                             .background_executor()
                             .spawn(async move {
                                 netease::fetch_lyrics_blocking(&req.title, &req.artist, req.song_id)
                             })
                             .await;
-                        let _ =
-                            this.update(cx, |state, cx| state.set_lyrics(&req.key, lyrics, cx));
+                        let candidates = search.await;
+                        let _ = this.update(cx, |state, cx| {
+                            netease::set_match_state(&t, &a, candidates);
+                            state.set_lyrics(&key, lyrics, cx);
+                        });
                     }
                     Some(TickAction::FetchCover(thumb, key)) => {
                         // WinRT 流对象非 Send，不能进 background_executor；解码量级小，UI 执行器直接 await

@@ -130,6 +130,30 @@ impl SettingsWindow {
             }
         })
         .detach();
+        // 会话快照刷新（来源优先级页展示用）：独立 Smtc 连接，2s 一轮
+        cx.spawn(async move |this, cx| {
+            let mut conn: Option<crate::smtc::Smtc> = None;
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(2))
+                    .await;
+                if conn.is_none() {
+                    conn = crate::smtc::Smtc::connect().await.ok();
+                }
+                let ids = match &conn {
+                    Some(s) => s
+                        .list_sessions()
+                        .await
+                        .into_iter()
+                        .map(|i| i.app_id)
+                        .collect(),
+                    None => Vec::new(),
+                };
+                *crate::smtc::APP_IDS.lock().unwrap() = ids;
+                let _ = this.update(cx, |_, cx| cx.notify());
+            }
+        })
+        .detach();
         Self {
             page: 3, // 默认落在 显示与外观
             width_slider,
@@ -309,10 +333,11 @@ impl Render for SettingsWindow {
             0 => main = main.child(getting_started_page()),
             1 => main = main.child(sources_page(cx)),
             2 => main = main.child(lyrics_page(cx)),
-            4 => main = main.child(general_page(cx)),
-            5 => main = main.child(hotkeys_page()),
-            6 => main = main.child(offset_page(cx)),
-            9 => main = main.child(about_page()),
+4 => main = main.child(general_page(cx)),
+5 => main = main.child(hotkeys_page()),
+6 => main = main.child(offset_page(cx)),
+8 => main = main.child(matching_page(cx)),
+9 => main = main.child(about_page()),
             _ => main = main.child(placeholder_body()),
         }
 
@@ -497,6 +522,91 @@ fn sources_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
             crate::config::with(true, |c| c.search_fallback = now);
         },
     ));
+
+    // 来源优先级：多播放器同时播放时按此顺序选择会话（上移/下移即时生效）
+    col = col.child(card_title(
+        "来源优先级",
+        "多个播放器同时播放时，按此顺序选择歌词来源；列表为当前活动的 SMTC 会话。",
+    ));
+    let order = crate::config::peek(|c| c.source_order.clone());
+    let sessions = crate::smtc::APP_IDS.lock().unwrap().clone();
+    // 合并展示：配置顺序在前，活动会话中未覆盖的按出现顺序补后（去重）
+    let mut merged: Vec<String> = Vec::new();
+    for kw in &order {
+        if !kw.is_empty() && !merged.contains(kw) {
+            merged.push(kw.clone());
+        }
+    }
+    for app in &sessions {
+        let kw = app.to_ascii_lowercase();
+        if !merged
+            .iter()
+            .any(|m| kw.contains(m.as_str()) || m.contains(kw.as_str()))
+        {
+            merged.push(kw);
+        }
+    }
+    if merged.is_empty() {
+        col = col.child(
+            gpui::div()
+                .p_3()
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+                .text_size(px(11.5))
+                .text_color(rgb(TEXT_SUB))
+                .child("没有活动的 SMTC 会话——打开任意音乐播放器后刷新可见。"),
+        );
+    }
+    for (idx, kw) in merged.iter().enumerate() {
+        let display = source_label(kw);
+        let kw_up = kw.clone();
+        let kw_down = kw.clone();
+        col = col.child(
+            gpui::div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .p_3()
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+                .child(
+                    gpui::div()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(
+                            gpui::div()
+                                .text_size(px(12.0))
+                                .child(format!("{}. {}", idx + 1, display)),
+                        )
+                        .child(
+                            gpui::div()
+                                .text_size(px(10.5))
+                                .text_color(rgb(TEXT_SUB))
+                                .child(kw.clone()),
+                        ),
+                )
+                .child(
+                    gpui::div()
+                        .flex()
+                        .flex_row()
+                        .gap_1()
+                        .child(action_button("上移", move |_, _, _| {
+                            crate::config::with(false, |c| {
+                                reorder(&mut c.source_order, &kw_up, -1)
+                            });
+                        }))
+                        .child(action_button("下移", move |_, _, _| {
+                            crate::config::with(false, |c| {
+                                reorder(&mut c.source_order, &kw_down, 1)
+                            });
+                        })),
+                ),
+        );
+    }
 
     let _ = cx;
     col.into_any_element()
@@ -987,5 +1097,197 @@ fn appearance_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWindow>) 
             ),
     );
 
+    col.into_any_element()
+}
+
+/// 小按钮（匹配页/来源页动作）
+fn action_button(
+    label: &'static str,
+    on_click: impl Fn(&gpui::MouseDownEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> gpui::AnyElement {
+    gpui::div()
+        .flex_none()
+        .px_2()
+        .py_1()
+        .rounded(px(6.0))
+        .bg(rgb(0x2B7BD3))
+        .hover(|s| s.bg(rgb(0x3D8BE3)))
+        .text_size(px(11.0))
+        .text_color(rgb(0xFFFFFF))
+        .on_mouse_down(gpui::MouseButton::Left, on_click)
+        .child(label.to_string())
+        .into_any_element()
+}
+
+/// AppId 关键字 → 展示名。
+fn source_label(kw: &str) -> String {
+    let k = kw.to_ascii_lowercase();
+    if k.contains("cloudmusic") {
+        return "网易云音乐".into();
+    }
+    if k.contains("qqmusic") {
+        return "QQ 音乐".into();
+    }
+    if k.contains("kugou") {
+        return "酷狗音乐".into();
+    }
+    if k.contains("kuwo") {
+        return "酷我音乐".into();
+    }
+    if k.contains("spotify") {
+        return "Spotify".into();
+    }
+    if k.contains("foobar") {
+        return "foobar2000".into();
+    }
+    kw.to_string()
+}
+
+/// 把关键字在顺序表里移动一格；不存在则插入到 0/-1 位（上移=新增优先）。
+fn reorder(list: &mut Vec<String>, kw: &str, delta: i32) {
+    if let Some(pos) = list.iter().position(|x| x == kw) {
+        let new = (pos as i32 + delta).clamp(0, list.len() as i32 - 1) as usize;
+        list.remove(pos);
+        list.insert(new, kw.to_string());
+    } else if delta < 0 {
+        list.insert(0, kw.to_string());
+    } else {
+        list.push(kw.to_string());
+    }
+}
+
+/// 歌词匹配页：当前歌曲搜索候选 + "使用并记住" + 已记住清单 + 本地歌词目录
+fn matching_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
+    let st = crate::netease::MATCH_STATE.lock().unwrap().clone();
+    let mut col = gpui::div().flex().flex_col().gap_2().mt_4();
+
+    col = col.child(card_title(
+        "当前歌曲",
+        "自动匹配不对时，从候选中手动指定一首并记住；下次同一曲目直接生效。",
+    ));
+    let track_label = if st.title.is_empty() {
+        "未在播放".to_string()
+    } else {
+        format!("{} - {}", st.title, st.artist)
+    };
+    col = col.child(
+        gpui::div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .p_3()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+            .child(gpui::div().text_size(px(12.0)).child(track_label))
+            .child(action_button("重新搜索", |_, _, _| {
+                crate::ui::REFETCH.store(true, Ordering::SeqCst);
+            })),
+    );
+
+    if !st.candidates.is_empty() {
+        col = col.child(
+            gpui::div()
+                .text_size(px(11.0))
+                .text_color(rgb(TEXT_SUB))
+                .child(st.status.clone()),
+        );
+        let (t, a) = (st.title.clone(), st.artist.clone());
+        for cand in &st.candidates {
+            let label = format!("{} - {}", cand.name, cand.artist);
+            let (t, a) = (t.clone(), a.clone());
+            let id = cand.id;
+            let cand_label = label.clone();
+            col = col.child(
+                gpui::div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .p_3()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+                    .child(gpui::div().text_size(px(12.0)).child(label))
+                    .child(action_button("使用", move |_, _, _| {
+                        crate::config::with(false, |c| {
+                            let key = crate::config::Config::override_key(&t, &a);
+                            c.lyric_overrides.retain(|o| o.key != key);
+                            c.lyric_overrides.push(crate::config::LyricOverride {
+                                key,
+                                song_id: id,
+                                label: cand_label.clone(),
+                            });
+                        });
+                        crate::ui::REFETCH.store(true, Ordering::SeqCst);
+                    })),
+            );
+        }
+    } else {
+        col = col.child(
+            gpui::div()
+                .text_size(px(11.0))
+                .text_color(rgb(TEXT_SUB))
+                .child("切换歌曲或点\"重新搜索\"获取候选列表。"),
+        );
+    }
+
+    // 已记住清单
+    let remembered = crate::config::peek(|c| c.lyric_overrides.clone());
+    if !remembered.is_empty() {
+        col = col.child(card_title("已记住的匹配", "按「标题 + 歌手」生效，优先于歌曲 ID 与搜索。"));
+        for o in remembered {
+            let key = o.key.clone();
+            col = col.child(
+                gpui::div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .p_3()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+                    .child(gpui::div().text_size(px(12.0)).child(o.label.clone()))
+                    .child(action_button("移除", move |_, _, _| {
+                        crate::config::with(false, |c| {
+                            c.lyric_overrides.retain(|x| x.key != key);
+                        });
+                        crate::ui::REFETCH.store(true, Ordering::SeqCst);
+                    })),
+            );
+        }
+    }
+
+    // 本地歌词目录
+    let dir = crate::netease::local_lyrics_dir();
+    col = col.child(card_title(
+        "本地歌词",
+        "目录里的 .lrc 优先于在线来源（文件名含歌名即可识别，「标题 - 歌手.lrc」最精确）。",
+    ));
+    col = col.child(
+        gpui::div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .p_3()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+            .child(
+                gpui::div()
+                    .text_size(px(11.5))
+                    .text_color(rgb(TEXT_SUB))
+                    .child(dir.display().to_string()),
+            )
+            .child(action_button("打开文件夹", move |_, _, _| {
+                let dir = crate::netease::ensure_local_dir();
+                let _ = std::process::Command::new("explorer").arg(dir).spawn();
+            })),
+    );
+
+    let _ = cx;
     col.into_any_element()
 }

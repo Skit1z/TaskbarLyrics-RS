@@ -20,6 +20,9 @@ pub enum MediaCmd {
     Prev,
 }
 
+/// 设置页来源优先级展示用：当前会话 AppId 快照（SettingsWindow 每 2s 刷新）
+pub static APP_IDS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
 #[derive(Clone)]
 pub struct TrackSnapshot {
     pub title: String,
