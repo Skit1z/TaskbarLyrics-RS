@@ -1,106 +1,162 @@
-# TaskbarLyrics RS
+<p align="center">
+  <img src="docs/images/settings-overview.png" alt="TaskbarLyrics RS — 设置窗口与播放器引导" width="100%">
+</p>
 
-任务栏歌词工具的 **GPUI 原生重写版**（2026-11-29 立项）。
+<p align="center">
+  <a href="https://github.com/Skit1z/TaskbarLyrics-RS/releases/latest"><img src="https://img.shields.io/github/v/release/Skit1z/TaskbarLyrics-RS?style=flat&amp;label=release&amp;labelColor=202124&amp;color=58a6ff" alt="最新版本"></a>
+  <a href="https://github.com/Skit1z/TaskbarLyrics-RS"><img src="https://img.shields.io/badge/language-Rust-orange?style=flat&amp;labelColor=202124" alt="language: Rust"></a>
+  <a href="https://github.com/Skit1z/TaskbarLyrics-RS"><img src="https://img.shields.io/badge/UI-GPUI-blue?style=flat&amp;labelColor=202124" alt="UI: GPUI"></a>
+  <a href="https://github.com/Skit1z/TaskbarLyrics-RS"><img src="https://img.shields.io/badge/platform-Windows%2010%2B-0078d4?style=flat&amp;labelColor=202124" alt="platform: Windows 10+"></a>
+</p>
 
-替代 [ANYNC/TaskbarLyrics](https://github.com/ANYNC/TaskbarLyrics) 的 .NET WPF + WebView2 实现（原版实测约 970 MB：主进程 555 MB + Chromium 6 进程 416 MB）。目标：**单进程、总量 < 120 MB、逐词卡拉 OK 歌词**。
+<p align="center">
+  任务栏歌词的 GPUI 原生重写版：把同步歌词融入 Windows 任务栏，让音乐与工作自然相伴。
+</p>
 
-> **当前状态**：播放主链路、歌词获取与解析、设置/托盘/热键、更新分发均已落地；**尚未达到功能与视觉的一比一复刻**。下表的“已实现”指源码已落地，不等于所有播放器、显示器、DPI 与动画场景已通过实机验收。逐项差距见 [复刻核对清单](docs/replica-audit.md)。
+## 为什么重写：与原版的对比
 
-## 功能现状
+原版 [ANYNC/TaskbarLyrics](https://github.com/ANYNC/TaskbarLyrics) 是 .NET WPF + WebView2 应用；本项目用 Rust + GPUI 重写，目标是**单进程、低内存、逐词卡拉 OK**。
 
-| 范围 | 已实现 | 主要源码 |
+| 维度 | 原版 TaskbarLyrics | TaskbarLyrics RS | 本项目收益 |
+| --- | --- | --- | --- |
+| 技术栈 | .NET 10、WPF、WebView2，界面由 C#/XAML/JS/CSS 混合实现 | Rust + GPUI（`gpui-kit 0.11`，原生渲染） | 不依赖 .NET 运行时与 WebView2 Runtime，界面层不再由浏览器引擎承担 |
+| 进程结构 | 主进程 + 多个 Chromium 子进程（原版 README 实测 6 个） | **单进程** | 无浏览器子进程，任务栏歌词只是一个轻量原生窗口 |
+| 内存（实测场景） | 原版 README 记录约 **970 MB**（主进程 555 MB + Chromium 6 进程 416 MB） | 本机 release 空闲态实测 **182 MB 工作集 / 197 MB 私有提交** | 约为原版记录值的 1/5；**目标 < 120 MB 尚未达成**，且两组数据场景不同，不能视为同条件压测 |
+| 分发体积 | `publish/win-x64` 目录约 **129 MB**，另需 WebView2 Runtime | release 单文件 EXE 约 **67 MB**，字体与播放器图标全部内嵌 | 拷贝单个 EXE 即可运行，无需附带 `Assets` / `Web` 等目录 |
+| 默认联网 | 界面与歌词依赖多组件运行 | 常规启动**完全离线**；只有显式 `--update-check` / `--install-update` 才联网改文件 | 启动行为可预测，避免后台自动联网 |
+| 歌词来源 | 在线匹配 + 本地歌词 | 网易云 ID 精确取词 + QQ/酷狗/LRCLIB **多源并发早停**、超时重试；本地 `.lrc/.qrc/.krc` 与音频内嵌歌词，GBK 回退，磁盘缓存 TTL/淘汰 | 更多来源与更宽松的本地格式兼容，取词失败可快速切换 |
+| 更新安全 | 应用内更新 | SHA256 校验 + **事务安装/回滚** + 启动恢复中断事务 | 更新中断或校验失败时不会留下半安装状态 |
+| 完成度 | 功能与视觉的完整成熟版本 | 播放主链路与大部分设置已落地，**尚未一比一复刻** | 逐项差距见 [复刻核对清单](docs/replica-audit.md) |
+
+> 对比数据说明：原版内存数字引用其 README 的实测记录；本项目数据取自本机 `target/release/taskbar-lyrics-rs.exe` 空闲运行时的进程计数器，并非相同播放场景下的严格 A/B 测试。
+
+## 功能与效果
+
+- **任务栏歌词**：歌词贴入任务栏空白区域，置顶、不抢焦点；支持可拖动浮窗、位置保存、副显示器任务栏跟踪与任务栏占用避让。
+- **逐词卡拉 OK**：连续扫描羽化、长句跟随、翻译/下一行、单行模式、颜色与主题自适应，内置思源黑体 Regular / Bold。
+- **播放控制**：封面点击弹出 360×124 控制面板（上一首/播放暂停/下一首），原版同款操作 SVG 与 180ms 淡入淡出。
+- **频谱**：WASAPI loopback + FFT，四种显示策略、可调参数与调试窗口。
+- **系统功能**：全局热键、开机启动、原生托盘菜单与气泡通知、单实例激活、日志轮转、原版 `settings.json` 迁移。
+- **设置窗口**：15 页内容，包含开始使用、播放源、歌词、显示与外观、常规、快捷键、单曲偏移、高级、歌词匹配、关于等。
+
+## 播放器支持
+
+| 播放器 | 支持情况 | 使用提示 |
 | --- | --- | --- |
-| 任务栏窗口 | Win32 物理像素定位、无边框透明置顶、不抢焦点、任务栏 `WS_CHILD` 嵌入、任务栏可见性门控、副显示器任务栏目标跟踪、任务栏占用空间避让、可拖动浮窗及位置保存 | `src/overlay.rs`、`src/main.rs` |
-| 播放器识别与控制 | Windows SMTC、来源排序/会话优先级/稳定性闸门、时间轴策略与进度外推、封面缩略图、上一首/播放暂停/下一首、点击进度定位 | `src/smtc.rs` |
-| 在线歌词 | 网易云 ID 精确取词 + 搜索兜底；QQ 音乐 / 酷狗 / LRCLIB 多源并发、早停、超时与取消；候选打分与多变体搜索；手工匹配记忆 | `src/netease.rs`、`src/online_sources.rs`、`src/lyric_resolution.rs` |
-| 本地歌词 | 递归媒体索引、`.lrc` / `.qrc` / `.krc` 与音频内嵌歌词、UTF-8/UTF-16 BOM 与 GBK 回退解码 | `src/local_lyrics.rs`、`src/lyrics.rs` |
-| 缓存 | 内存缓存 + 磁盘缓存（TTL 淘汰）、歌曲/来源维度匹配记忆 | `src/lyric_cache.rs` |
-| 歌词呈现 | 逐词卡拉 OK、连续扫描羽化、长句跟随、翻译/下一行、单行模式垂直居中、分阶段滚动淡入淡出、字号与字重动画、物理像素基线对齐、深浅主题与自定义 HEX 颜色/字体 | `src/lyric_view.rs`、`src/ui.rs`、`src/fonts.rs` |
-| 封面与控制面板 | 360×124 面板、主题色与背景模糊染色、封面 hover 遮罩与点击弹出、原版操作 SVG、进度条、180ms 淡入淡出及快速反向收放 | `src/ui.rs`、`src/icons.rs`、`src/material.rs`、`src/motion.rs` |
-| 频谱 | WASAPI loopback 采集、FFT、四档显示策略、可调参数、调试窗口 | `src/spectrum.rs` |
-| 系统功能 | 全局热键、开机启动、原生托盘菜单与气泡通知、固定快捷键、单实例与第二实例激活、日志轮转、原版 `settings.json` 迁移 | `src/hotkeys.rs`、`src/tray.rs`、`src/startup.rs`、`src/single_instance.rs`、`src/logging.rs`、`src/config_migration.rs` |
-| 配置与设置页 | JSON 配置持久化、按页拆分的设置窗口（常规/外观/歌词/来源/频谱/高级/引导），配置变更实时驱动外观刷新 | `src/config.rs`、`src/settings.rs`、`src/settings_pages/` |
-| 更新与分发 | 版本检查、SHA256 校验、事务安装与回滚、启动恢复中断事务、Inno Setup 安装包与发布脚本 | `src/updater.rs`、`installer/`、`scripts/publish-release.ps1` |
+| QQ 音乐 | 支持 | SMTC 信息完整，在线歌词稳定 |
+| 网易云音乐 | 支持（需插件获得完整体验） | 安装 [inflink-rs](https://github.com/apoint123/inflink-rs) 补全播放进度与歌曲 ID；应用内提供配置说明 |
+| 酷狗音乐 | 有限支持 | 部分版本时间轴信息不完整 |
+| Spotify | 支持 | 标题/歌手可用，歌词走在线匹配 |
+| Apple Music | 支持 | SMTC 提供完整曲目信息，时间轴以实际版本为准 |
+| 汽水音乐 | 支持 | SMTC 会话视版本而定 |
+| foobar2000 | 支持（需插件） | 需要 [foo_mediacontrol](https://github.com/ungive/foo_mediacontrol) 暴露 SMTC 会话 |
+| 浏览器标签页 | 视情况 | 标签页作为媒体会话时可用，默认排在识别顺序最后 |
+| 其他播放器 | 视播放器而定 | 需要向 Windows 提供可用的歌曲信息与播放进度 |
 
-## 技术路线
+歌词与翻译是否可用取决于具体歌曲和歌词来源。播放器卡片已内嵌原版图标，无需手动添加。
 
-- **UI**：`gpui-kit = "=0.11.0"`（Longbridge 维护，重导出 gpui-pre 快照，是项目唯一的 gpui 来源）。zed 官方 crates.io 版停更于 0.2.2（2025-10），gpui-pre 是 zed 主干每周快照，是事实上的活跃发行线；锁版本缓解 pre-1.0 变动。
-- **播放器识别**：Windows SMTC（windows-rs `Media_Control`）。网易云客户端装有 InfLink-rs 插件后 SMTC 上报更完整（每秒进度、歌曲 ID `NCM-{id}`、高清封面）。
-- **网络与解码**：`reqwest` + rustls、`tokio`；封面解码 `image 0.25`（与 gpui-pre 依赖版本一致，保证 `Frame`/`RgbaImage` 类型互通）；本地歌词 `encoding_rs` 做 GBK 回退。
-- **开发环境**：Windows 10+、Rust 1.100 MSVC。GPUI Windows 的窗口、动画、材质与字体踩坑见 [GPUI Windows 踩坑记录](docs/gpui-windows-pitfalls.md)。
+## 下载与快速开始
 
-## 目录结构
+### 下载运行
 
-```
-src/
-├── main.rs              # 入口、CLI 参数、窗口创建、更新入口
-├── overlay.rs           # 任务栏定位/置顶/嵌入/可见性/浮窗（Win32）
-├── smtc.rs              # 系统媒体会话与播放控制
-├── netease.rs           # 网易云歌词 API 与取词逻辑
-├── online_sources.rs    # QQ / 酷狗 / LRCLIB 多源统一接口
-├── lyric_resolution.rs  # 歌词候选打分与解析决策
-├── lyric_cache.rs       # 内存 + 磁盘缓存
-├── local_lyrics.rs      # 本地 LRC/QRC/KRC 与内嵌歌词
-├── lyrics.rs            # LRC/YRC 解析、翻译合并、逐词时间轴
-├── lyric_view.rs        # 歌词渲染与动画
-├── ui.rs                # 歌词覆盖层与控制面板
-├── settings.rs          # 设置窗口外壳
-├── settings_pages/      # 按页拆分的设置内容
-├── config.rs            # 配置结构与持久化
-├── config_migration.rs  # 原版 settings.json 迁移
-├── spectrum.rs          # WASAPI + FFT 频谱
-├── updater.rs           # 版本检查、校验、事务安装与回滚
-├── tray.rs / hotkeys.rs / startup.rs / single_instance.rs
-├── monitor.rs           # SMTC 监视器窗口
-├── material.rs / motion.rs / fonts.rs / icons.rs
-└── panel_probe.rs / panel_trace.rs / logging.rs   # 诊断
-docs/                    # 复刻核对与 GPUI 踩坑记录
-installer/               # Inno Setup 脚本
-scripts/                 # 发布打包脚本
-assets/fonts/            # 内置思源黑体 Regular / Bold（SIL OFL，见 OFL.txt）
-```
+**[下载最新版本 →](https://github.com/Skit1z/TaskbarLyrics-RS/releases/latest)** · [查看所有版本](https://github.com/Skit1z/TaskbarLyrics-RS/releases)
 
-## 构建与运行
+1. 从发布页下载 `taskbar-lyrics-rs-<版本>-Setup.exe` 安装，或下载 ZIP 解压。
+2. 运行 `taskbar-lyrics-rs.exe`，程序常驻系统托盘。
+3. 打开受支持的播放器播放音乐，歌词会自动出现在任务栏。
 
-```bash
+release 版本是**单个可执行文件**（字体、图标、界面资源已内嵌），可单独复制运行，不需要附带目录。首次使用可从左侧「开始使用」查看播放器配置说明，点击“跳过引导”直接进入「播放源」。
+
+### 从源码构建
+
+需要 Windows x64、Rust 1.100+ MSVC 工具链：
+
+```powershell
+git clone https://github.com/Skit1z/TaskbarLyrics-RS.git
+cd TaskbarLyrics-RS
 cargo build --release
-cargo run --release
+.\target\release\taskbar-lyrics-rs.exe
 ```
 
-运行需要正在向 SMTC 上报进度的播放器；网易云建议安装 InfLink-rs 插件以获得完整元数据。常规启动完全离线，只有显式传更新参数才会联网。
+开发调试可直接 `cargo run --release`，或 `cargo run -- --settings` 打开设置窗口。
 
-### 命令行参数
+### 系统要求
 
-| 参数 | 用途 |
-| --- | --- |
-| `--settings` | 直接打开设置窗口 |
-| `--preview-lyrics` / `--preview-panel` | 独立预览歌词动画 / 控制面板 |
-| `--fullscreen` | 配合歌词预览使用全屏窗口 |
-| `--check-taskbar` | 打印任务栏与覆盖层可见/嵌入状态 |
-| `--smoke-panel` / `--stress-panel` / `--probe-panel` | 控制面板动画冒烟、压力与桌面像素采样 |
-| `--trace-panel` / `--capture-panel-clicks` / `--starve-panel-vsync` | 面板诊断与故障注入（非正式发布使用） |
-| `--update-check [--download]` | 检查更新并可选下载 |
-| `--install-update <zip>` | 校验并安装更新包（事务 + 回滚） |
+- Windows 10 x64 或更高版本（安装器 `MinVersion=10.0`，仅 x64）。
+- **不需要** .NET 运行时、WebView2 Runtime 或独立浏览器组件；原生 EXE 自带所需资源。
+- 构建源码需要 Rust MSVC 工具链；运行 release 版无需安装任何开发依赖。
 
-## 测试与诊断
+### 调整到你喜欢的样子
 
-```bash
+- **外观与位置**：「显示与外观」调整字体、颜色、封面和窗口位置，主要设置即时生效。
+- **播放源**：启用正在使用的播放器，拖动卡片调整识别优先级；点击齿轮查看兼容指标与歌词源信任顺序。
+- **歌词校准**：使用快捷键或托盘菜单调整偏移；「单曲偏移」页按歌曲保存修正值。
+- **本地歌词**：在「播放源」设置本地音乐目录并开启“优先使用本地歌词”。
+- **频谱**：在「歌词」页选择关闭、纯音乐显示、无歌词显示或始终显示。
+
+## 常见问题
+
+**歌词没有显示？** 从托盘菜单选择“显示/隐藏歌词”，确认「播放源」中已启用当前播放器；网易云请检查 infLink-rs 插件。
+
+**匹配到了错误歌词？** 打开「歌词匹配」查看候选，选择“本次使用”立即修正，或“使用并记住”保存。
+
+**歌词提前或延后？** 全局偏移用于整体校准；只有个别歌曲不同步时，用「单曲偏移」按歌曲保存。
+
+**设置页输入框是白的？** 「常规 → 界面主题」选择深色后，原生控件主题会同步；跟随系统时按 Windows 应用主题解析。
+
+<details>
+<summary><strong>本地歌词、频谱与数据位置</strong></summary>
+
+### 本地歌词
+
+支持 `.lrc`、`.qrc`、`.krc` 以及部分音频文件中的内嵌歌词；UTF-8/UTF-16 BOM 优先，失败时回退 GBK。建议歌词文件与歌曲文件名相同或接近。
+
+### 实时频谱
+
+WASAPI loopback 采集 + FFT，提供四档显示策略与 23 个调参项；频谱无反应时请确认音频正在播放并检查输出设备。
+
+### 数据与卸载
+
+- 配置：`%APPDATA%\taskbar-lyrics-rs\config.json`
+- 单曲偏移：`%APPDATA%\taskbar-lyrics-rs\track-offsets.json`
+- 歌词磁盘缓存：`%APPDATA%\taskbar-lyrics-rs\lyric-cache`
+- 日志：`%APPDATA%\taskbar-lyrics-rs\logs`（单文件 5 MiB 轮转，超过 7 天自动删除）
+
+常规启动不联网；在线匹配会向歌词服务发送标题、歌手、专辑或时长，更新检查仅在你显式执行时访问 GitHub Releases。
+
+</details>
+
+## 相关文档
+
+- [复刻核对清单](docs/replica-audit.md)：与原版的功能、视觉、窗口行为差距及验收状态。
+- [GPUI Windows 踩坑记录](docs/gpui-windows-pitfalls.md)：窗口、材质、字体与渲染问题的定位与修正。
+
+## 构建与发布
+
+```powershell
+# 构建
+cargo build --release
 cargo test
+
+# 生成发布包与更新清单
+powershell -ExecutionPolicy Bypass -File scripts\publish-release.ps1
+
+# 带安装器（需安装 Inno Setup 7）
+powershell -ExecutionPolicy Bypass -File scripts\publish-release.ps1 -Installer
 ```
 
-当前约 24 项自动化测试，覆盖扫描、重复时间轴、换行、任务栏几何、进度定位、模式/宽度目标、可反向动画与 FFT。面板相关回归可用 `--smoke-panel`、`--stress-panel` 和 `--probe-panel`；结果解读与已知局限见 [复刻核对清单](docs/replica-audit.md)。
+安装器脚本位于 `installer/taskbar-lyrics-rs.iss`，安装目录默认为 `%LOCALAPPDATA%\Programs\TaskbarLyrics RS`，权限为每用户安装。
 
-## 已知差距与后续
+## 致谢
 
-按当前核对，优先顺序是：
+- [ANYNC/TaskbarLyrics](https://github.com/ANYNC/TaskbarLyrics)：本项目重写目标，播放器图标、控制面板与交互行为均参考原版。
+- [BetterLyrics](https://github.com/jayfunc/BetterLyrics)、[Lyricify Lyrics Helper](https://github.com/WXRIW/Lyricify-Lyrics-Helper)：歌词检索与解析思路参考。
+- [Longbridge gpui-kit](https://github.com/longbridge/gpui-kit)：GPUI 组件生态。
 
-1. 呈现与窗口的其余交互：浮窗锁定/穿透、多屏/DPI/任务栏避让、完整搜索与频谱转场。
-2. 字体选择、色板、主题、数值输入和设置控件反馈的逐项截图与交互验收。
-3. 多源、磁盘缓存、本地格式与真正的播放器/单曲偏移库的实机验收。
-4. 单实例与更新分发，以及相同播放场景下的 release 内存和长期运行数据。
+## 支持项目
 
-**内存目标 `< 120 MB` 尚无同场景 release 版稳定数据，不能视为已验收。**
+喜欢这个项目，欢迎 [Star](https://github.com/Skit1z/TaskbarLyrics-RS)、[提交问题或建议](https://github.com/Skit1z/TaskbarLyrics-RS/issues)。
 
-## 字体与致谢
+## 许可证
 
-内置字体为思源黑体（Source Han Sans SC）Regular/Bold，遵循 SIL Open Font License，见 `assets/fonts/OFL.txt`。项目目标行为参考原版 [ANYNC/TaskbarLyrics](https://github.com/ANYNC/TaskbarLyrics)。
+项目源码尚未指定开源许可证；内置思源黑体（Source Han Sans SC）遵循 SIL Open Font License，条款见 `assets/fonts/OFL.txt`。播放器图标取自原版项目资源，仅用于对齐原版视觉。
