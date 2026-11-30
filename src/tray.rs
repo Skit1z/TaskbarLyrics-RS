@@ -25,8 +25,112 @@ pub const CMD_TASKBAR_MODE: u8 = 8;
 // 窗口：30=SMTC 监视器 31=频谱调试
 pub const CMD_OPEN_MONITOR: u8 = 30;
 pub const CMD_OPEN_SPECTRUM_DEBUG: u8 = 31;
+// 热键新增动作（由 hotkeys::install 写入，ui.rs 轮询循环消费）
+pub const CMD_MEDIA_TOGGLE: u8 = 40;
+pub const CMD_MEDIA_PREV: u8 = 41;
+pub const CMD_MEDIA_NEXT: u8 = 42;
+pub const CMD_MEDIA_SEEK_BACK: u8 = 43;
+pub const CMD_MEDIA_SEEK_FORWARD: u8 = 44;
+pub const CMD_TOGGLE_DISPLAY_MODE: u8 = 45;
+// 偏移 ± 复用已有 10..14 命令段，现有 ui.rs 轮询循环即可消费。
+pub const CMD_OFFSET_BACKWARD: u8 = 11; // -0.1 秒
+pub const CMD_OFFSET_FORWARD: u8 = 12; // +0.1 秒
+pub const CMD_TOGGLE_SPECTRUM: u8 = 48;
+pub const CMD_NOTIFICATION: u8 = 49;
 
 pub static TRAY_CMD: AtomicU8 = AtomicU8::new(CMD_NONE);
+
+/// 托盘通知：aux 线程可调用，gpui 轮询循环用 `take_notification` 取走并展示。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Notification {
+    pub title: String,
+    pub message: String,
+    /// 点击通知后要执行的托盘命令（CMD_NONE = 无动作）。
+    pub command: u8,
+}
+
+static PENDING_NOTIFICATION: std::sync::Mutex<Option<Notification>> = std::sync::Mutex::new(None);
+
+/// 记录一条通知（title/message 按原版 ShowNotification 的参数顺序）。
+pub fn notify(title: &str, message: &str, command: u8) {
+    *PENDING_NOTIFICATION.lock().unwrap() = Some(Notification {
+        title: title.to_string(),
+        message: message.to_string(),
+        command,
+    });
+}
+
+/// 无点击动作的普通通知。
+pub fn notify_info(title: &str, message: &str) {
+    notify(title, message, CMD_NONE);
+}
+
+/// 取走待展示通知（只取一次）。
+pub fn take_notification() -> Option<Notification> {
+    PENDING_NOTIFICATION.lock().unwrap().take()
+}
+
+/// 菜单勾选态的纯快照，便于设置页/热键同步而不触碰 muda 的 Rc 句柄。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CheckState {
+    pub floating: bool,
+    pub translation: bool,
+    pub word_scan: bool,
+    pub spectrum_mode: u8,
+}
+
+/// 从原子量（唯一事实来源）读取当前勾选态。
+pub fn checks() -> CheckState {
+    use crate::ui;
+    CheckState {
+        floating: ui::FLOATING_MODE.load(Ordering::SeqCst),
+        translation: ui::SHOW_TRANSLATION.load(Ordering::SeqCst),
+        word_scan: ui::WORD_SCAN_ON.load(Ordering::SeqCst),
+        spectrum_mode: ui::SPECTRUM_MODE.load(Ordering::SeqCst),
+    }
+}
+
+/// 主线程调用：把给定的勾选态写入原子量并回写菜单。公开的勾选态同步入口。
+pub fn sync_checks_from(state: CheckState) {
+    use crate::ui;
+    ui::FLOATING_MODE.store(state.floating, Ordering::SeqCst);
+    ui::SHOW_TRANSLATION.store(state.translation, Ordering::SeqCst);
+    ui::WORD_SCAN_ON.store(state.word_scan, Ordering::SeqCst);
+    ui::SPECTRUM_MODE.store(state.spectrum_mode.min(3), Ordering::SeqCst);
+    sync_checks();
+}
+
+/// 菜单 id → 频谱模式（0..3）。
+pub fn spectrum_mode_for_id(id: &str) -> u8 {
+    match id {
+        "spectrum-pure" => 1,
+        "spectrum-pure-or-none" => 2,
+        "spectrum-always" => 3,
+        _ => 0,
+    }
+}
+
+/// 菜单 id → 歌词偏移命令码（10..14），0 = 无效 id。
+pub fn offset_code_for_id(id: &str) -> u8 {
+    match id {
+        "offset--500" => 10,
+        "offset--100" => 11,
+        "offset+100" => 12,
+        "offset+500" => 13,
+        "offset--reset" => 14,
+        _ => 0,
+    }
+}
+
+/// 发布托盘命令（供热键/设置页复用的统一入口）。
+pub fn post_command(cmd: u8) {
+    TRAY_CMD.store(cmd, Ordering::SeqCst);
+}
+
+/// 取走并清空当前托盘命令。
+pub fn take_command() -> u8 {
+    TRAY_CMD.swap(CMD_NONE, Ordering::SeqCst)
+}
 
 /// 托盘菜单项句柄（Rc，仅主线程触碰——gpui 轮询/托盘事件都在主线程）。
 struct Items {
@@ -215,24 +319,12 @@ pub fn init() -> anyhow::Result<TrayIcon> {
         "smtc-monitor" => TRAY_CMD.store(CMD_OPEN_MONITOR, Ordering::SeqCst),
         "spectrum-debug" => TRAY_CMD.store(CMD_OPEN_SPECTRUM_DEBUG, Ordering::SeqCst),
         id if id.starts_with("spectrum-") => {
-            let mode = match id {
-                "spectrum-pure" => 1u8,
-                "spectrum-pure-or-none" => 2,
-                "spectrum-always" => 3,
-                _ => 0,
-            };
+            let mode = spectrum_mode_for_id(id);
             ui::SPECTRUM_MODE.store(mode, Ordering::SeqCst);
             TRAY_CMD.store(20 + mode, Ordering::SeqCst);
         }
         id if id.starts_with("offset") => {
-            let code = match id {
-                "offset--500" => 10u8,
-                "offset--100" => 11,
-                "offset--reset" => 14,
-                "offset+100" => 12,
-                "offset+500" => 13,
-                _ => 0,
-            };
+            let code = offset_code_for_id(id);
             if code != 0 {
                 TRAY_CMD.store(code, Ordering::SeqCst);
             }
@@ -272,5 +364,29 @@ mod tests {
         println!("opaque px: {opaque}, white px: {white}");
         assert!(opaque > 500, "图标几乎全透明: {opaque}");
         assert!(white > 50, "白色歌词线缺失: {white}");
+    }
+
+    #[test]
+    fn notification_is_consumed_once() {
+        let _ = take_notification();
+        notify("封面已更新", "来自本地文件", CMD_TOGGLE_VISIBLE);
+        let expected = Notification {
+            title: "封面已更新".into(),
+            message: "来自本地文件".into(),
+            command: CMD_TOGGLE_VISIBLE,
+        };
+        assert_eq!(take_notification(), Some(expected));
+        assert_eq!(take_notification(), None);
+    }
+
+    #[test]
+    fn menu_ids_map_to_spectrum_and_offset_commands() {
+        assert_eq!(spectrum_mode_for_id("spectrum-off"), 0);
+        assert_eq!(spectrum_mode_for_id("spectrum-pure-or-none"), 2);
+        assert_eq!(spectrum_mode_for_id("spectrum-always"), 3);
+        assert_eq!(offset_code_for_id("offset--500"), 10);
+        assert_eq!(offset_code_for_id("offset--reset"), 14);
+        assert_eq!(offset_code_for_id("offset+500"), 13);
+        assert_eq!(offset_code_for_id("unknown"), 0);
     }
 }
