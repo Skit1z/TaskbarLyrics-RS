@@ -32,6 +32,7 @@ const PANEL_W_PX: i32 = 300;
 const PANEL_H_PX: i32 = 104;
 
 const POLL_MS: u64 = 300;
+const SMOOTH_FRAME_MS: u64 = 40; // 卡拉OK平滑帧
 const REPOSITION_EVERY_TICKS: u32 = 8; // 主题色刷新周期；窗口对齐每 tick 都做
 
 /// 面板按钮 → 轮询循环下发命令（0=无，1=播放/暂停，2=下一首，3=上一首）
@@ -132,6 +133,17 @@ impl LyricOverlay {
     }
 
     pub fn start(&mut self, cx: &mut Context<Self>) {
+        // 平滑重绘：SMTC 快照的位置是插值的，40ms 一帧让逐词变色精确落在词边界
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(SMOOTH_FRAME_MS))
+                    .await;
+                let _ = this.update(cx, |_, cx| cx.notify());
+            }
+        })
+        .detach();
+
         cx.spawn(async move |this, cx| {
             let mut smtc: Option<smtc::Smtc> = None;
             loop {
@@ -381,45 +393,60 @@ impl Render for LyricOverlay {
             .pl_1()
             .font_family(FONT);
 
+        // 主行 + 副行固定两行结构：副行无内容时也占位，避免垂直居中重排导致整列上跳
         if let (Some(track), Some(lyrics)) = (track.as_ref(), lyrics.as_ref()) {
+            let pos = track.effective_position_ms();
             if lyrics.is_pure_music() {
-                lyrics_col = lyrics_col.child(
-                    gpui::div()
-                        .text_size(px(TEXT_SIZE_PX))
-                        .line_height(px(18.0))
-                        .text_color(rgba(pal.unsung << 8 | ALPHA_DIM))
-                        .child("纯音乐"),
-                );
-            } else {
-                let pos = track.effective_position_ms();
-                if let Some(line) = lyrics.line_at(pos) {
-                    lyrics_col =
-                        lyrics_col.child(render_karaoke_line(lyrics.word_level, line, pos, &pal));
-
-                    let sub = line
-                        .translation
-                        .clone()
-                        .or_else(|| lyrics.next_line(pos).map(|l| plain_text(&l.words)));
-                    if let Some(sub) = sub.filter(|s| !s.is_empty()) {
-                        lyrics_col = lyrics_col.child(
-                            gpui::div()
-                                .text_size(px(SUB_SIZE_PX))
-                                .line_height(px(15.0))
-                                .text_color(rgba(pal.dim << 8 | ALPHA_DIM))
-                                .overflow_hidden()
-                                .child(sub),
-                        );
-                    }
-                } else if let Some(first) = lyrics.lines.first() {
-                    lyrics_col = lyrics_col.child(
+                lyrics_col = lyrics_col
+                    .child(
+                        gpui::div()
+                            .text_size(px(TEXT_SIZE_PX))
+                            .line_height(px(18.0))
+                            .text_color(rgba(pal.unsung << 8 | ALPHA_DIM))
+                            .child("纯音乐"),
+                    )
+                    .child(empty_sub_row());
+            } else if let Some(line) = lyrics.line_at(pos) {
+                lyrics_col =
+                    lyrics_col.child(render_karaoke_line(lyrics.word_level, line, pos, &pal));
+                let sub = line
+                    .translation
+                    .clone()
+                    .or_else(|| lyrics.next_line(pos).map(|l| plain_text(&l.words)))
+                    .unwrap_or_default();
+                lyrics_col = lyrics_col
+                    .child(
+                        gpui::div()
+                            .text_size(px(SUB_SIZE_PX))
+                            .line_height(px(15.0))
+                            .text_color(rgba(pal.dim << 8 | ALPHA_DIM))
+                            .overflow_hidden()
+                            .h(px(15.0)),
+                    )
+                    .child(sub);
+            } else if let Some(first) = lyrics.lines.first() {
+                // 前奏：显示第一行（灰）+ 空副行
+                lyrics_col = lyrics_col
+                    .child(
                         gpui::div()
                             .text_size(px(TEXT_SIZE_PX))
                             .line_height(px(18.0))
                             .text_color(rgba(pal.dim << 8 | ALPHA_DIM))
                             .overflow_hidden()
                             .child(plain_text(&first.words)),
-                    );
-                }
+                    )
+                    .child(empty_sub_row());
+            } else {
+                lyrics_col = lyrics_col
+                    .child(
+                        gpui::div()
+                            .text_size(px(TEXT_SIZE_PX))
+                            .line_height(px(18.0))
+                            .text_color(rgba(pal.unsung << 8 | ALPHA_DIM))
+                            .overflow_hidden()
+                            .child("…"),
+                    )
+                    .child(empty_sub_row());
             }
         } else {
             let placeholder = match track.as_ref() {
@@ -432,14 +459,16 @@ impl Render for LyricOverlay {
                 }
                 None => "等待播放…".to_string(),
             };
-            lyrics_col = lyrics_col.child(
-                gpui::div()
-                    .text_size(px(TEXT_SIZE_PX))
-                    .line_height(px(18.0))
-                    .text_color(rgba(pal.unsung << 8 | ALPHA_DIM))
-                    .overflow_hidden()
-                    .child(placeholder),
-            );
+            lyrics_col = lyrics_col
+                .child(
+                    gpui::div()
+                        .text_size(px(TEXT_SIZE_PX))
+                        .line_height(px(18.0))
+                        .text_color(rgba(pal.unsung << 8 | ALPHA_DIM))
+                        .overflow_hidden()
+                        .child(placeholder),
+                )
+                .child(empty_sub_row());
         }
 
         gpui::div()
@@ -452,6 +481,15 @@ impl Render for LyricOverlay {
             .child(cover_cell)
             .child(lyrics_col)
     }
+}
+
+/// 副行占位（固定 15px，防止主列内容高度变化引发上跳）。
+fn empty_sub_row() -> gpui::AnyElement {
+    gpui::div()
+        .text_size(px(SUB_SIZE_PX))
+        .line_height(px(15.0))
+        .h(px(15.0))
+        .into_any_element()
 }
 
 fn plain_text(words: &[Word]) -> String {
