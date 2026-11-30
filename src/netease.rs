@@ -1,12 +1,16 @@
 //! 网易云音乐歌词获取：歌曲 ID 精确取词（InfLink 经 SMTC 流派字段提供 NCM-{id}），
 //! 无 ID 时标题+歌手搜索兜底。优先 YRC 逐词，其次 LRC + 翻译。
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 use anyhow::Context as _;
 use serde::Deserialize;
 
 use crate::lyrics::Lyrics;
+
+/// 网易云标题搜索兜底开关（歌曲 ID 精确取词不受影响）。设置页"播放源"可切换。
+pub static SEARCH_FALLBACK: AtomicBool = AtomicBool::new(true);
 
 static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
@@ -139,7 +143,12 @@ pub fn fetch_lyrics_blocking(
     runtime().block_on(async move {
         let id = match song_id {
             Some(id) => Some(id),
-            None => search_song_id(title, artist).await.ok().flatten(),
+            None => {
+                if !SEARCH_FALLBACK.load(Ordering::SeqCst) {
+                    return None;
+                }
+                search_song_id(title, artist).await.ok().flatten()
+            }
         };
         let id = id?;
 

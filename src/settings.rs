@@ -302,20 +302,16 @@ impl Render for SettingsWindow {
                 ),
         );
 
-        if page == 3 {
-            main = main.child(appearance_page(self, cx));
-        } else {
-            main = main.child(
-                gpui::div()
-                    .mt_4()
-                    .p_4()
-                    .rounded(px(8.0))
-                    .border_1()
-                    .border_color(rgba(CARD_BORDER << 8 | 0xFF))
-                    .text_color(rgb(TEXT_SUB))
-                    .text_size(px(12.5))
-                    .child("该页面正在按原版 1:1 复刻中，敬请期待后续版本。"),
-            );
+        match page {
+            3 => main = main.child(appearance_page(self, cx)),
+            0 => main = main.child(getting_started_page()),
+            1 => main = main.child(sources_page(cx)),
+            2 => main = main.child(lyrics_page(cx)),
+            4 => main = main.child(general_page(cx)),
+            5 => main = main.child(hotkeys_page()),
+            6 => main = main.child(offset_page(cx)),
+            9 => main = main.child(about_page()),
+            _ => main = main.child(placeholder_body()),
         }
 
         root = root
@@ -328,16 +324,386 @@ impl Render for SettingsWindow {
 fn subtitle_for(page: usize) -> String {
     match page {
         0 => "快速了解如何开始使用桌面歌词。".to_string(),
-        1 => "管理正在使用的音乐播放器与识别顺序。".to_string(),
+        1 => "管理正在使用的音乐播放器与歌词来源。".to_string(),
         2 => "调整歌词来源、翻译与逐字扫描。".to_string(),
         3 => "调整歌词显示的尺寸、文字、窗口外观与位置，并在歌词窗口中即时检查效果。".to_string(),
         4 => "常规行为与启动设置。".to_string(),
         5 => "全局媒体快捷键。".to_string(),
-        6 => "按歌曲微调歌词时间轴。".to_string(),
+        6 => "微调歌词时间轴，修正提前或延后。".to_string(),
         7 => "高级参数与调试工具。".to_string(),
         8 => "查看候选歌词并人工修正匹配结果。".to_string(),
         _ => "版本与项目信息。".to_string(),
     }
+}
+
+fn placeholder_body() -> gpui::AnyElement {
+    gpui::div()
+        .mt_4()
+        .p_4()
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+        .text_color(rgb(TEXT_SUB))
+        .text_size(px(12.5))
+        .child("该页面正在按原版 1:1 复刻中，敬请期待后续版本。")
+        .into_any_element()
+}
+
+/// 开关行：点击切换，右侧显示状态。
+fn toggle_row(
+    title: &'static str,
+    desc: &'static str,
+    on: bool,
+    on_click: impl Fn(&gpui::MouseDownEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> gpui::AnyElement {
+    gpui::div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .p_3()
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+        .child(
+            gpui::div()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(gpui::div().text_size(px(12.5)).child(title.to_string()))
+                .child(
+                    gpui::div()
+                        .text_size(px(11.0))
+                        .text_color(rgb(TEXT_SUB))
+                        .child(desc.to_string()),
+                ),
+        )
+        .child(
+            gpui::div()
+                .flex_none()
+                .w(px(56.0))
+                .h(px(24.0))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(10.5))
+                .text_color(rgb(0xFFFFFF))
+                .bg(if on { rgb(0x2B7BD3) } else { rgb(0xB9B9B9) })
+                .on_mouse_down(gpui::MouseButton::Left, on_click)
+                .child(if on { "已开启" } else { "已关闭" }),
+        )
+        .into_any_element()
+}
+
+/// 开始使用：三步引导
+fn getting_started_page() -> gpui::AnyElement {
+    let steps = [
+        ("1", "播放音乐", "打开网易云音乐等播放器播放任意歌曲，任务栏左侧会自动出现歌词与封面。"),
+        ("2", "确认系统识别", "歌词依赖系统媒体接口（SMTC）。网易云需安装 InfLink-rs 插件以提供播放进度与歌曲 ID。"),
+        ("3", "个性化调整", "托盘右键可切换模式、翻译、逐字扫描与偏移；本页\"显示与外观\"可调整尺寸与缩放。"),
+    ];
+    let mut col = gpui::div().flex().flex_col().gap_2().mt_4();
+    for (num, title, desc) in steps {
+        col = col.child(
+            gpui::div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .p_3()
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+                .child(
+                    gpui::div()
+                        .flex_none()
+                        .w(px(26.0))
+                        .h(px(26.0))
+                        .rounded_full()
+                        .bg(rgb(0x2B7BD3))
+                        .text_color(rgb(0xFFFFFF))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(11.0))
+                        .child(num.to_string()),
+                )
+                .child(
+                    gpui::div()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(gpui::div().text_size(px(12.5)).child(title.to_string()))
+                        .child(
+                            gpui::div()
+                                .text_size(px(11.0))
+                                .text_color(rgb(TEXT_SUB))
+                                .child(desc.to_string()),
+                        ),
+                ),
+        );
+    }
+    col.into_any_element()
+}
+
+/// 播放源：SMTC 播放器说明 + 歌词来源开关
+fn sources_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
+    let fallback = crate::netease::SEARCH_FALLBACK.load(Ordering::SeqCst);
+    let mut col = gpui::div().flex().flex_col().gap_2().mt_4();
+
+    col = col.child(card_title("播放器识别", "歌词经 Windows 系统媒体接口自动识别正在播放的曲目，无需逐个配置插件。"));
+    let players = [
+        ("网易云音乐", "支持 · 需 InfLink-rs 插件补全进度"),
+        ("QQ 音乐", "支持 · 完整歌曲信息"),
+        ("酷狗音乐", "有限支持 · 部分版本进度不可靠"),
+        ("Spotify", "支持 · 歌词由在线来源匹配"),
+        ("其他播放器", "视播放器而定，能提供 SMTC 信息即可"),
+    ];
+    for (name, status) in players {
+        col = col.child(
+            gpui::div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .p_3()
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+                .child(gpui::div().text_size(px(12.0)).child(name.to_string()))
+                .child(
+                    gpui::div()
+                        .text_size(px(11.0))
+                        .text_color(rgb(TEXT_SUB))
+                        .child(status.to_string()),
+                ),
+        );
+    }
+
+    col = col.child(card_title(
+        "歌词来源",
+        "按歌曲 ID 精确取词（推荐，来自 InfLink），来源关闭时仅按标题搜索。",
+    ));
+    col = col.child(toggle_row(
+        "网易云标题搜索兜底",
+        "无歌曲 ID 时按标题与歌手搜索歌词",
+        fallback,
+        move |_, _, _| {
+            let now = !crate::netease::SEARCH_FALLBACK.load(Ordering::SeqCst);
+            crate::netease::SEARCH_FALLBACK.store(now, Ordering::SeqCst);
+        },
+    ));
+
+    let _ = cx;
+    col.into_any_element()
+}
+
+/// 歌词页：翻译/逐字扫描开关（与托盘菜单同源）
+fn lyrics_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
+    let translation = crate::tray::TRANSLATION_ON.load(Ordering::SeqCst);
+    let word_scan = crate::tray::WORD_SCAN_ON.load(Ordering::SeqCst);
+    let mut col = gpui::div().flex().flex_col().gap_2().mt_4();
+
+    col = col.child(card_title("显示", "翻译行与逐词卡拉OK效果的开关（与托盘菜单同步）。"));
+    col = col.child(toggle_row(
+        "显示翻译",
+        "当前行下方显示翻译或下一行预览",
+        translation,
+        move |_, _, _| {
+            let now = !crate::tray::TRANSLATION_ON.load(Ordering::SeqCst);
+            crate::tray::TRANSLATION_ON.store(now, Ordering::SeqCst);
+        },
+    ));
+    col = col.child(toggle_row(
+        "逐字扫描",
+        "关闭后按整行变色（网易云 YRC 逐词源仍可用）",
+        word_scan,
+        move |_, _, _| {
+            let now = !crate::tray::WORD_SCAN_ON.load(Ordering::SeqCst);
+            crate::tray::WORD_SCAN_ON.store(now, Ordering::SeqCst);
+        },
+    ));
+
+    let _ = cx;
+    col.into_any_element()
+}
+
+/// 常规页：开机自启
+fn general_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
+    let startup = crate::startup::is_enabled();
+    let mut col = gpui::div().flex().flex_col().gap_2().mt_4();
+    col = col.child(toggle_row(
+        "开机自启",
+        "登录 Windows 后自动运行 TaskbarLyrics",
+        startup,
+        move |_, _, _| {
+            let now = !crate::startup::is_enabled();
+            let _ = crate::startup::set_enabled(now);
+        },
+    ));
+    col.into_any_element()
+}
+
+/// 快捷键页：三组已注册热键说明
+fn hotkeys_page() -> gpui::AnyElement {
+    let rows = [
+        ("显示 / 隐藏歌词", "Alt + Shift + D"),
+        ("开启 / 关闭翻译", "Alt + Shift + T"),
+        ("开启 / 关闭逐字扫描", "Alt + Shift + S"),
+    ];
+    let mut col = gpui::div().flex().flex_col().gap_2().mt_4();
+    col = col.child(card_title("全局快捷键", "已注册为系统级热键，任意窗口前台均可触发。"));
+    for (name, keys) in rows {
+        col = col.child(
+            gpui::div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .p_3()
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+                .child(gpui::div().text_size(px(12.0)).child(name.to_string()))
+                .child(
+                    gpui::div()
+                        .text_size(px(11.0))
+                        .text_color(rgb(TEXT_SUB))
+                        .child(keys.to_string()),
+                ),
+        );
+    }
+    col.into_any_element()
+}
+
+/// 单曲偏移页：当前全局偏移 + 快捷步进
+fn offset_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
+    let offset = crate::ui::TRACK_OFFSET_MS.load(Ordering::SeqCst);
+    let mut col = gpui::div().flex().flex_col().gap_2().mt_4();
+    col = col.child(card_title(
+        "歌词偏移",
+        "正数延后、负数提前（毫秒）。当前值全局生效，按曲记忆将在后续版本提供。",
+    ));
+    col = col.child(
+        gpui::div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .p_3()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+            .child(
+                gpui::div()
+                    .flex_none()
+                    .w(px(80.0))
+                    .text_size(px(14.0))
+                    .child(format!("{offset} ms")),
+            )
+            .child(
+                gpui::div()
+                    .flex()
+                    .flex_row()
+                    .gap_2()
+                    .child(offset_button("-500", -500, cx))
+                    .child(offset_button("-100", -100, cx))
+                    .child(offset_button("重置", 0, cx))
+                    .child(offset_button("+100", 100, cx))
+                    .child(offset_button("+500", 500, cx)),
+            ),
+    );
+    col.into_any_element()
+}
+
+fn offset_button(label: &'static str, delta: i64, cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
+    gpui::div()
+        .flex_none()
+        .w(px(56.0))
+        .h(px(26.0))
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(11.0))
+        .hover(|s| s.bg(rgba(SIDEBAR_ITEM_HOVER)))
+        .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |_, _, _, cx| {
+            let now = if delta == 0 {
+                0
+            } else {
+                (crate::ui::TRACK_OFFSET_MS.load(Ordering::SeqCst) + delta).clamp(-5000, 5000)
+            };
+            crate::ui::TRACK_OFFSET_MS.store(now, Ordering::SeqCst);
+            cx.notify();
+        }))
+        .child(label.to_string())
+        .into_any_element()
+}
+
+/// 关于页
+fn about_page() -> gpui::AnyElement {
+    let mut col = gpui::div().flex().flex_col().gap_2().mt_4();
+    col = col.child(
+        gpui::div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_3()
+            .p_3()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+            .child(
+                gpui::div()
+                    .w(px(44.0))
+                    .h(px(44.0))
+                    .rounded(px(8.0))
+                    .bg(rgb(0x2B2B2B))
+                    .text_color(rgb(0xFFFFFF))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(14.0))
+                    .child("TL"),
+            )
+            .child(
+                gpui::div()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(
+                        gpui::div()
+                            .text_size(px(14.0))
+                            .child("TaskbarLyrics v0.1.0（GPUI 原生重写版）"),
+                    )
+                    .child(
+                        gpui::div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(TEXT_SUB))
+                            .child("任务栏歌词 · 单进程 GPU 渲染 · 内存占用约为原版 1/10"),
+                    ),
+            ),
+    );
+    col = col.child(card_title("致谢", "思路与歌词来源参考 ANYNC/TaskbarLyrics；网易云进度依赖 apoint123/InfLink-rs；界面基于 longbridge/gpui-kit。"));
+    col.into_any_element()
+}
+
+fn card_title(title: &'static str, desc: &'static str) -> gpui::AnyElement {
+    gpui::div()
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .child(gpui::div().text_size(px(12.5)).child(title.to_string()))
+        .child(
+            gpui::div()
+                .text_size(px(11.0))
+                .text_color(rgb(TEXT_SUB))
+                .child(desc.to_string()),
+        )
+        .into_any_element()
 }
 
 /// “显示与外观”页（功能版）

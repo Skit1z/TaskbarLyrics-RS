@@ -3,12 +3,14 @@
 //! gpui-kit 0.11（gpui-pre 快照）为唯一 gpui 来源；窗口 PopUp 无边框置顶，
 //! 启动后由 overlay.rs 用 Win32 物理像素贴到任务栏左侧并设为点击穿透。
 
+mod hotkeys;
 mod icons;
 mod lyrics;
 mod netease;
 mod overlay;
 mod settings;
 mod smtc;
+mod startup;
 mod tray;
 mod ui;
 
@@ -30,6 +32,9 @@ fn main() {
         // init 注册 gpui-component（设置窗口的 Slider 等组件要用）；
         // 歌词覆盖层走裸 open_window（不挂 Root），不受主题插件白底影响
         gpui_kit::init(cx);
+        if let Err(e) = hotkeys::install() {
+            eprintln!("hotkeys: {e}");
+        }
         // TrayIcon 被 Drop 时会从托盘移除图标——刻意泄漏保活（进程退出时系统自动回收）
         match tray::init() {
             Ok(tray) => std::mem::forget(tray),
