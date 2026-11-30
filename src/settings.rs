@@ -895,7 +895,7 @@ fn appearance_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWindow>) 
                     .justify_center()
                     .text_size(px(9.0))
                     .text_color(rgb(TEXT_SUB))
-                    .child(if selected { "任务栏" } else { "浮窗" }),
+                    .child(if title == "任务栏嵌入" { "任务栏" } else { "浮窗" }),
             )
             .child(
                 gpui::div()
@@ -928,7 +928,6 @@ fn appearance_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWindow>) 
                         )
                     }),
             )
-            .into_any_element()
     };
 
     col = col.child(
@@ -976,29 +975,26 @@ fn appearance_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWindow>) 
                     .flex_row()
                     .gap_3()
                     .child(
-                        gpui::div()
+                        mode_card("任务栏嵌入", "融入任务栏，随时看见歌词。", !floating)
                             .id("mode-taskbar")
-                            .flex_1()
+                            .cursor_pointer()
                             .on_mouse_down(gpui::MouseButton::Left, cx.listener(|_, _, _, cx| {
                                 FLOATING_MODE.store(false, Ordering::SeqCst);
                                 crate::config::with(true, |c| {
                                     c.floating_mode = false;
-                                    c.floating_pos = None;
                                 });
                                 cx.notify();
-                            }))
-                            .child(mode_card("任务栏嵌入", "融入任务栏，随时看见歌词。", !floating)),
+                            })),
                     )
                     .child(
-                        gpui::div()
+                        mode_card("悬浮窗口", "独立显示，自由摆放与调整。", floating)
                             .id("mode-floating")
-                            .flex_1()
+                            .cursor_pointer()
                             .on_mouse_down(gpui::MouseButton::Left, cx.listener(|_, _, _, cx| {
                                 FLOATING_MODE.store(true, Ordering::SeqCst);
                                 crate::config::with(true, |c| c.floating_mode = true);
                                 cx.notify();
-                            }))
-                            .child(mode_card("悬浮窗口", "独立显示，自由摆放与调整。", floating)),
+                            })),
                     ),
             ),
     );

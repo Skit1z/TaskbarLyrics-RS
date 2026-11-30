@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 /// 歌词匹配页"使用并记住"的单条记忆。
@@ -172,6 +172,9 @@ impl Config {
 }
 
 static CONFIG: OnceLock<Mutex<Config>> = OnceLock::new();
+static REVISION: AtomicU64 = AtomicU64::new(0);
+
+pub fn revision() -> u64 { REVISION.load(Ordering::SeqCst) }
 
 fn slot() -> &'static Mutex<Config> {
     CONFIG.get_or_init(|| Mutex::new(Config::default()))
@@ -207,6 +210,7 @@ fn apply_atomics(cfg: &Config) {
     ui::OVERLAY_WIDTH.store(cfg.overlay_width, Ordering::SeqCst);
     ui::SCALE_PERCENT.store(cfg.scale_percent, Ordering::SeqCst);
     ui::TRACK_OFFSET_MS.store(cfg.offset_ms, Ordering::SeqCst);
+    ui::SPECTRUM_MODE.store(cfg.spectrum_mode.min(3), Ordering::SeqCst);
     netease::SEARCH_FALLBACK.store(cfg.search_fallback, Ordering::SeqCst);
 }
 
@@ -225,6 +229,7 @@ pub fn with<R>(sync_atomics: bool, f: impl FnOnce(&mut Config) -> R) -> R {
     if sync_atomics {
         apply_atomics(&cfg);
     }
+    REVISION.fetch_add(1, Ordering::SeqCst);
     r
 }
 

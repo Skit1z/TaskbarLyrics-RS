@@ -9,6 +9,7 @@ mod icons;
 mod lyrics;
 mod lyric_view;
 mod monitor;
+mod motion;
 mod netease;
 mod overlay;
 mod settings;

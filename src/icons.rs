@@ -10,6 +10,7 @@ const NEXT: &str = r##"<svg viewBox="0 0 24 24" fill="currentColor" stroke="curr
 const PLAY: &str = r##"<svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.6c0-.95 1.05-1.5 1.83-.97l9 6.18c.82.56.82 1.82 0 2.38l-9 6.18C9.05 19.9 8 19.35 8 18.4V5.6Z"/></svg>"##;
 const PAUSE: &str = r##"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M8 5.5v13m8-13v13"/></svg>"##;
 const NOTE: &str = r##"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l11-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="17" cy="16" r="3"/></svg>"##;
+const COVER_PANEL: &str = r##"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M7 9h10M7 15h4"/><circle cx="16" cy="15" r="1.4"/></svg>"##;
 
 pub struct PanelAssets {
     map: HashMap<&'static str, &'static str>,
@@ -23,6 +24,7 @@ impl PanelAssets {
         map.insert("play.svg", PLAY);
         map.insert("pause.svg", PAUSE);
         map.insert("note.svg", NOTE);
+        map.insert("cover-panel.svg", COVER_PANEL);
         Self { map }
     }
 }
