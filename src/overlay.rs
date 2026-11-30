@@ -3,16 +3,18 @@
 //! EnumWindows 按 PID+标题过滤找到。歌词窗口覆盖任务栏左侧、置顶、可交互但不抢焦点；
 //! 全程物理像素，不受 DPI 缩放影响（手册 6.1 模式）。
 
-use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
+use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetSystemMetrics, GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId,
-    IsWindow,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, GWL_EXSTYLE, HWND_TOPMOST,
-    SM_CYSCREEN, SM_CXSCREEN, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WS_EX_NOACTIVATE,
+    EnumWindows, GetClientRect, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
+    GetWindowTextW, GetWindowThreadProcessId, IsWindow,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, GWL_EXSTYLE, GWL_STYLE,
+    HWND_TOPMOST, SM_CYSCREEN, SM_CXSCREEN, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    SWP_NOACTIVATE, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SW_HIDE, SW_SHOW, WS_BORDER, WS_CAPTION, WS_DLGFRAME, WS_EX_NOACTIVATE, WS_POPUP, WS_THICKFRAME,
 };
 
 /// 显示/隐藏标题为 `title` 的窗口（托盘"显示/隐藏歌词"）。
@@ -137,34 +139,101 @@ pub fn apply_window_rect(title: &str, x: i32, y: i32, w: i32, h: i32) -> bool {
     true
 }
 
-/// 关闭（隐藏）窗口样式：去 DWM 边框/圆角 + 不抢焦点。
+/// 关闭（隐藏）窗口样式：去 DWM 边框/圆角 + 不抢焦点 + 剥离非客户区。
 /// 注意：不加 WS_EX_TRANSPARENT——歌词区需要接收点击（封面/面板交互）。
 /// 样式/DWM 属性只写一次（重复写会引发 DWM 逐帧重算，悬停高亮卡顿）；
 /// SetWindowPos 每 tick 保留，用于重申置顶 z 序。
+///
+/// 文本截断根因：gpui 的 PopUp 窗口带 WS_CAPTION，非客户区吃掉 16×8 物理像素
+/// （客户区 404×40），48px 高的任务条只渲染出 40px 视口，歌词行被裁。
+/// 处理：首贴时剥掉 caption/边框并 FRAMECHANGED，再量一次残余边框逐 hwnd 记录，
+/// 每次摆放按 (左,上,右,下) 补偿——客户区与目标矩形精确重合。
 fn place_window(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     use std::sync::Mutex;
     static CHROME_DONE: Mutex<Option<HashSet<isize>>> = Mutex::new(None);
+    // (left, top, right, bottom)：非客户区在窗口矩形内占用的物理像素
+    static FRAME_COMP: Mutex<Option<HashMap<isize, (i32, i32, i32, i32)>>> = Mutex::new(None);
 
     unsafe {
+        let key = hwnd.0 as isize;
+        {
+            let mut done = CHROME_DONE.lock().unwrap();
+            let set = done.get_or_insert_with(HashSet::new);
+            if set.insert(key) {
+                let old = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, old | WS_EX_NOACTIVATE.0 as isize);
+
+                let strip = WS_CAPTION.0 | WS_THICKFRAME.0 | WS_BORDER.0 | WS_DLGFRAME.0;
+                let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+                let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, (style & !(strip as isize)) | WS_POPUP.0 as isize);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+                remove_window_chrome(hwnd);
+
+                // 量残余边框：客户区相对窗口矩形的四向偏移
+                let mut wr = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut wr);
+                let mut cr = RECT::default();
+                let _ = GetClientRect(hwnd, &mut cr);
+                let mut pt = POINT { x: 0, y: 0 };
+                let _ = ClientToScreen(hwnd, &mut pt);
+                let comp = (
+                    pt.x - wr.left,
+                    pt.y - wr.top,
+                    wr.right - (pt.x + cr.right),
+                    wr.bottom - (pt.y + cr.bottom),
+                );
+                FRAME_COMP
+                    .lock()
+                    .unwrap()
+                    .get_or_insert_with(HashMap::new)
+                    .insert(key, comp);
+            }
+        }
+
+        let comp = FRAME_COMP
+            .lock()
+            .unwrap()
+            .get_or_insert_with(HashMap::new)
+            .get(&key)
+            .copied()
+            .unwrap_or((0, 0, 0, 0));
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
-            x,
-            y,
-            w,
-            h,
+            x - comp.0,
+            y - comp.1,
+            (w + comp.0 + comp.2).max(w),
+            (h + comp.1 + comp.3).max(h),
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
-
-        let mut done = CHROME_DONE.lock().unwrap();
-        let set = done.get_or_insert_with(HashSet::new);
-        if set.insert(hwnd.0 as isize) {
-            let old = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, old | WS_EX_NOACTIVATE.0 as isize);
-            remove_window_chrome(hwnd);
-        }
     }
+}
+
+/// 是否有全屏应用正在前台（游戏/全屏视频/演示模式/UWP 全屏）。
+/// 原版歌词嵌在任务栏里，全屏时被系统连任务栏一起盖掉；我们的覆盖层是独立
+/// 置顶窗口，需要主动隐藏来复刻这一行为。这正是系统判定"全屏勿扰"的同一 API。
+pub fn is_fullscreen_app_active() -> bool {
+    use windows::Win32::UI::Shell::{
+        QUNS_APP, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+    };
+    // windows 0.61：无出参签名，直接返回 Result<状态>（let-else 不接受块尾表达式，用 match）
+    let state = match unsafe { windows::Win32::UI::Shell::SHQueryUserNotificationState() } {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    matches!(
+        state,
+        QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE | QUNS_APP
+    )
 }
 
 /// 去掉 Win11 的 1px 边框与自动圆角（覆盖层要和任务栏融为一体）。

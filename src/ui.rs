@@ -26,6 +26,8 @@ pub static TRACK_OFFSET_MS: AtomicI64 = AtomicI64::new(0);
 pub static SEEK_MS: AtomicI64 = AtomicI64::new(-1);
 pub static OVERLAY_WIDTH: AtomicI32 = AtomicI32::new(420);
 pub static SCALE_PERCENT: AtomicU32 = AtomicU32::new(100);
+/// 全屏应用激活时自动隐藏（退出后恢复）；由 300ms 轮询写入，渲染/定位循环读取
+pub static FULLSCREEN_HIDDEN: AtomicBool = AtomicBool::new(false);
 
 // 面板按钮 → 轮询循环下发命令（0=无，1=播放/暂停，2=下一首，3=上一首）
 static MEDIA_CMD: AtomicU8 = AtomicU8::new(0);
@@ -172,7 +174,9 @@ impl LyricOverlay {
                     .timer(Duration::from_millis(SMOOTH_FRAME_MS))
                     .await;
                 // 每 40ms 重申置顶：点击任务栏等把我们压下去时立即自愈
-                if LYRICS_VISIBLE.load(Ordering::SeqCst) {
+                if LYRICS_VISIBLE.load(Ordering::SeqCst)
+                    && !FULLSCREEN_HIDDEN.load(Ordering::SeqCst)
+                {
                     overlay::ensure_topmost(crate::OVERLAY_TITLE);
                 }
                 let _ = this.update(cx, |_, cx| cx.notify());
@@ -205,6 +209,19 @@ impl LyricOverlay {
                 if seek >= 0 {
                     if let Some(s) = &smtc {
                         s.change_position(seek as u64).await;
+                    }
+                }
+
+                // 全屏应用（游戏/全屏视频）时自动隐藏，退出后恢复。
+                // 原版歌词嵌在任务栏里、全屏时被系统连任务栏一起盖掉；
+                // 我们是独立置顶窗口，需要主动隐藏来复刻这一行为。
+                let fs = overlay::is_fullscreen_app_active();
+                let was = FULLSCREEN_HIDDEN.swap(fs, Ordering::SeqCst);
+                if fs != was {
+                    if fs {
+                        overlay::set_visible(crate::OVERLAY_TITLE, false);
+                    } else if LYRICS_VISIBLE.load(Ordering::SeqCst) {
+                        overlay::set_visible(crate::OVERLAY_TITLE, true);
                     }
                 }
 
@@ -260,6 +277,11 @@ impl LyricOverlay {
     ) -> Option<TickAction> {
         self.tick = self.tick.wrapping_add(1);
 
+        // 全屏隐藏时收起控制面板（全屏下无意义且会遮挡）
+        if FULLSCREEN_HIDDEN.load(Ordering::SeqCst) && self.panel.is_some() {
+            self.close_panel(cx);
+        }
+
         // ===== 托盘命令 =====
         match tray::TRAY_CMD.swap(tray::CMD_NONE, Ordering::SeqCst) {
             tray::CMD_NONE => {}
@@ -306,7 +328,9 @@ impl LyricOverlay {
         }
 
         // ===== 窗口定位 =====
-        if LYRICS_VISIBLE.load(Ordering::SeqCst)
+        // 全屏隐藏期间跳过定位（place_window 带 SWP_SHOWWINDOW，执行会把窗口顶回来）
+        if !FULLSCREEN_HIDDEN.load(Ordering::SeqCst)
+            && LYRICS_VISIBLE.load(Ordering::SeqCst)
             && (!self.overlay_pinned || self.tick % REPOSITION_EVERY_TICKS == 0)
         {
             if FLOATING_MODE.load(Ordering::SeqCst) {
@@ -556,13 +580,13 @@ impl Render for LyricOverlay {
                     .child(
                         gpui::div()
                             .text_size(main_size)
-                            .line_height(px(19.0 * scale))
+                            .line_height(px(20.0 * scale))
                             .relative()
                             .top(slide)
                             .text_color(rgba(pal.unsung << 8 | ALPHA_DIM))
                             .child("纯音乐"),
                     )
-                    .child(empty_sub_row(sub_size));
+                    .child(empty_sub_row(sub_size, scale));
             } else if let Some(line) = lyrics.line_at(pos) {
                 lyrics_col = lyrics_col
                     .child(render_karaoke_line(lyrics.word_level, line, pos, &pal, scale, slide));
@@ -575,40 +599,41 @@ impl Render for LyricOverlay {
                         .or_else(|| lyrics.next_line(pos).map(|l| plain_text(&l.words)))
                         .unwrap_or_default();
                 }
-                lyrics_col = lyrics_col
-                    .child(
-                        gpui::div()
-                            .text_size(sub_size)
-                            .line_height(px(16.0 * scale))
-                            .h(px(16.0 * scale))
-                            .relative()
-                            .top(slide * 0.6)
-                            .text_color(rgba(pal.dim << 8 | ALPHA_DIM))
-                            .overflow_hidden(),
-                    )
-                    .child(sub);
+                // 注意：sub 必须是样式 div 的 child。曾误作兄弟节点挂到 lyrics_col 上，
+                // 裸字符串自带的默认行盒把整体撑爆、两行歌词一起被裁——文本截断的元凶之一。
+                lyrics_col = lyrics_col.child(
+                    gpui::div()
+                        .text_size(sub_size)
+                        .line_height(px(17.0 * scale))
+                        .h(px(17.0 * scale))
+                        .relative()
+                        .top(slide * 0.6)
+                        .text_color(rgba(pal.dim << 8 | ALPHA_DIM))
+                        .overflow_hidden()
+                        .child(sub),
+                );
             } else if let Some(first) = lyrics.lines.first() {
                 lyrics_col = lyrics_col
                     .child(
                         gpui::div()
                             .text_size(main_size)
-                            .line_height(px(19.0 * scale))
+                            .line_height(px(20.0 * scale))
                             .text_color(rgba(pal.dim << 8 | ALPHA_DIM))
                             .overflow_hidden()
                             .child(plain_text(&first.words)),
                     )
-                    .child(empty_sub_row(sub_size));
+                    .child(empty_sub_row(sub_size, scale));
             } else {
                 lyrics_col = lyrics_col
                     .child(
                         gpui::div()
                             .text_size(main_size)
-                            .line_height(px(19.0 * scale))
+                            .line_height(px(20.0 * scale))
                             .text_color(rgba(pal.unsung << 8 | ALPHA_DIM))
                             .overflow_hidden()
                             .child("…"),
                     )
-                    .child(empty_sub_row(sub_size));
+                    .child(empty_sub_row(sub_size, scale));
             }
         } else {
             let placeholder = match track.as_ref() {
@@ -625,12 +650,12 @@ impl Render for LyricOverlay {
                 .child(
                     gpui::div()
                         .text_size(main_size)
-                        .line_height(px(19.0 * scale))
+                        .line_height(px(20.0 * scale))
                         .text_color(rgba(pal.unsung << 8 | ALPHA_DIM))
                         .overflow_hidden()
                         .child(placeholder),
                 )
-                .child(empty_sub_row(sub_size));
+                .child(empty_sub_row(sub_size, scale));
         }
 
         gpui::div()
@@ -645,11 +670,11 @@ impl Render for LyricOverlay {
     }
 }
 
-fn empty_sub_row(sub_size: gpui::Pixels) -> gpui::AnyElement {
+fn empty_sub_row(sub_size: gpui::Pixels, scale: f32) -> gpui::AnyElement {
     gpui::div()
         .text_size(sub_size)
-        .line_height(px(16.0))
-        .h(px(16.0))
+        .line_height(px(17.0 * scale))
+        .h(px(17.0 * scale))
         .into_any_element()
 }
 
@@ -673,7 +698,7 @@ fn render_karaoke_line(
         .relative()
         .top(slide)
         .text_size(px(TEXT_SIZE_PX * scale))
-        .line_height(px(19.0 * scale));
+        .line_height(px(20.0 * scale));
 
     if word_level && WORD_SCAN_ON.load(Ordering::SeqCst) && line.words.len() > 1 {
         for word in &line.words {
@@ -727,8 +752,39 @@ async fn load_cover(thumb: IRandomAccessStreamReference) -> Option<Arc<gpui::Ren
     for px in bgra.chunks_exact_mut(4) {
         px.swap(0, 2);
     }
+    // 圆角烤进位图：gpui 的 rounded+overflow_hidden 不裁剪 img 子元素（实测方角），
+    // 圆角率 12.5%（覆盖层 40px 显示→5px、面板 64px 显示→8px，与原版一致）
+    round_alpha_corners(&mut bgra, w, h);
     let frame = image::Frame::new(image::RgbaImage::from_raw(w, h, bgra)?);
     Some(Arc::new(gpui::RenderImage::new(vec![frame])))
+}
+
+/// 抗锯齿圆角 alpha 蒙版（四角 12.5% 半径圆）。
+fn round_alpha_corners(bgra: &mut [u8], w: u32, h: u32) {
+    let r = (w.min(h) as f32 * 0.125).max(1.0);
+    let rx = r as u32;
+    for y in 0..h {
+        let top = y < rx;
+        let bottom = y >= h - rx;
+        if !top && !bottom {
+            continue;
+        }
+        for x in 0..w {
+            let left = x < rx;
+            let right = x >= w - rx;
+            if !((top || bottom) && (left || right)) {
+                continue;
+            }
+            let cx = if x < w / 2 { r } else { w as f32 - r };
+            let cy = if y < h / 2 { r } else { h as f32 - r };
+            let d = ((x as f32 - cx).powi(2) + (y as f32 - cy).powi(2)).sqrt();
+            let cover = ((r - d) + 0.5).clamp(0.0, 1.0);
+            if cover < 1.0 {
+                let i = ((y * w + x) * 4 + 3) as usize;
+                bgra[i] = (bgra[i] as f32 * cover) as u8;
+            }
+        }
+    }
 }
 
 // ===== 控制面板（1:1 对齐原版） =====
