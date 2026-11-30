@@ -12,8 +12,21 @@ const PAUSE: &str = r##"<svg viewBox="0 0 24 24" fill="none" stroke="currentColo
 const NOTE: &str = r##"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l11-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="17" cy="16" r="3"/></svg>"##;
 const COVER_PANEL: &str = r##"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M7 9h10M7 15h4"/><circle cx="16" cy="15" r="1.4"/></svg>"##;
 
+/// 播放器图标（取自原版 TaskbarLyrics 的 PlayerIcons 资源，随程序一起嵌入）。
+const PLAYER_NETEASE: &[u8] = include_bytes!("../assets/player-icons/netease.png");
+const PLAYER_QQ: &[u8] = include_bytes!("../assets/player-icons/qq.png");
+const PLAYER_KUGOU: &[u8] = include_bytes!("../assets/player-icons/kugou.png");
+const PLAYER_SPOTIFY: &[u8] = include_bytes!("../assets/player-icons/spotify.png");
+const PLAYER_APPLE: &[u8] = include_bytes!("../assets/player-icons/apple.png");
+const PLAYER_SODA: &[u8] = include_bytes!("../assets/player-icons/soda.png");
+const PLAYER_FOOBAR: &[u8] = include_bytes!("../assets/player-icons/foobar.png");
+const PLAYER_BROWSER: &[u8] = include_bytes!("../assets/player-icons/browser.png");
+const PLAYER_OTHER: &[u8] = include_bytes!("../assets/player-icons/other.svg");
+const APP_ICON: &[u8] = include_bytes!("../assets/player-icons/app-icon.ico");
+
 pub struct PanelAssets {
     map: HashMap<&'static str, &'static str>,
+    binary: HashMap<&'static str, &'static [u8]>,
 }
 
 impl PanelAssets {
@@ -25,12 +38,41 @@ impl PanelAssets {
         map.insert("pause.svg", PAUSE);
         map.insert("note.svg", NOTE);
         map.insert("cover-panel.svg", COVER_PANEL);
-        Self { map }
+        let mut binary = HashMap::new();
+        binary.insert("player-netease.png", PLAYER_NETEASE);
+        binary.insert("player-qq.png", PLAYER_QQ);
+        binary.insert("player-kugou.png", PLAYER_KUGOU);
+        binary.insert("player-spotify.png", PLAYER_SPOTIFY);
+        binary.insert("player-apple.png", PLAYER_APPLE);
+        binary.insert("player-soda.png", PLAYER_SODA);
+        binary.insert("player-foobar.png", PLAYER_FOOBAR);
+        binary.insert("player-browser.png", PLAYER_BROWSER);
+        binary.insert("player-other.svg", PLAYER_OTHER);
+        binary.insert("app-icon.ico", APP_ICON);
+        Self { map, binary }
+    }
+}
+
+/// 播放器 key → 内嵌图标资源名（供设置页面的 img 元素使用）。
+pub fn player_icon_asset(key: &str) -> &'static str {
+    match key.to_ascii_lowercase().as_str() {
+        "netease" | "网易云音乐" => "player-netease.png",
+        "qqmusic" | "qq音乐" => "player-qq.png",
+        "kugou" | "酷狗音乐" => "player-kugou.png",
+        "spotify" => "player-spotify.png",
+        "applemusic" | "apple music" => "player-apple.png",
+        "sodamusic" | "汽水音乐" => "player-soda.png",
+        "foobar2000" => "player-foobar.png",
+        "browser" | "浏览器" => "player-browser.png",
+        _ => "player-other.svg",
     }
 }
 
 impl AssetSource for PanelAssets {
     fn load(&self, path: &str) -> anyhow::Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        if let Some(data) = self.binary.get(path) {
+            return Ok(Some(std::borrow::Cow::Borrowed(*data)));
+        }
         Ok(self
             .map
             .get(path)

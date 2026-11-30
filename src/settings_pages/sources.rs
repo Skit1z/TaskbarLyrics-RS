@@ -292,19 +292,12 @@ fn badge(text: &'static str, color: u32) -> gpui::AnyElement {
         .into_any_element()
 }
 
-fn icon_circle(letter: &'static str, color: u32) -> gpui::AnyElement {
-    gpui::div()
-        .flex_none()
-        .w(px(30.0))
-        .h(px(30.0))
+/// 播放器图标：使用原版 PlayerIcons 资源，避免用文字首字母冒充图标。
+fn player_icon(key: &str, size: f32) -> gpui::AnyElement {
+    gpui::img(crate::icons::player_icon_asset(key))
+        .w(px(size))
+        .h(px(size))
         .rounded_full()
-        .bg(rgb(color))
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_size(px(12.0))
-        .text_color(rgb(0xFFFFFF))
-        .child(letter.to_string())
         .into_any_element()
 }
 
@@ -360,7 +353,7 @@ pub(crate) fn sources_page(cx: &mut Context<SettingsWindow>) -> gpui_kit::AnyEle
     // 播放器网格。
     let mut grid = gpui::div().flex().flex_row().flex_wrap().gap_2();
     for (key, on) in &players {
-        let (name, color, letter, note, _) = player_meta(key);
+        let (name, _, _, note, _) = player_meta(key);
         let (id_gear, id_up, id_down, id_toggle) = (
             format!("sources-gear-{key}"),
             format!("sources-up-{key}"),
@@ -375,7 +368,8 @@ pub(crate) fn sources_page(cx: &mut Context<SettingsWindow>) -> gpui_kit::AnyEle
         grid = grid.child(
             gpui::div()
                 .id(SharedString::new(format!("sources-player-{key}")))
-                .w(px(238.0))
+                .flex_1()
+                .min_w(px(200.0))
                 .flex()
                 .flex_col()
                 .gap_2()
@@ -391,7 +385,7 @@ pub(crate) fn sources_page(cx: &mut Context<SettingsWindow>) -> gpui_kit::AnyEle
                         .flex_row()
                         .items_center()
                         .gap_2()
-                        .child(icon_circle(letter, color))
+                        .child(player_icon(key, 30.0))
                         .child(
                             gpui::div()
                                 .flex()
@@ -539,10 +533,11 @@ pub(crate) fn sources_page(cx: &mut Context<SettingsWindow>) -> gpui_kit::AnyEle
 
     // 本地歌词。
     let dir_field = match &inputs {
-        Some(inputs) => gpui::div().w(px(350.0)).child(Input::new(&inputs.dir)).into_any_element(),
+        Some(inputs) => gpui::div().flex_1().min_w_0().child(Input::new(&inputs.dir)).into_any_element(),
         None => gpui::div()
             .id(SharedString::new("sources-dir-init"))
-            .w(px(350.0))
+            .flex_1()
+            .min_w_0()
             .h(px(28.0))
             .px_2()
             .rounded(px(5.0))
@@ -604,9 +599,10 @@ pub(crate) fn sources_page(cx: &mut Context<SettingsWindow>) -> gpui_kit::AnyEle
                 gpui::div()
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
                     .gap_2()
-                    .child(gpui::div().flex_none().w(px(96.0)).text_size(px(12.0)).child("本地音乐目录"))
+                    .child(gpui::div().flex_none().min_w(px(80.0)).text_size(px(12.0)).child("本地音乐目录"))
                     .child(dir_field)
                     .child(mini_button("sources-browse", "浏览", cx, move || {
                         if browse_dir.trim().is_empty() {
@@ -677,7 +673,7 @@ pub(crate) fn sources_page(cx: &mut Context<SettingsWindow>) -> gpui_kit::AnyEle
             }),
     );
 
-    let mut root = gpui::div().flex().flex_row().items_start().gap_3();
+    let mut root = gpui::div().flex().flex_row().flex_wrap().items_start().gap_3();
     root = root.child(left);
     match drawer {
         Drawer::Detail(ref key) => root = root.child(detail_drawer(key, cx)),
@@ -748,17 +744,18 @@ fn text_field(
     let inputs = inputs_slot().lock().unwrap().clone();
     match (inputs, kind) {
         (Some(inputs), FieldKind::Dir) => {
-            gpui::div().w(px(320.0)).child(Input::new(&inputs.dir)).into_any_element()
+            gpui::div().flex_1().min_w_0().child(Input::new(&inputs.dir)).into_any_element()
         }
         (Some(inputs), FieldKind::Name) => {
-            gpui::div().w(px(220.0)).child(Input::new(&inputs.name)).into_any_element()
+            gpui::div().flex_1().min_w_0().child(Input::new(&inputs.name)).into_any_element()
         }
         (Some(inputs), FieldKind::Offset) => {
-            gpui::div().w(px(120.0)).child(Input::new(&inputs.offset)).into_any_element()
+            gpui::div().min_w(px(100.0)).child(Input::new(&inputs.offset)).into_any_element()
         }
         (None, _) => gpui::div()
             .id(SharedString::new(id))
-            .w(px(if kind == FieldKind::Dir { 320.0 } else { 180.0 }))
+            .min_w(px(if kind == FieldKind::Dir { 200.0 } else { 100.0 }))
+            .flex_1()
             .h(px(28.0))
             .px_2()
             .rounded(px(5.0))
@@ -856,7 +853,7 @@ fn trust_list(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
 }
 
 fn detail_drawer(key: &str, cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
-    let (name, color, letter, note, _) = player_meta(key);
+    let (name, _, _, note, _) = player_meta(key);
     let on = enabled_players()
         .iter()
         .find(|(k, _)| k == key)
@@ -869,8 +866,9 @@ fn detail_drawer(key: &str, cx: &mut Context<SettingsWindow>) -> gpui::AnyElemen
 
     gpui::div()
         .id(SharedString::new(format!("sources-detail-{key}")))
-        .w(px(330.0))
-        .flex_none()
+        .flex_1()
+        .min_w(px(280.0))
+        .max_w(px(360.0))
         .flex()
         .flex_col()
         .gap_3()
@@ -886,7 +884,7 @@ fn detail_drawer(key: &str, cx: &mut Context<SettingsWindow>) -> gpui::AnyElemen
                 .flex_row()
                 .items_center()
                 .gap_2()
-                .child(icon_circle(letter, color))
+                .child(player_icon(key, 30.0))
                 .child(
                     gpui::div()
                         .text_size(px(11.0))
@@ -1004,7 +1002,7 @@ fn add_drawer(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
                 .bg(rgb(colors().bg))
                 .border_1()
                 .border_color(rgba(colors().card_border << 8 | 0xFF))
-                .child(icon_circle("M", 0x52525B))
+                .child(player_icon("other", 30.0))
                 .child(
                     gpui::div()
                         .flex_1()
@@ -1018,8 +1016,9 @@ fn add_drawer(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
 
     gpui::div()
         .id(SharedString::new("sources-add-drawer"))
-        .w(px(330.0))
-        .flex_none()
+        .flex_1()
+        .min_w(px(280.0))
+        .max_w(px(360.0))
         .flex()
         .flex_col()
         .gap_3()

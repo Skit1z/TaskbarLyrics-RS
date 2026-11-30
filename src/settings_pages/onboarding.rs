@@ -9,34 +9,39 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use gpui_kit as gpui;
 use gpui::prelude::FluentBuilder;
 use gpui_kit::{
-    px, rgb, rgba, IntoElement, InteractiveElement, ParentElement, SharedString, Styled,
+    px, rgb, rgba, Context, IntoElement, InteractiveElement, ParentElement, SharedString, Styled,
 };
 
-use crate::settings::{action_button, card_title, colors};
+use crate::settings::{card_title, colors, SettingsWindow};
 
 /// 引导页当前选中的播放器（仅影响说明文案，不写入配置）。
 static SELECTED_PLAYER: AtomicUsize = AtomicUsize::new(0);
 
-/// (名称, 图标缩写, 图标底色, 是否需要插件)
-const PLAYERS: [(&str, &str, u32, bool); 9] = [
-    ("网易云音乐", "网", 0xE60026, true),
-    ("QQ音乐", "Q", 0x31C27C, false),
-    ("酷狗音乐", "酷", 0x2F8EF0, false),
-    ("Spotify", "S", 0x1DB954, false),
-    ("Apple Music", "A", 0xFA243C, false),
-    ("汽水音乐", "汽", 0x00B8D4, true),
-    ("foobar2000", "f", 0xF08000, true),
-    ("浏览器", "浏", 0x8B5CF6, false),
-    ("其他播放器", "其", 0x71717A, true),
+/// (名称, 播放器 key, 是否需要插件)；图标由 `crate::icons::player_icon_asset` 提供。
+const PLAYERS: [(&str, &str, bool); 9] = [
+    ("网易云音乐", "netease", true),
+    ("QQ音乐", "qqmusic", false),
+    ("酷狗音乐", "kugou", false),
+    ("Spotify", "spotify", false),
+    ("Apple Music", "applemusic", false),
+    ("汽水音乐", "sodamusic", true),
+    ("foobar2000", "foobar2000", true),
+    ("浏览器", "browser", false),
+    ("其他播放器", "other", true),
 ];
 
 const ACCENT: u32 = 0x2B7BD3;
 const GREEN: u32 = 0x4ADE80;
 const AMBER: u32 = 0xFBBF24;
 
-/// 幽灵按钮（次要操作）：描边 + 悬停高亮，点击只写日志，不 panic。
-fn ghost_button(label: &'static str, action: &'static str) -> gpui::AnyElement {
+/// 幽灵按钮（次要操作）：描边 + 悬停高亮 + 真实点击动作。
+fn ghost_button(
+    label: &'static str,
+    cx: &mut Context<SettingsWindow>,
+    action: impl Fn(&mut SettingsWindow, &mut Context<SettingsWindow>) + 'static,
+) -> gpui::AnyElement {
     gpui::div()
+        .id(SharedString::new(format!("ghost-{label}")))
         .flex_none()
         .px_3()
         .py_1()
@@ -44,30 +49,47 @@ fn ghost_button(label: &'static str, action: &'static str) -> gpui::AnyElement {
         .border_1()
         .border_color(rgba(colors().card_border << 8 | 0xFF))
         .bg(rgb(colors().card_bg))
+        .cursor_pointer()
         .hover(|s| s.bg(rgba(colors().sidebar_item_hover)))
         .text_size(px(11.5))
         .text_color(rgb(colors().text_main))
-        .on_mouse_down(gpui::MouseButton::Left, move |_, _, _| {
-            crate::log_info!("{action}");
-        })
+        .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _, _, cx| {
+            action(this, cx);
+        }))
         .child(label)
         .into_any_element()
 }
 
-/// 圆形播放器图标。
-fn player_icon(short: &'static str, color: u32, size: f32, font: f32) -> gpui::AnyElement {
+/// 主操作按钮（蓝色实心）+ 真实点击动作。
+fn primary_button(
+    label: &'static str,
+    cx: &mut Context<SettingsWindow>,
+    action: impl Fn(&mut SettingsWindow, &mut Context<SettingsWindow>) + 'static,
+) -> gpui::AnyElement {
     gpui::div()
+        .id(SharedString::new(format!("primary-{label}")))
         .flex_none()
+        .px_3()
+        .py_1()
+        .rounded(px(6.0))
+        .bg(rgb(0x2B7BD3))
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(0x3D8BE3)))
+        .text_size(px(11.0))
+        .text_color(rgb(0xFFFFFF))
+        .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _, _, cx| {
+            action(this, cx);
+        }))
+        .child(label)
+        .into_any_element()
+}
+
+/// 圆形播放器图标：内嵌原版 PlayerIcons 资源，而不是文字首字母。
+fn player_icon(key: &str, size: f32) -> gpui::AnyElement {
+    gpui::img(crate::icons::player_icon_asset(key))
         .w(px(size))
         .h(px(size))
         .rounded_full()
-        .bg(rgb(color))
-        .text_color(rgb(0xFFFFFF))
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_size(px(font))
-        .child(short)
         .into_any_element()
 }
 
@@ -80,10 +102,10 @@ fn divider() -> gpui::AnyElement {
 }
 
 /// 开始使用：选择播放器 → 查看该播放器的配置说明。
-pub(crate) fn getting_started_page() -> gpui::AnyElement {
+pub(crate) fn getting_started_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
     let c = colors();
     let selected = SELECTED_PLAYER.load(Ordering::SeqCst).min(PLAYERS.len() - 1);
-    let (name, short, icon_color, needs_plugin) = PLAYERS[selected];
+    let (name, key, needs_plugin) = PLAYERS[selected];
 
     // ===== 左侧：播放器列表 =====
     let mut selector = gpui::div()
@@ -146,7 +168,7 @@ pub(crate) fn getting_started_page() -> gpui::AnyElement {
     );
 
     let mut list = gpui::div().flex().flex_col().gap_1();
-    for (i, (player_name, player_short, player_color, _)) in PLAYERS.iter().enumerate() {
+    for (i, (player_name, player_key, _)) in PLAYERS.iter().enumerate() {
         if i == PLAYERS.len() - 1 {
             list = list.child(gpui::div().py_1().child(divider()));
         }
@@ -168,7 +190,7 @@ pub(crate) fn getting_started_page() -> gpui::AnyElement {
                     SELECTED_PLAYER.store(idx, Ordering::SeqCst);
                     window.refresh();
                 })
-                .child(player_icon(player_short, *player_color, 22.0, 10.0))
+                .child(player_icon(player_key, 22.0))
                 .child(
                     gpui::div()
                         .flex_1()
@@ -236,7 +258,7 @@ pub(crate) fn getting_started_page() -> gpui::AnyElement {
             .flex_row()
             .items_center()
             .gap_3()
-            .child(player_icon(short, icon_color, 48.0, 18.0))
+            .child(player_icon(key, 48.0))
             .child(
                 gpui::div()
                     .flex()
@@ -356,10 +378,14 @@ pub(crate) fn getting_started_page() -> gpui::AnyElement {
             .flex_row()
             .items_center()
             .gap_2()
-            .child(action_button("查看安装说明", |_, _, _| {
-                crate::log_info!("开始使用：查看安装说明");
+            .child(primary_button("查看安装说明", cx, |_, cx| {
+                cx.open_url("https://github.com/Skit1z/TaskbarLyrics-RS#运行");
             }))
-            .child(ghost_button("跳过引导", "开始使用：跳过引导")),
+            .child(ghost_button("跳过引导", cx, |this, cx| {
+                // 实际切换到「播放源」页，而不是只写日志。
+                this.page = 1;
+                cx.notify();
+            })),
     );
     detail = detail.child(
         gpui::div()
@@ -379,8 +405,8 @@ pub(crate) fn getting_started_page() -> gpui::AnyElement {
         .into_any_element()
 }
 
-/// 关于：版本信息、更新状态与开源技术信息。
-pub(crate) fn about_page() -> gpui::AnyElement {
+/// 关于：当前项目（TaskbarLyrics RS）的版本、目标与技术信息。
+pub(crate) fn about_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
     let c = colors();
     let mut col = gpui::div().flex().flex_col().gap_3().mt_4();
 
@@ -401,18 +427,11 @@ pub(crate) fn about_page() -> gpui::AnyElement {
                 .items_center()
                 .gap_3()
                 .child(
-                    gpui::div()
+                    gpui::img("app-icon.ico")
                         .flex_none()
                         .w(px(48.0))
                         .h(px(48.0))
-                        .rounded(px(10.0))
-                        .bg(rgb(0x2B2B2B))
-                        .text_color(rgb(0xFFFFFF))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(16.0))
-                        .child("TL"),
+                        .rounded(px(10.0)),
                 )
                 .child(
                     gpui::div()
@@ -429,7 +448,7 @@ pub(crate) fn about_page() -> gpui::AnyElement {
                                     gpui::div()
                                         .text_size(px(15.0))
                                         .text_color(rgb(c.text_main))
-                                        .child("TaskbarLyrics"),
+                                        .child("TaskbarLyrics RS"),
                                 )
                                 .child(
                                     gpui::div()
@@ -439,18 +458,20 @@ pub(crate) fn about_page() -> gpui::AnyElement {
                                         .bg(rgba(c.sidebar_item_active))
                                         .text_size(px(10.5))
                                         .text_color(rgb(c.text_sub))
-                                        .child("Version 1.7.6"),
+                                        .child(format!("Version {}", env!("CARGO_PKG_VERSION"))),
                                 ),
                         )
                         .child(
                             gpui::div()
                                 .text_size(px(11.5))
                                 .text_color(rgb(c.text_sub))
-                                .child("一款将歌词显示在任务栏空白区域的开源工具。"),
+                                .child("任务栏歌词的 GPUI 原生重写版：单进程、低内存、逐词卡拉 OK。"),
                         ),
                 )
                 .child(gpui::div().flex_1())
-                .child(ghost_button("GitHub 仓库", "关于：打开 GitHub 仓库")),
+                .child(ghost_button("GitHub 仓库", cx, |_, cx| {
+                    cx.open_url("https://github.com/Skit1z/TaskbarLyrics-RS");
+                })),
         )
         .child(divider())
         .child(
@@ -475,13 +496,15 @@ pub(crate) fn about_page() -> gpui::AnyElement {
                 .child(
                     gpui::div()
                         .text_size(px(12.0))
-                        .text_color(rgb(GREEN))
-                        .child("当前已是最新版本"),
+                        .text_color(rgb(c.text_main))
+                        .child("更新器已就绪（检查更新需联网）"),
                 )
                 .child(gpui::div().flex_1())
-                .child(ghost_button("查看更新日志", "关于：查看更新日志"))
-                .child(action_button("检查更新", |_, _, _| {
-                    crate::log_info!("关于：请求检查更新");
+                .child(ghost_button("查看更新日志", cx, |_, cx| {
+                    cx.open_url("https://github.com/Skit1z/TaskbarLyrics-RS/releases");
+                }))
+                .child(primary_button("查看发布页", cx, |_, cx| {
+                    cx.open_url("https://github.com/Skit1z/TaskbarLyrics-RS/releases");
                 })),
         );
     col = col.child(hero);
@@ -497,12 +520,15 @@ pub(crate) fn about_page() -> gpui::AnyElement {
         .border_color(rgba(c.card_border << 8 | 0xFF))
         .bg(rgb(c.card_bg));
     meta = meta.child(card_title(
-        "开源与技术",
-        "许可证、源码地址与本项目实际使用的技术栈。",
+        "关于本项目",
+        "TaskbarLyrics RS 的定位、源码与技术实现。",
     ));
 
     let mut left = gpui::div().flex().flex_col().flex_1().gap_3();
-    for (label, value) in [("开源许可证", "MIT License"), ("界面技术", "GPUI 原生渲染")] {
+    for (label, value) in [
+        ("项目", "TaskbarLyrics RS · GPUI 原生重写"),
+        ("目标", "单进程 / 内存 < 120 MB / 逐词卡拉 OK"),
+    ] {
         left = left.child(
             gpui::div()
                 .flex()
@@ -523,7 +549,12 @@ pub(crate) fn about_page() -> gpui::AnyElement {
         );
     }
     let mut right = gpui::div().flex().flex_col().flex_1().gap_3();
-    for (label, value) in [("源代码", "GitHub"), ("主要依赖", "gpui-kit / reqwest / tokio")] {
+    for (label, value) in [
+        ("源代码", "github.com/Skit1z/TaskbarLyrics-RS"),
+        ("主要依赖", "gpui-kit / windows-rs / reqwest / tokio"),
+        ("字体", "思源黑体 SC（SIL OFL）"),
+        ("参考原版", "ANYNC/TaskbarLyrics"),
+    ] {
         right = right.child(
             gpui::div()
                 .flex()
