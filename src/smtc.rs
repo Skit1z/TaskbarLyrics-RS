@@ -29,6 +29,7 @@ pub struct TrackSnapshot {
     pub playing: bool,
     pub position_ms: u64,
     pub duration_ms: Option<u64>,
+    pub source: String,
     pub thumb: Option<IRandomAccessStreamReference>,
     pub observed_at: Instant,
 }
@@ -96,7 +97,20 @@ impl Smtc {
         }
         let session = chosen.or(fallback)?;
         *self.current.lock().unwrap() = Some(session.clone());
-        read_session(&session).await
+        let source = session
+            .SourceAppUserModelId()
+            .map(|h| h.to_string())
+            .unwrap_or_default();
+        read_session(&session, source).await
+    }
+
+    /// 进度条跳转（SMTC 位置以 100ns 为单位）。
+    pub async fn change_position(&self, pos_ms: u64) {
+        let session = self.current.lock().unwrap().clone();
+        let Some(session) = session else { return };
+        if let Ok(op) = session.TryChangePlaybackPositionAsync((pos_ms * 10_000) as i64) {
+            let _ = op.into_future().await;
+        }
     }
 
     pub async fn send_command(&self, cmd: MediaCmd) {
@@ -115,6 +129,7 @@ impl Smtc {
 
 async fn read_session(
     session: &GlobalSystemMediaTransportControlsSession,
+    source: String,
 ) -> Option<TrackSnapshot> {
     let op = session.TryGetMediaPropertiesAsync().ok()?;
     let props = op.into_future().await.ok()?;
@@ -155,6 +170,7 @@ async fn read_session(
         playing,
         position_ms,
         duration_ms,
+        source,
         thumb,
         observed_at: Instant::now(),
     })

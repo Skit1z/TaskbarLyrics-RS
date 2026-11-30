@@ -14,6 +14,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
 anyhow = "1"
 # 封面图解码（版本须与 gpui-pre 的 image 依赖一致 0.25.x，Frame/RgbaImage 类型才互通）
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
+tray-icon = "0.27"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.61", features = [

@@ -9,10 +9,18 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetSystemMetrics, GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId,
-    SetWindowLongPtrW, SetWindowPos, SystemParametersInfoW, GWL_EXSTYLE, HWND_TOPMOST,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, GWL_EXSTYLE, HWND_TOPMOST,
     SM_CYSCREEN, SM_CXSCREEN, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, WS_EX_NOACTIVATE,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WS_EX_NOACTIVATE,
 };
+
+/// 显示/隐藏标题为 `title` 的窗口（托盘"显示/隐藏歌词"）。
+pub fn set_visible(title: &str, visible: bool) {
+    let Some(hwnd) = find_own_window(title) else { return };
+    unsafe {
+        let _ = ShowWindow(hwnd, if visible { SW_SHOW } else { SW_HIDE });
+    }
+}
 
 /// DWMWA_BORDER_COLOR 的特殊值：无边框色（SDK 常量 DWMWA_COLOR_NONE = 0xFFFFFFFE）。
 const DWMWA_COLOR_NONE: u32 = 0xFFFFFFFE;

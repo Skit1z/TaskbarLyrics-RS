@@ -7,7 +7,9 @@ mod icons;
 mod lyrics;
 mod netease;
 mod overlay;
+mod settings;
 mod smtc;
+mod tray;
 mod ui;
 
 use gpui_kit::{
@@ -18,16 +20,19 @@ use gpui_kit::{
 pub const OVERLAY_TITLE: &str = "taskbar-lyrics-rs-overlay-v1";
 pub const PANEL_TITLE: &str = "taskbar-lyrics-rs-panel-v1";
 pub const OVERLAY_WIDTH_PX: i32 = 420;
-pub const PANEL_W_PX: i32 = 300;
-pub const PANEL_H_PX: i32 = 104;
+pub const PANEL_W_PX: i32 = 340;
+pub const PANEL_H_PX: i32 = 116;
 
 fn main() {
     gpui_kit::application()
         .with_assets(icons::PanelAssets::new())
         .run(|cx: &mut App| {
-        // 不调 gpui_kit::init / open_window：它们挂 base::Root + WindowState 插件，
-        // 会往窗口表面刷主题背景色（白色圆角块）。歌词覆盖层是纯定制渲染，
-        // 直接用重导出的裸 gpui open_window；M5 设置窗口再走 kit 组件路线。
+        // init 注册 gpui-component（设置窗口的 Slider 等组件要用）；
+        // 歌词覆盖层走裸 open_window（不挂 Root），不受主题插件白底影响
+        gpui_kit::init(cx);
+        if let Err(e) = tray::init() {
+            eprintln!("tray init failed: {e}");
+        }
 
         let bounds = Bounds::centered(None, size(px(420.0), px(48.0)), cx);
         let options = WindowOptions {
