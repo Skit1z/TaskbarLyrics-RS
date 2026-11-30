@@ -1,6 +1,6 @@
 //! 单实例：对齐原版 `SingleInstanceService`。
 //!
-//! - 锁文件 `%LOCALAPPDATA%\TaskbarLyrics\TaskbarLyrics.lock` 以 Win32
+//! - 锁文件 `%LOCALAPPDATA%\TaskbarLyrics-RS\TaskbarLyrics.lock` 以 Win32
 //!   `CreateFileW(FILE_SHARE_NONE)` 独占；拿到锁的进程才是主实例。
 //! - 主实例起一个阻塞的命名管道服务端（`\\.\pipe\taskbar-lyrics-rs-activation-v1`）。
 //!   第二实例抢锁失败后向管道写 1 字节"激活"请求，然后自行退出。
@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 /// 第二实例的激活请求计数；由管道监听线程写入，UI 心跳循环消费。
 pub static ACTIVATE_REQ: AtomicU8 = AtomicU8::new(0);
 
-const LOCK_DIRECTORY: &str = "TaskbarLyrics";
+const LOCK_DIRECTORY: &str = "TaskbarLyrics-RS";
 const LOCK_FILE: &str = "TaskbarLyrics.lock";
 const PIPE_PATH: &str = r"\\.\pipe\taskbar-lyrics-rs-activation-v1";
 

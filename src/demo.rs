@@ -1,6 +1,8 @@
 //! Original TaskbarLyrics GIFs, decoded sequentially so a demo never retains thousands of frames.
 use std::{io::Cursor, sync::{mpsc::{self, Sender, RecvTimeoutError}, Arc, Mutex}, time::Duration};
 use image::AnimationDecoder;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use gpui_kit::{Context, IntoElement, ParentElement, Render, Styled, StyledImage};
 use gpui_kit::RenderImage;
 
 pub struct DemoPlayer {
@@ -10,12 +12,18 @@ pub struct DemoPlayer {
     expired: Vec<Arc<RenderImage>>,
     active: Option<bool>,
     generation: u64,
+    generation_shared: Arc<AtomicU64>,
+    finished: Arc<AtomicBool>,
 }
 impl DemoPlayer {
     pub fn new() -> Self {
         let (commands, rx) = mpsc::channel();
         let latest = Arc::new(Mutex::new(None));
         let output = latest.clone();
+        let generation_shared = Arc::new(AtomicU64::new(0));
+        let finished = Arc::new(AtomicBool::new(true));
+        let worker_generation = generation_shared.clone();
+        let worker_finished = finished.clone();
         std::thread::spawn(move || {
             let mut pending = None;
             'player: loop {
@@ -37,9 +45,10 @@ impl DemoPlayer {
                         Err(RecvTimeoutError::Disconnected) => return,
                     }
                 }
+                if worker_generation.load(Ordering::Relaxed) == generation { worker_finished.store(true, Ordering::Relaxed); }
             }
         });
-        Self { commands, latest, image: None, expired: Vec::new(), active: None, generation: 0 }
+        Self { commands, latest, image: None, expired: Vec::new(), active: None, generation: 0, generation_shared, finished }
     }
     pub fn set_mode(&mut self, mode: Option<bool>) {
         if self.active == mode { return; }
@@ -48,6 +57,8 @@ impl DemoPlayer {
     }
     pub fn replay(&mut self) {
         self.generation = self.generation.wrapping_add(1);
+        self.generation_shared.store(self.generation, Ordering::Relaxed);
+        self.finished.store(self.active.is_none(), Ordering::Relaxed);
         self.latest.lock().unwrap().take();
         if let Some(old) = self.image.take() { self.expired.push(old); }
         let _ = self.commands.send(self.active.map(|mode| (mode, self.generation)));
@@ -64,6 +75,48 @@ impl DemoPlayer {
                 if let Some(old) = self.image.replace(Arc::new(RenderImage::new(vec![frame]))) { let _ = window.drop_image(old); }
             }
         }
+    }
+}
+
+/// Only this small view redraws during GIF playback; the settings page remains retained.
+pub struct DemoView {
+    player: DemoPlayer,
+    pump: Option<gpui_kit::Task<()>>,
+}
+impl DemoView {
+    pub fn new() -> Self { Self { player: DemoPlayer::new(), pump: None } }
+    pub fn set_mode(&mut self, mode: Option<bool>, cx: &mut Context<Self>) {
+        if self.player.active == mode { return; }
+        self.player.set_mode(mode);
+        self.pump.take();
+        if mode.is_some() { self.start_pump(cx); }
+        cx.notify();
+    }
+    pub fn replay(&mut self, cx: &mut Context<Self>) {
+        self.player.replay();
+        self.start_pump(cx);
+        cx.notify();
+    }
+    fn start_pump(&mut self, cx: &mut Context<Self>) {
+        self.pump = Some(cx.spawn(async move |entity, cx| loop {
+            cx.background_executor().timer(Duration::from_millis(33)).await;
+            let keep_running = entity.update(cx, |view, cx| {
+                if view.player.poll() { cx.notify(); }
+                !view.player.finished.load(Ordering::Relaxed)
+            });
+            if !matches!(keep_running, Ok(true)) { break; }
+        }));
+    }
+}
+impl Render for DemoView {
+    fn render(&mut self, window: &mut gpui_kit::Window, _: &mut Context<Self>) -> impl IntoElement {
+        self.player.present(window);
+        self.player.release_expired(window);
+        let mut view = gpui_kit::div().size_full();
+        if let Some(image) = &self.player.image {
+            view = view.child(gpui_kit::img(image.clone()).size_full().object_fit(gpui_kit::ObjectFit::Contain));
+        }
+        view
     }
 }
 

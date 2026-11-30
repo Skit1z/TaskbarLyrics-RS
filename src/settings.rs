@@ -19,6 +19,7 @@ use crate::ui::{FLOATING_MODE, OVERLAY_WIDTH, SCALE_PERCENT};
 const SIDEBAR_W: f32 = 220.0;
 
 /// 设置窗口当前色板：`tool_window_theme` 驱动（System 跟随 AppsUseLightTheme）。
+#[derive(Clone, Copy)]
 pub(crate) struct ToolColors {
     pub(crate) bg: u32,
     // 注意：gpui 的 rgba() 读取 0xRRGGBBAA，而不是 0xAARRGGBB。
@@ -63,10 +64,15 @@ pub(crate) fn system_uses_light_theme() -> bool {
 }
 
 pub(crate) fn colors() -> ToolColors {
+    thread_local! { static CACHE: std::cell::Cell<Option<(u64, std::time::Instant, ToolColors)>> = const { std::cell::Cell::new(None) }; }
+    let revision = crate::config::revision();
+    if let Some((old, checked, colors)) = CACHE.with(|cache| cache.get()) {
+        if old == revision && checked.elapsed() < std::time::Duration::from_secs(2) { return colors; }
+    }
     let theme = crate::config::peek(|c| c.tool_window_theme.clone());
     let dark = crate::config::resolve_tool_window_theme(&theme, system_uses_light_theme())
         == crate::config::ToolTheme::Dark;
-    if dark {
+    let result = if dark {
         ToolColors {
             bg: 0x18181B,
             sidebar_item_hover: 0xFFFFFF14,
@@ -93,7 +99,9 @@ pub(crate) fn colors() -> ToolColors {
             toggle_on: 0x002B7BD3,
             toggle_off: 0x00B9B9B9,
         }
-    }
+    };
+    CACHE.with(|cache| cache.set(Some((revision, std::time::Instant::now(), result))));
+    result
 }
 
 const PAGES: [&str; 15] = [
@@ -116,7 +124,7 @@ const PAGES: [&str; 15] = [
 
 pub struct SettingsWindow {
     pub(crate) page: usize,
-    pub(crate) demo: crate::demo::DemoPlayer,
+    pub(crate) demo: Entity<crate::demo::DemoView>,
     pub(crate) scroll: gpui::ScrollHandle,
     pub(crate) sidebar_collapsed: bool,
     pub(crate) content_narrow: bool,
@@ -156,6 +164,7 @@ pub(crate) fn sync_component_theme(cx: &mut gpui::App) {
 }
 
 pub fn toggle_window(cx: &mut gpui::App) {
+    let _ = crate::fonts::ensure_weight(cx, crate::fonts::FontWeight::Regular);
     unsafe {
         if let Some(handle) = SETTINGS_HANDLE.take() {
             if handle.update(cx, |_, window, _| window.remove_window()).is_ok() { return; }
@@ -343,6 +352,8 @@ impl SettingsWindow {
                 cx.background_executor()
                     .timer(std::time::Duration::from_secs(2))
                     .await;
+                let needed = this.update(cx, |state, _| matches!(state.page, 1 | 6 | 7 | 8 | 10));
+                if !matches!(needed, Ok(true)) { if needed.is_err() { break; } continue; }
                 if conn.is_none() {
                     conn = crate::smtc::Smtc::connect().await.ok();
                 }
@@ -360,12 +371,8 @@ impl SettingsWindow {
             }
         })
         .detach();
-        cx.spawn(async move |entity, cx| loop {
-            cx.background_executor().timer(std::time::Duration::from_millis(20)).await;
-            if entity.update(cx, |this, cx| { if this.demo.poll() { cx.notify(); } }).is_err() { break; }
-        }).detach();
         Self {
-            demo: crate::demo::DemoPlayer::new(),
+            demo: cx.new(|_| crate::demo::DemoView::new()),
             scroll: gpui::ScrollHandle::new(),
             sidebar_collapsed: false,
             content_narrow: false,
@@ -420,9 +427,9 @@ impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::icons::apply_native_icon("TaskbarLyrics 设置");
         let page = self.page;
-        self.demo.set_mode((page == 3).then(|| crate::config::peek(|c| c.floating_mode)));
-        self.demo.present(window);
-        self.demo.release_expired(window);
+        crate::spectrum::set_settings_demand(page == 13 && window.is_visible());
+        let demo_mode = (page == 3).then(|| crate::config::peek(|c| c.floating_mode));
+        self.demo.update(cx, |demo, cx| demo.set_mode(demo_mode, cx));
         let compact = self.sidebar_collapsed || f32::from(window.viewport_size().width) < 800.0;
         let narrow = f32::from(window.viewport_size().width) < 900.0;
         self.content_narrow = narrow;
@@ -3043,3 +3050,5 @@ pub(crate) fn available_displays() -> Vec<String> {
     }
 }
 
+
+impl Drop for SettingsWindow { fn drop(&mut self) { crate::spectrum::set_settings_demand(false); } }

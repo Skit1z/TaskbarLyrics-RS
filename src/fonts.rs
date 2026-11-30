@@ -115,7 +115,9 @@ pub fn set_family(name: &str) {
     let leaked: &'static str = if chosen == FAMILY {
         FAMILY
     } else {
-        Box::leak(chosen.to_string().into_boxed_str())
+        static INTERNED: OnceLock<std::sync::Mutex<std::collections::HashMap<String, &'static str>>> = OnceLock::new();
+        let mut names = INTERNED.get_or_init(Default::default).lock().unwrap();
+        *names.entry(chosen.to_string()).or_insert_with(|| Box::leak(chosen.to_string().into_boxed_str()))
     };
     *family_state().write().unwrap() = leaked;
 }
@@ -171,11 +173,21 @@ pub fn font_weight() -> FontWeight {
     }
 }
 
+static REGISTERED_FACES: AtomicU8 = AtomicU8::new(0);
+
+pub fn ensure_weight(cx: &gpui_kit::App, weight: FontWeight) -> anyhow::Result<()> {
+    let bold = matches!(weight, FontWeight::Bold | FontWeight::SemiBold);
+    let bit = if bold { 2 } else { 1 };
+    if REGISTERED_FACES.load(Ordering::Relaxed) & bit != 0 { return Ok(()); }
+    let data: &'static [u8] = if bold { include_bytes!("../assets/fonts/SourceHanSansSC-Bold.otf") }
+        else { include_bytes!("../assets/fonts/SourceHanSansSC-Regular.otf") };
+    cx.text_system().add_fonts(vec![Cow::Borrowed(data)])?;
+    REGISTERED_FACES.fetch_or(bit, Ordering::Relaxed);
+    Ok(())
+}
 pub fn register(cx: &gpui_kit::App) -> anyhow::Result<()> {
-    cx.text_system().add_fonts(vec![
-        Cow::Borrowed(include_bytes!("../assets/fonts/SourceHanSansSC-Regular.otf")),
-        Cow::Borrowed(include_bytes!("../assets/fonts/SourceHanSansSC-Bold.otf")),
-    ])
+    let bold = crate::config::peek(|c| matches!(c.font_weight.as_str(), "Bold" | "SemiBold"));
+    ensure_weight(cx, if bold { FontWeight::Bold } else { FontWeight::Regular })
 }
 
 #[cfg(test)]

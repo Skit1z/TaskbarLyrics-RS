@@ -1165,6 +1165,7 @@ fn apply_atomics(cfg: &Config) {
     ui::SCALE_PERCENT.store(cfg.scale_percent, Ordering::SeqCst);
     ui::TRACK_OFFSET_MS.store(cfg.offset_ms, Ordering::SeqCst);
     ui::SPECTRUM_MODE.store(cfg.spectrum_mode.min(3), Ordering::SeqCst);
+    crate::spectrum::wake_capture();
     netease::SEARCH_FALLBACK.store(cfg.search_fallback, Ordering::SeqCst);
 }
 

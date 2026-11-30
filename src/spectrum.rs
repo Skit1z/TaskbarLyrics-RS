@@ -4,7 +4,7 @@
 //! 采集失败 100ms→2s 退避重试，默认输出设备切换后自动重开采集会话。
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use crate::config::SpectrumTuningParams;
@@ -21,13 +21,31 @@ static RAW_BARS: Mutex<Vec<f32>> = Mutex::new(Vec::new());
 static SAMPLE_RATE: Mutex<u32> = Mutex::new(48_000);
 static STARTED: AtomicBool = AtomicBool::new(false);
 /// 暂停时条值回落（main/ui 在播放状态变化时调用 `set_playing`）。
-static PLAYING: AtomicBool = AtomicBool::new(true);
+static PLAYING: AtomicBool = AtomicBool::new(false);
+static DISPLAY_DEMAND: AtomicBool = AtomicBool::new(false);
+static DEBUG_DEMAND: AtomicBool = AtomicBool::new(false);
+static SETTINGS_DEMAND: AtomicBool = AtomicBool::new(false);
+static CAPTURE_THREAD: OnceLock<std::thread::Thread> = OnceLock::new();
+pub fn wake_capture() { if let Some(thread) = CAPTURE_THREAD.get() { thread.unpark(); } }
+pub fn set_display_demand(value: bool) {
+    if DISPLAY_DEMAND.swap(value, Ordering::Relaxed) != value { wake_capture(); }
+}
+pub fn set_settings_demand(value: bool) {
+    if SETTINGS_DEMAND.swap(value, Ordering::Relaxed) != value { wake_capture(); }
+}
+fn capture_needed() -> bool {
+    crate::performance::capture_needed(
+        DEBUG_DEMAND.load(Ordering::Relaxed) || SETTINGS_DEMAND.load(Ordering::Relaxed),
+        DISPLAY_DEMAND.load(Ordering::Relaxed), PLAYING.load(Ordering::Relaxed),
+        crate::ui::LYRICS_VISIBLE.load(Ordering::Relaxed) && !crate::ui::TASKBAR_HIDDEN.load(Ordering::Relaxed))
+}
+
 /// 自适应峰值持有量（原版 _adaptivePeak）。
 static ADAPTIVE_PEAK: Mutex<f64> = Mutex::new(0.06);
 
 /// 播放状态变化：暂停时停止取频谱并让条值平滑回落到 0。
 pub fn set_playing(playing: bool) {
-    PLAYING.store(playing, Ordering::SeqCst);
+    if PLAYING.swap(playing, Ordering::SeqCst) != playing { wake_capture(); }
 }
 
 /// 前端视觉参数（最小条高 px / 条高范围 px / 不透明度）供覆盖层渲染使用。
@@ -48,8 +66,14 @@ pub fn start() {
     std::thread::Builder::new()
         .name("spectrum-capture".into())
         .spawn(|| {
+            let _ = CAPTURE_THREAD.set(std::thread::current());
             let mut backoff = CAPTURE_RETRY_BASE_MS;
             loop {
+                while !capture_needed() {
+                    BARS.lock().unwrap().clear();
+                    RAW_BARS.lock().unwrap().clear();
+                    std::thread::park_timeout(std::time::Duration::from_secs(2));
+                }
                 match run_capture_session() {
                     Ok(()) => backoff = CAPTURE_RETRY_BASE_MS,
                     Err(e) => {
@@ -113,6 +137,9 @@ fn run_capture_session() -> anyhow::Result<()> {
 
     // windows 0.61：CoInitializeEx 返回 HRESULT
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
+    struct ComSession;
+    impl Drop for ComSession { fn drop(&mut self) { unsafe { windows::Win32::System::Com::CoUninitialize() }; } }
+    let _com = ComSession;
 
     unsafe {
         let enumerator: IMMDeviceEnumerator =
@@ -134,14 +161,16 @@ fn run_capture_session() -> anyhow::Result<()> {
         *SAMPLE_RATE.lock().unwrap() = sample_rate;
 
         // 200ms 环回缓冲
-        client.Initialize(
+        let initialized = client.Initialize(
             AUDCLNT_SHAREMODE_SHARED,
             0x0002_0000, // AUDCLNT_STREAMFLAGS_LOOPBACK
             2_000_000,
             0,
             format,
             None,
-        )?;
+        );
+        windows::Win32::System::Com::CoTaskMemFree(Some(format_ptr as *const _));
+        initialized?;
         let capture: IAudioCaptureClient = client.GetService()?;
         client.Start()?;
 
@@ -152,6 +181,7 @@ fn run_capture_session() -> anyhow::Result<()> {
             + std::time::Duration::from_millis(DEFAULT_DEVICE_CHECK_MS);
 
         loop {
+            if !capture_needed() { client.Stop()?; break; }
             // 尽力而为的设备切换检测：默认输出设备变了就结束本会话，外层退避后重开。
             if Instant::now() >= next_device_check {
                 next_device_check = Instant::now()
@@ -171,18 +201,11 @@ fn run_capture_session() -> anyhow::Result<()> {
 
             // windows 0.61：GetNextPacketSize 直接返回 Result<u32>
             if capture.GetNextPacketSize()? == 0 {
-                // 暂停/静音时没有新包也要推进回落动画（不跑 FFT）。
-                let params = tuning();
-                let interval = std::time::Duration::from_millis(
-                    params.update_interval_ms.max(16) as u64,
-                );
-                let window = params.sample_window.max(512) as usize;
-                if last_process.elapsed() >= interval && ring.len() >= window {
-                    process_frame(&ring[ring.len() - window..], sample_rate);
-                    last_process = Instant::now();
-                }
-                std::thread::sleep(std::time::Duration::from_millis(5));
+                // With no new audio samples, do not repeat an FFT over the stale ring buffer.
+                if last_process.elapsed() >= std::time::Duration::from_millis(33) { decay_silence(); last_process = Instant::now(); }
+                std::thread::sleep(std::time::Duration::from_millis(10));
                 continue;
+
             }
             let mut data = std::ptr::null_mut::<u8>();
             let mut frames = [0u32; 1];
@@ -195,7 +218,7 @@ fn run_capture_session() -> anyhow::Result<()> {
                 None,
             )?;
             let n = frames[0] as usize;
-            if n > 0 && is_float {
+            if n > 0 && is_float && flags[0] & 2 == 0 && !data.is_null() {
                 let samples = std::slice::from_raw_parts(data as *const f32, n * channels as usize);
                 frame_buf.clear();
                 // 多声道下混单声道
@@ -216,6 +239,7 @@ fn run_capture_session() -> anyhow::Result<()> {
                     last_process = Instant::now();
                 }
             }
+            if n > 0 && (flags[0] & 2 != 0 || data.is_null()) && last_process.elapsed() >= std::time::Duration::from_millis(33) { decay_silence(); last_process = Instant::now(); }
             capture.ReleaseBuffer(n as u32)?;
         }
     }
@@ -272,25 +296,25 @@ fn fft_inplace(re: &mut [f32], im: &mut [f32]) {
     }
 }
 
-/// FFT 幅度（Hann 窗 + 2/N 缩放，对齐原版 CalculateFftMagnitudes）。
-fn fft_magnitudes(samples: &[f32]) -> Vec<f32> {
-    let n = samples.len();
-    let mut re: Vec<f32> = samples.to_vec();
-    let mut im = vec![0.0f32; n];
-    if n > 1 {
-        for i in 0..n {
-            let w = 0.5 * (1.0 - (2.0 * std::f32::consts::PI * i as f32 / (n - 1) as f32).cos());
-            re[i] *= w;
+#[derive(Default)]
+struct FftWorkspace { re: Vec<f32>, im: Vec<f32>, hann: Vec<f32>, mags: Vec<f32> }
+impl FftWorkspace {
+    fn calculate(&mut self, samples: &[f32]) -> &[f32] {
+        let n = samples.len();
+        if self.hann.len() != n {
+            self.hann = (0..n).map(|i| if n > 1 { 0.5 * (1.0 - (2.0 * std::f32::consts::PI * i as f32 / (n-1) as f32).cos()) } else { 1.0 }).collect();
+            self.re.resize(n, 0.0); self.im.resize(n, 0.0); self.mags.resize(n/2+1, 0.0);
         }
+        for ((target, sample), weight) in self.re.iter_mut().zip(samples).zip(&self.hann) { *target = sample * weight; }
+        self.im.fill(0.0);
+        fft_inplace(&mut self.re, &mut self.im);
+        let scale = 2.0 / n.max(1) as f32;
+        self.mags[0] = 0.0;
+        for (i, mag) in self.mags.iter_mut().enumerate().skip(1) { *mag = (self.re[i]*self.re[i]+self.im[i]*self.im[i]).sqrt()*scale; }
+        &self.mags
     }
-    fft_inplace(&mut re, &mut im);
-    let scale = 2.0 / n.max(1) as f32;
-    let mut mags = vec![0.0f32; n / 2 + 1];
-    for (i, mag) in mags.iter_mut().enumerate().skip(1) {
-        *mag = (re[i] * re[i] + im[i] * im[i]).sqrt() * scale;
-    }
-    mags
 }
+thread_local! { static FFT_WORKSPACE: std::cell::RefCell<FftWorkspace> = std::cell::RefCell::new(FftWorkspace::default()); }
 
 /// 几何频带边界（含频率分布偏置 exponent = 2^bias，对齐原版 CalculateBars）。
 fn band_edges(count: usize, min_f: f64, max_f: f64, bias: f64) -> Vec<(f64, f64)> {
@@ -378,12 +402,22 @@ fn smooth_bars(current: &mut Vec<f32>, target: &[f32], rise: f64, fall: f64) {
 }
 
 /// 一帧 FFT → 后端归一化 → 前端 attack-release → 发布。
+fn decay_silence() {
+    let t = tuning();
+    let count = t.bar_count.clamp(8,32) as usize;
+    let zero = [0.0; 32];
+    let mut raw = RAW_BARS.lock().unwrap(); raw.resize(count,0.0); raw.fill(0.0); drop(raw);
+    let mut bars = BARS.lock().unwrap();
+    smooth_bars(&mut bars, &zero[..count], t.frontend_rise, t.frontend_fall);
+    for value in bars.iter_mut() { if *value < 0.001 { *value = 0.0; } }
+}
+
 fn process_frame(samples: &[f32], sample_rate: u32) {
     let t = tuning();
     let count = t.bar_count.clamp(8, 32) as usize;
     let mut adaptive = *ADAPTIVE_PEAK.lock().unwrap();
 
-    if !PLAYING.load(Ordering::SeqCst) {
+    if !PLAYING.load(Ordering::SeqCst) && !DEBUG_DEMAND.load(Ordering::Relaxed) && !SETTINGS_DEMAND.load(Ordering::Relaxed) {
         // 暂停回落：清零原始值，条值按前端 fall 平滑归零，不跑 FFT。
         adaptive = t.peak_initial.max(t.peak_floor);
         let zeros = vec![0.0f32; count];
@@ -395,8 +429,7 @@ fn process_frame(samples: &[f32], sample_rate: u32) {
         return;
     }
 
-    let mags = fft_magnitudes(samples);
-    let backend = backend_bars(&mags, sample_rate, &t, &mut adaptive);
+    let backend = FFT_WORKSPACE.with(|workspace| backend_bars(workspace.borrow_mut().calculate(samples), sample_rate, &t, &mut adaptive));
     *ADAPTIVE_PEAK.lock().unwrap() = adaptive;
     *RAW_BARS.lock().unwrap() = backend.clone();
     let mut bars = BARS.lock().unwrap();
@@ -406,6 +439,19 @@ fn process_frame(samples: &[f32], sample_rate: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fft_workspace_reuses_buffers_and_resolves_the_known_sine_bin() {
+        let input: Vec<f32> = (0..512).map(|i| (2.0*std::f32::consts::PI*16.0*i as f32/512.0).sin()).collect();
+        let mut workspace = FftWorkspace::default();
+        let spectrum = workspace.calculate(&input);
+        let peak = spectrum.iter().enumerate().max_by(|a,b| a.1.total_cmp(b.1)).unwrap().0;
+        assert_eq!(peak,16);
+        assert!((spectrum[16]-0.5).abs() < 0.01);
+        let buffers = (workspace.re.as_ptr(), workspace.im.as_ptr(), workspace.hann.as_ptr(), workspace.mags.as_ptr());
+        workspace.calculate(&input);
+        assert_eq!(buffers, (workspace.re.as_ptr(), workspace.im.as_ptr(), workspace.hann.as_ptr(), workspace.mags.as_ptr()));
+    }
 
     #[test]
     fn fft_of_sine_peaks_at_right_bin() {
@@ -495,10 +541,16 @@ struct SpectrumDebug {
     sliders: Vec<(SpectrumParam, Entity<SliderState>)>,
 }
 
+impl Drop for SpectrumDebug {
+    fn drop(&mut self) { DEBUG_DEMAND.store(false, Ordering::Relaxed); wake_capture(); }
+}
+
 static mut DEBUG_HANDLE: Option<gpui::AnyWindowHandle> = None;
 
 impl SpectrumDebug {
     fn new(window: &mut gpui::Window, cx: &mut Context<Self>) -> Self {
+        DEBUG_DEMAND.store(true, Ordering::Relaxed);
+        wake_capture();
         let cfg = crate::config::peek(|c| c.clone());
         let mut sliders = Vec::new();
         for param in crate::config::SPECTRUM_PARAMS {

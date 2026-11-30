@@ -134,6 +134,7 @@ pub struct LyricOverlay {
     lyrics: Option<Arc<Lyrics>>,
     cover: Option<Arc<gpui::RenderImage>>,
     previous_cover: Option<Arc<gpui::RenderImage>>,
+    retired_covers: Vec<Arc<gpui::RenderImage>>,
     cover_changed: Option<Instant>,
     lyrics_key: String,
     cover_key: String,
@@ -149,6 +150,9 @@ pub struct LyricOverlay {
     tick: u32,
     overlay_pinned: bool,
     placement: Option<Placement>,
+    placement_revision: u64,
+    placement_target_gen: u64,
+    frame_pending: bool,
     config_revision: u64,
     /// 任务栏/显示器变化代数；变化时强制重新定位。
     taskbar_gen: u64,
@@ -315,6 +319,7 @@ impl LyricOverlay {
             lyrics: None,
             cover: None,
             previous_cover: None,
+            retired_covers: Vec::new(),
             cover_changed: None,
             lyrics_key: String::new(),
             cover_key: String::new(),
@@ -328,6 +333,9 @@ impl LyricOverlay {
             tick: 0,
             overlay_pinned: false,
             placement: None,
+            placement_revision: 0,
+            placement_target_gen: 0,
+            frame_pending: false,
             config_revision: config::revision(),
             taskbar_gen: overlay::taskbar_generation(),
             cover_hovered: false,
@@ -338,8 +346,7 @@ impl LyricOverlay {
             cover_icon: Motion::new(0.92),
             panel_open: false,
             device_scale: 1.0,
-            floating_material: crate::material::Material::new(system_uses_light_theme(), true, 1.0)
-                .map_err(|error| eprintln!("floating material: {error}")).ok(),
+            floating_material: None,
             overlay_shown: false,
             light_ui: system_uses_light_theme(),
             presentation: Presentation::default(),
@@ -353,7 +360,6 @@ impl LyricOverlay {
         // Commands and geometry must never wait for SMTC or lyric network I/O.
         overlay::start_taskbar_observer();
         self.sync_visibility(cx);
-        self.prepare_panel(cx);
         cx.spawn(async move |this, cx| {
             let mut previous = Instant::now();
             loop {
@@ -535,6 +541,15 @@ impl LyricOverlay {
         .detach();
     }
 
+    fn schedule_frame(&mut self, delay: Duration, cx: &mut Context<Self>) {
+        if self.frame_pending { return; }
+        self.frame_pending = true;
+        cx.spawn(async move |entity, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = entity.update(cx, |view, cx| { view.frame_pending = false; view.notify_visible(cx); });
+        }).detach();
+    }
+
     fn notify_visible(&self, cx: &mut Context<Self>) {
         if self.overlay_shown { cx.notify(); }
     }
@@ -553,6 +568,7 @@ impl LyricOverlay {
                 overlay::set_visible(crate::OVERLAY_TITLE, true);
                 cx.notify(); // Restart frame demand after restoring the taskbar.
             } else {
+                crate::spectrum::set_display_demand(false);
                 overlay::set_visible(crate::OVERLAY_TITLE, false);
                 if let Some(material) = &self.floating_material { material.hide(); }
                 self.close_panel(cx);
@@ -714,14 +730,17 @@ impl LyricOverlay {
             }
             self.notify_visible(cx);
         }
-        if self.tick % 40 == 0 { self.light_ui = system_uses_light_theme(); }
+        if self.tick % 40 == 0 { self.light_ui = system_uses_light_theme(); crate::performance::trace_frames(self.track.as_ref().is_some_and(|t| t.playing), self.panel_open, self.fetching); }
     }
 
     fn position_overlay(&mut self) {
         if !self.overlay_shown || self.drag.is_some() { return; }
+        let revision = config::revision();
+        let target_gen = overlay::taskbar_target_generation();
+        if self.overlay_pinned && self.placement.is_some() && self.placement_revision == revision && self.placement_target_gen == target_gen { return; }
         // 多显示器：选目标任务栏（主/副）；geometry 失败时退回旧接口。
-        let info = overlay::taskbar_rect_ex();
-        let fallback = overlay::taskbar_rect();
+        let info = overlay::taskbar_target_info().or_else(overlay::taskbar_rect_ex);
+        let fallback = if info.is_none() { overlay::taskbar_rect() } else { None };
         let rect = match info {
             Some(i) => i.rect,
             None => match fallback { Some(r) => r, None => return },
@@ -753,7 +772,7 @@ impl LyricOverlay {
                 if let Some(material) = &self.floating_material { material.hide(); }
             }
             self.overlay_pinned = overlay::place_lyrics(desired.x, desired.y, desired.width, desired.height, desired.floating);
-            if self.overlay_pinned { self.placement = Some(desired); }
+            if self.overlay_pinned { self.placement = Some(desired); self.placement_revision = revision; self.placement_target_gen = target_gen; }
         }
     }
 
@@ -763,6 +782,13 @@ impl LyricOverlay {
         snapshot: Option<smtc::TrackSnapshot>,
         cx: &mut Context<Self>,
     ) -> Option<TickAction> {
+        if snapshot.is_none() && self.track.is_none() { return None; }
+        let visual_changed = match (&self.track, &snapshot) {
+            (Some(old), Some(new)) => old.key() != new.key() || old.playing != new.playing
+                || old.duration_ms != new.duration_ms || old.source != new.source
+                || (!new.playing && old.position_ms != new.position_ms),
+            _ => true,
+        };
         // ===== 快照吸收 =====
         match snapshot {
             Some(track) => {
@@ -787,9 +813,10 @@ impl LyricOverlay {
                 if song_changed {
                     self.lyrics = None;
                     self.pure_music = false;
+                    if let Some(old) = self.previous_cover.take() { self.retired_covers.push(old); }
                     self.previous_cover = if self.track.as_ref().is_some_and(|t| t.thumb.is_some()) {
                         self.cover.take()
-                    } else { self.cover = None; None };
+                    } else { if let Some(old) = self.cover.take() { self.retired_covers.push(old); } None };
                     self.cover_changed = None;
                     self.cover_key.clear();
                     self.lyrics_key = key.clone();
@@ -851,8 +878,8 @@ impl LyricOverlay {
                 }
                 self.track = None;
                 self.lyrics = None;
-                self.cover = None;
-                self.previous_cover = None;
+                if let Some(old) = self.cover.take() { self.retired_covers.push(old); }
+                if let Some(old) = self.previous_cover.take() { self.retired_covers.push(old); }
                 self.cover_changed = None;
                 self.pure_music = false;
                 self.lyrics_key.clear();
@@ -874,7 +901,7 @@ impl LyricOverlay {
             }
         }
 
-        self.notify_visible(cx);
+        if visual_changed { self.notify_visible(cx); }
         None
     }
 
@@ -1021,6 +1048,7 @@ impl LyricOverlay {
 
 impl Render for LyricOverlay {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::performance::record_frame();
         self.device_scale = window.scale_factor();
         let floating = FLOATING_MODE.load(Ordering::SeqCst);
         let locked = floating && config::peek(|c| c.floating_locked);
@@ -1029,8 +1057,12 @@ impl Render for LyricOverlay {
         if !LYRICS_VISIBLE.load(Ordering::SeqCst) || TASKBAR_HIDDEN.load(Ordering::SeqCst) {
             return gpui::div().into_any_element();
         }
+        let needs_floating_material = floating && (floating_controls || config::peek(|c| c.show_floating_background));
+        if needs_floating_material && self.floating_material.is_none() {
+            self.floating_material = crate::material::Material::new(self.light_ui, true, window.scale_factor()).ok();
+        } else if !needs_floating_material { self.floating_material.take(); }
         if let Some(material) = &self.floating_material {
-            if floating && (floating_controls || config::peek(|c| c.show_floating_background)) {
+            if needs_floating_material {
                 if let Some(owner) = overlay::own_window(crate::OVERLAY_TITLE) {
                     let _ = material.configure(self.light_ui, true);
                     let _ = material.update(owner, 1.0, window.scale_factor());
@@ -1048,6 +1080,7 @@ impl Render for LyricOverlay {
             "SemiBold" => FontWeight::SemiBold,
             _ => FontWeight::Bold,
         };
+        let _ = crate::fonts::ensure_weight(cx, weight);
         Colors::set_font_weight(weight);
         let mut pal = palette(self.light_ui);
         if color_mode.eq_ignore_ascii_case("Custom") {
@@ -1078,9 +1111,10 @@ impl Render for LyricOverlay {
         }).unwrap_or(if self.previous_cover.is_some() { 0.0 } else { 1.0 });
         let cover_progress = if cx.reduce_motion() { 1.0 } else { cover_progress };
         if cover_progress >= 1.0 {
-            self.previous_cover = None;
+            if let Some(old) = self.previous_cover.take() { self.retired_covers.push(old); }
             self.cover_changed = None;
         }
+        for image in self.retired_covers.drain(..) { let _ = window.drop_image(image); }
         let highlighted = self.cover_hovered || self.panel_open || (locked && crate::floating_lock::hovered());
         self.cover_mask.target(if highlighted { 1.0 } else { 0.0 },
             if highlighted { 200 } else { 180 }, Easing::Linear, now, cx.reduce_motion());
@@ -1107,6 +1141,7 @@ impl Render for LyricOverlay {
             .cursor_pointer()
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                 this.cover_hovered = *hovered;
+                if *hovered && !FLOATING_MODE.load(Ordering::SeqCst) && config::peek(|c| c.enable_control_panel) { this.prepare_panel(cx); }
                 if *hovered && !FLOATING_MODE.load(Ordering::SeqCst)
                     && config::peek(|c| c.control_panel_trigger_cover && c.control_panel_trigger_method == "Hover")
                     && !this.panel_open { this.toggle_panel(cx); }
@@ -1197,15 +1232,12 @@ impl Render for LyricOverlay {
                 _ => String::new(),
             });
         }
+        let scanning = frame.scan;
+        let next_line_ms = frame.next_start.map(|next| next.saturating_sub(frame.position_ms));
         let now = std::time::Instant::now();
         self.presentation.update(frame, now);
-        if (track.as_ref().is_some_and(|t| t.playing) || self.presentation.animating(now)
-            || self.cover_mask.active(now) || self.cover_icon.active(now) || self.cover_changed.is_some())
-            && LYRICS_VISIBLE.load(Ordering::SeqCst)
-            && !TASKBAR_HIDDEN.load(Ordering::SeqCst)
-        {
-            window.request_animation_frame();
-        }
+        let moving = self.presentation.animating(now) || self.cover_mask.active(now)
+            || self.cover_icon.active(now) || self.cover_changed.is_some();
         // 频谱背景层（画在文字下层——gpui 后画的子元素在上，故先放频谱）
         let mut lyrics_col = gpui::div()
             .id("overlay-lyrics")
@@ -1229,6 +1261,16 @@ impl Render for LyricOverlay {
             }
             _ => false,
         }};
+        crate::spectrum::set_display_demand(spectrum_on && self.overlay_shown);
+        let playing = track.as_ref().is_some_and(|t| t.playing);
+        let cadence = if spectrum_on && playing && !moving && !scanning { Some(Duration::from_millis(33)) }
+            else if !moving && !scanning && playing && !floating_controls {
+                // Timed LRC needs a frame at the next line, metadata needs none.
+                next_line_ms.map(|ms| Duration::from_millis(ms.clamp(1, 1000)))
+            } else { crate::performance::lyric_frame_interval(moving, scanning, playing) };
+        if LYRICS_VISIBLE.load(Ordering::SeqCst) && !TASKBAR_HIDDEN.load(Ordering::SeqCst) {
+            if let Some(interval) = cadence { self.schedule_frame(interval, cx); }
+        }
         if spectrum_on {
             let bars = crate::spectrum::bars();
             if !bars.is_empty() {
@@ -1518,6 +1560,7 @@ impl ControlPanel {
     }
 
     fn new(state: Arc<Mutex<PanelShared>>, cx: &mut Context<Self>) -> Self {
+        let _ = crate::fonts::ensure_weight(cx, FontWeight::Regular);
         // 面板重绘：进度条 100ms 一帧足够平滑
         cx.spawn(async move |this, cx| {
             loop {
