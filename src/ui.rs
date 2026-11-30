@@ -561,7 +561,7 @@ impl LyricOverlay {
         }
         if show {
             // SmartTopmost：浮窗通常置顶，真实全屏应用时降级为 NOTOPMOST。
-            overlay::apply_topmost_policy(crate::OVERLAY_TITLE, overlay::fullscreen_app_active(), false);
+            overlay::apply_topmost_policy(crate::OVERLAY_TITLE, !config::peek(|c| c.force_always_on_top) && overlay::fullscreen_app_active(), false);
         }
     }
 
@@ -728,6 +728,7 @@ impl LyricOverlay {
         };
         let mut desired = config::peek(|c| Placement::from_config(c, rect));
         let expanded = config::peek(|c| self.floating_expanded && !c.floating_locked && c.enable_floating_control_panel);
+        if desired.floating { desired.height = (desired.height as f32 * self.device_scale).round() as i32; }
         if desired.floating && expanded {
             desired.height += (SCALE_PERCENT.load(Ordering::SeqCst) as f32 * self.device_scale).round() as i32;
         }

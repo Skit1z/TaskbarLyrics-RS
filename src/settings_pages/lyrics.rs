@@ -13,7 +13,7 @@ use gpui_kit::{
 
 use crate::settings::{card_title, colors, SettingsWindow};
 
-// ===== 页内 UI 状态（config 暂无 lyricsFallback 字段，规则只在设置窗口内保留） =====
+// ===== 显示规则写入 config.lyric_policy；仅编辑器展开状态留在页面内 =====
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PrimaryMode {

@@ -155,8 +155,7 @@ pub(crate) fn sync_component_theme(cx: &mut gpui::App) {
 pub fn toggle_window(cx: &mut gpui::App) {
     unsafe {
         if let Some(handle) = SETTINGS_HANDLE.take() {
-            let _ = handle.update(cx, |_, window, _| window.remove_window());
-            return;
+            if handle.update(cx, |_, window, _| window.remove_window()).is_ok() { return; }
         }
     }
     let opts = gpui::WindowOptions {
@@ -292,10 +291,12 @@ impl SettingsWindow {
                 let app: &gpui::App = cx;
                 let text = input.read(app).value().to_string();
                 if let Some(normalized) = crate::config::normalize_hex_color(&text) {
-                    crate::config::with(false, |c| {
-                        c.foreground_color_mode = "Custom".into();
-                        c.foreground_color = normalized;
-                    });
+                    if crate::config::peek(|c| c.foreground_color != normalized) {
+                        crate::config::with(false, |c| {
+                            c.foreground_color_mode = "Custom".into();
+                            c.foreground_color = normalized;
+                        });
+                    }
                 }
                 cx.notify();
             }
