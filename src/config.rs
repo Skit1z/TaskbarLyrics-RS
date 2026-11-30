@@ -129,6 +129,16 @@ pub struct SpectrumTuningParams {
 pub struct Config {
     #[serde(default)]
     pub floating_mode: bool,
+    #[serde(default)]
+    pub floating_locked: bool,
+    #[serde(default)]
+    pub hide_when_idle: bool,
+    /// Explicit display rules; None imports the legacy spectrum_mode setting.
+    #[serde(default)]
+    pub lyric_policy: Option<LyricPolicy>,
+    #[serde(default)]
+    pub appearance: Appearance,
+
     #[serde(default = "default_true")]
     pub lyrics_visible: bool,
     #[serde(default = "default_true")]
@@ -393,10 +403,54 @@ fn default_hotkey_bindings() -> BTreeMap<String, String> {
         .collect()
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LyricPolicy {
+    pub primary: u8, // 0 lyrics, 1 spectrum, 2 text
+    pub searching: u8, // 0 fixed text, 1 spectrum, 2 metadata, 3 hidden
+    pub instrumental: u8,
+    pub not_found: u8,
+}
+
+impl LyricPolicy {
+    /// None means a synced lyric line; Some is a fallback rule.
+    pub fn resolve(self, searching: bool, instrumental: bool, has_lyrics: bool) -> Option<u8> {
+        match self.primary {
+            1 => Some(1), 2 => Some(2),
+            _ if searching => Some(self.searching),
+            _ if instrumental => Some(self.instrumental),
+            _ if !has_lyrics => Some(self.not_found),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Appearance {
+    pub x_anchor: i32,
+    pub y_anchor: i32,
+    pub blur: i32,
+    pub brightness: i32,
+    pub opacity: i32,
+    pub alignment: String,
+    pub cover_position: String,
+    pub text_shadow: bool,
+}
+impl Default for Appearance {
+    fn default() -> Self {
+        Self { x_anchor: 0, y_anchor: 50, blur: 24, brightness: 20, opacity: 65,
+            alignment: "Left".into(), cover_position: "Left".into(), text_shadow: true }
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
             floating_mode: false,
+            floating_locked: false,
+            hide_when_idle: false,
+            lyric_policy: None,
+            appearance: Appearance::default(),
             lyrics_visible: true,
             show_translation: true,
             word_scan: true,
@@ -1124,7 +1178,11 @@ pub fn peek<R>(f: impl FnOnce(&Config) -> R) -> R {
 /// （改运行开关的场景用 true，纯数据如匹配记忆用 false）。
 pub fn with<R>(sync_atomics: bool, f: impl FnOnce(&mut Config) -> R) -> R {
     let mut cfg = slot().lock().unwrap();
+    let old_mode = cfg.spectrum_mode;
+    let old_policy = cfg.lyric_policy;
     let r = f(&mut cfg);
+    // A legacy tray command explicitly changes the mode; allow it to replace the page policy.
+    if cfg.spectrum_mode != old_mode && cfg.lyric_policy == old_policy { cfg.lyric_policy = None; }
     save(&cfg);
     if sync_atomics {
         apply_atomics(&cfg);
@@ -1146,6 +1204,25 @@ fn save(cfg: &Config) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_rules_round_trip_and_resolve_independently() {
+        let mut cfg = Config::default();
+        cfg.lyric_policy = Some(LyricPolicy { primary: 0, searching: 0, instrumental: 2, not_found: 1 });
+        cfg.hide_when_idle = true; cfg.floating_locked = true;
+        cfg.appearance.alignment = "Right".into();
+        let loaded: Config = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert!(loaded.hide_when_idle && loaded.floating_locked);
+        assert_eq!(loaded.appearance.alignment, "Right");
+        let p = loaded.lyric_policy.unwrap();
+        assert_eq!(p.resolve(true, false, false), Some(0));
+        assert_eq!(p.resolve(false, true, true), Some(2));
+        assert_eq!(p.resolve(false, false, false), Some(1));
+        assert_eq!(p.resolve(false, false, true), None);
+        assert_eq!(LyricPolicy { primary: 2, ..p }.resolve(false, false, true), Some(2));
+        let legacy: Config = serde_json::from_str(r#"{"spectrum_mode":2}"#).unwrap();
+        assert!(legacy.lyric_policy.is_none());
+    }
 
     #[test]
     fn defaults_match_original() {

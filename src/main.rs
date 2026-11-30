@@ -6,6 +6,7 @@
 mod config;
 mod config_migration;
 mod fonts;
+mod floating_lock;
 mod hotkeys;
 mod icons;
 mod lyrics;
@@ -113,6 +114,22 @@ fn main() {
         // 原子量的初值来自 %APPDATA%\taskbar-lyrics-rs\config.json
         config_migration::migrate();
         config::load();
+        // Standalone, isolated UI preview for visual regression checks.
+        if std::env::args().any(|a| a == "--preview-settings") {
+            settings::toggle_window(cx);
+            return;
+        }
+        if std::env::args().any(|a| a == "--preview-floating") {
+            config::with(true, |c| { c.floating_mode = true; c.floating_pos = Some((300, 300)); c.single_line = true; c.hide_when_idle = false; });
+            let opts = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds { origin: point(px(300.0), px(300.0)), size: size(px(420.0), px(44.0)) })),
+                titlebar: Some(TitlebarOptions { title: Some(OVERLAY_TITLE.into()), appears_transparent: true, ..Default::default() }),
+                kind: WindowKind::PopUp, focus: false, is_movable: false, is_resizable: false,
+                window_background: WindowBackgroundAppearance::Transparent, ..Default::default()
+            };
+            let _ = cx.open_window(opts, |_, cx| cx.new(ui::LyricOverlay::floating_preview));
+            return;
+        }
         // 频谱采集线程（渲染按 SPECTRUM_MODE 门控；空条值自然隐藏）
         spectrum::start();
         if std::env::args().any(|arg| arg == "--preview-panel") {
@@ -204,7 +221,9 @@ fn main() {
 fn diagnostic_invocation() -> bool {
     std::env::args().skip(1).any(|arg| {
         matches!(arg.as_str(),
-            "--check-taskbar"
+            "--preview-floating"
+            | "--preview-settings"
+            | "--check-taskbar"
             | "--preview-panel"
             | "--preview-lyrics"
             | "--fullscreen"

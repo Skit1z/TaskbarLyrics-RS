@@ -130,7 +130,10 @@ pub fn family() -> &'static str {
 /// shaped with the bundled Bold face).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FontWeight {
+    Light,
     Regular,
+    Medium,
+    SemiBold,
     #[default]
     Bold,
 }
@@ -138,13 +141,16 @@ pub enum FontWeight {
 impl FontWeight {
     pub fn gpui_weight(self) -> gpui_kit::FontWeight {
         match self {
+            Self::Light => gpui_kit::FontWeight::LIGHT,
             Self::Regular => gpui_kit::FontWeight::NORMAL,
+            Self::Medium => gpui_kit::FontWeight::MEDIUM,
+            Self::SemiBold => gpui_kit::FontWeight::SEMIBOLD,
             Self::Bold => gpui_kit::FontWeight::BOLD,
         }
     }
 
     fn code(self) -> u8 {
-        match self { Self::Regular => 0, Self::Bold => 1 }
+        match self { Self::Regular => 0, Self::Bold => 1, Self::Light => 2, Self::Medium => 3, Self::SemiBold => 4 }
     }
 }
 
@@ -159,10 +165,9 @@ pub fn set_font_weight(weight: FontWeight) {
 }
 
 pub fn font_weight() -> FontWeight {
-    if WEIGHT.load(Ordering::Relaxed) == FontWeight::Regular.code() {
-        FontWeight::Regular
-    } else {
-        FontWeight::Bold
+    match WEIGHT.load(Ordering::Relaxed) {
+        0 => FontWeight::Regular, 2 => FontWeight::Light, 3 => FontWeight::Medium,
+        4 => FontWeight::SemiBold, _ => FontWeight::Bold,
     }
 }
 

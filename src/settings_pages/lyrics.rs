@@ -157,12 +157,18 @@ fn spectrum_mode_for(s: &UiState) -> u8 {
 
 /// 读取并与托盘改动同步的页内状态。
 fn sync_ui_state() -> UiState {
-    let runtime = crate::ui::SPECTRUM_MODE.load(Ordering::SeqCst);
+    let (runtime, policy, hide) = crate::config::peek(|c| (c.spectrum_mode, c.lyric_policy, c.hide_when_idle));
     let mut guard = UI_STATE.lock().unwrap();
-    if guard.last_mode != Some(runtime) {
-        let hide_when_idle = guard.hide_when_idle;
-        *guard = state_from_mode(runtime, hide_when_idle);
+    if let Some(p) = policy {
+        guard.primary = match p.primary { 1 => PrimaryMode::Spectrum, 2 => PrimaryMode::Text, _ => PrimaryMode::Lyrics };
+        for (slot, value) in [(Slot::Searching, p.searching), (Slot::Instrumental, p.instrumental), (Slot::NotFound, p.not_found)] {
+            slot.get_mut(&mut guard).kind = match value { 1 => FallbackKind::Spectrum, 2 => FallbackKind::Metadata, 3 => FallbackKind::Hidden, _ => FallbackKind::TextOnly };
+        }
+    } else if guard.last_mode != Some(runtime) {
+        *guard = state_from_mode(runtime, hide);
     }
+    guard.hide_when_idle = hide;
+
     *guard
 }
 
@@ -176,7 +182,16 @@ fn apply_ui_state(mutate: impl FnOnce(&mut UiState)) {
         mode
     };
     crate::ui::SPECTRUM_MODE.store(mode, Ordering::SeqCst);
-    crate::config::with(true, |c| c.spectrum_mode = mode);
+    let state = *UI_STATE.lock().unwrap();
+    let code = |k| match k { FallbackKind::TextOnly => 0, FallbackKind::Spectrum => 1, FallbackKind::Metadata => 2, FallbackKind::Hidden => 3 };
+    crate::config::with(true, |c| {
+        c.spectrum_mode = mode;
+        c.hide_when_idle = state.hide_when_idle;
+        c.lyric_policy = Some(crate::config::LyricPolicy {
+            primary: match state.primary { PrimaryMode::Lyrics => 0, PrimaryMode::Spectrum => 1, PrimaryMode::Text => 2 },
+            searching: code(state.searching.kind), instrumental: code(state.instrumental.kind), not_found: code(state.not_found.kind),
+        });
+    });
 }
 
 // ===== 公共视觉控件 =====
@@ -250,6 +265,7 @@ fn mode_card(
         .items_center()
         .gap_2()
         .flex_1()
+        .min_w_0()
         .p_3()
         .rounded(px(8.0))
         .border_1()
@@ -389,14 +405,16 @@ fn switch_row(
 }
 
 /// 预览缩略：TL 封面占位 + 示例文字，或 24 根静态频谱柱的简化版。
-fn preview_thumb(kind: FallbackKind) -> gpui::AnyElement {
+fn preview_thumb(kind: FallbackKind, narrow: bool) -> gpui::AnyElement {
     let mut thumb = gpui::div()
         .flex()
         .flex_row()
         .items_center()
         .gap_1()
         .h(px(28.0))
-        .w(px(126.0))
+        .when(narrow, |d| d.w_full())
+        .when(!narrow, |d| d.flex_1())
+        .min_w_0()
         .px_2()
         .rounded(px(4.0))
         .border_1()
@@ -457,6 +475,7 @@ fn fallback_row(
     cx: &mut Context<SettingsWindow>,
     slot: Slot,
     state: UiState,
+    narrow: bool,
 ) -> gpui::AnyElement {
     let rule = *slot.get(&state);
     let mut row = gpui::div()
@@ -470,12 +489,12 @@ fn fallback_row(
 
     let mut summary = gpui::div()
         .flex()
-        .flex_row()
-        .items_center()
+        .when(narrow, |d| d.flex_col().items_start())
+        .when(!narrow, |d| d.flex_row().items_center())
         .justify_between()
         .gap_2()
         .child(gpui::div().text_size(px(12.5)).child(slot.title()))
-        .child(preview_thumb(rule.kind));
+        .child(preview_thumb(rule.kind, narrow));
 
     if matches!(slot, Slot::Searching) {
         summary = summary.child(
@@ -563,7 +582,7 @@ fn fallback_row(
 
 // ===== 歌词页 =====
 
-pub(crate) fn lyrics_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
+pub(crate) fn lyrics_page(narrow: bool, cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
     let state = sync_ui_state();
     let translation = crate::ui::SHOW_TRANSLATION.load(Ordering::SeqCst);
     let word_scan = crate::ui::WORD_SCAN_ON.load(Ordering::SeqCst);
@@ -599,7 +618,8 @@ pub(crate) fn lyrics_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement 
             .child(
                 gpui::div()
                     .flex()
-                    .flex_row()
+                    .when(narrow, |d| d.flex_col())
+                    .when(!narrow, |d| d.flex_row())
                     .gap_2()
                     .child(mode_card(
                         cx,
@@ -651,9 +671,9 @@ pub(crate) fn lyrics_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement 
                         .child("检索中、纯音乐或未找到歌词时的替代内容"),
                 ),
         )
-        .child(fallback_row(cx, Slot::Searching, state))
-        .child(fallback_row(cx, Slot::Instrumental, state))
-        .child(fallback_row(cx, Slot::NotFound, state));
+        .child(fallback_row(cx, Slot::Searching, state, narrow))
+        .child(fallback_row(cx, Slot::Instrumental, state, narrow))
+        .child(fallback_row(cx, Slot::NotFound, state, narrow));
     col = col.child(fallback_card);
 
     // 卡片：歌词行为
@@ -695,13 +715,12 @@ pub(crate) fn lyrics_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement 
             crate::config::with(true, |c| c.word_scan = now);
         },
     ));
-    col = col.child(behavior);
+
 
     // 卡片：系统音频访问（本移植版无系统权限 API，按频谱模式显示状态）
     let spectrum_on = state.primary != PrimaryMode::Text
         && crate::config::peek(|c| c.spectrum_mode) > 0;
-    col = col.child(
-        gpui::div()
+    let audio = gpui::div()
             .flex()
             .flex_col()
             .gap_2()
@@ -746,8 +765,11 @@ pub(crate) fn lyrics_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement 
                                 "未使用频谱"
                             }),
                     ),
-            ),
-    );
+            );
+    col = col.child(gpui::div().flex().gap_3()
+        .when(narrow, |d| d.flex_col()).when(!narrow, |d| d.flex_row())
+        .child(gpui::div().flex_1().min_w_0().child(behavior))
+        .child(gpui::div().flex_1().min_w_0().child(audio)));
 
     // 卡片：窗口显示
     let mut window_card = gpui::div()
@@ -776,8 +798,7 @@ pub(crate) fn lyrics_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement 
         "未检测到播放媒体时隐藏歌词区域；暂停播放不会隐藏",
         state.hide_when_idle,
         || {
-            let mut guard = UI_STATE.lock().unwrap();
-            guard.hide_when_idle = !guard.hide_when_idle;
+            apply_ui_state(|s| s.hide_when_idle = !s.hide_when_idle);
         },
     ));
     col = col.child(window_card);

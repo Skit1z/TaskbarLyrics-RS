@@ -231,7 +231,7 @@ fn secondary_visible(frame: &Frame, opacity: f32) -> bool {
 /// secondary line must not steal half the viewport height.
 fn center_top(height: f32, scale: f32, main_h: f32, sub_h: f32, two_rows: bool) -> f32 {
     let stack = if two_rows { main_h + sub_h } else { main_h };
-    (height - stack * scale) / 2.0
+    (height - stack * scale) * crate::config::peek(|c| c.appearance.y_anchor.clamp(0, 100) as f32 / 100.0)
 }
 
 /// Normalized distance across the feather band: 1 at the sung edge, 0 at the
@@ -358,8 +358,10 @@ impl Row {
                 scroll_offset(head, f32::from(probe.width()), f32::from(bounds.size.width))
             }).unwrap_or(0.0)
         } else { 0.0 };
+        let free = (f32::from(bounds.size.width) - f32::from(probe.width())).max(0.0);
+        let align_offset = crate::config::peek(|c| match c.appearance.alignment.as_str() { "Center" => free / 2.0, "Right" => free, _ => 0.0 });
         let origin = point(
-            px(snap_pixel(f32::from(bounds.origin.x) - scroll, device_scale)),
+            px(snap_pixel(f32::from(bounds.origin.x) + align_offset - scroll, device_scale)),
             px(snap_pixel(f32::from(bounds.origin.y) + self.y * scale, device_scale)),
         );
         let line_height = px(self.height * scale);
@@ -367,6 +369,10 @@ impl Row {
         // rather than only its top edge, so small CJK text keeps stable strokes.
         let baseline = f32::from(origin.y + (line_height - probe.ascent - probe.descent) / 2.0 + probe.ascent);
         let origin = point(origin.x, origin.y + px(snap_pixel(baseline, device_scale) - baseline));
+        if crate::config::peek(|c| c.appearance.text_shadow) {
+            let shadow = shape(window, &self.text, font_size, 0, (row_alpha as f32 * 0.20) as u8);
+            let _ = shadow.paint(point(origin.x, origin.y + px(1.0 / device_scale)), line_height, gpui::TextAlign::Left, None, window, cx);
+        }
         let row_bounds = Bounds::new(point(bounds.origin.x, origin.y), size(bounds.size.width, line_height));
         let left = f32::from(row_bounds.left());
         let right = f32::from(row_bounds.right());
@@ -376,35 +382,30 @@ impl Row {
         }).unwrap_or(left);
         let stripes = bands(left, right, split, half, edge_width(device_scale),
             motion && scroll > 0.0, scan_head.is_some());
-        let has_scan = scan_head.is_some();
-        let mut base_shapes: HashMap<u8, gpui::ShapedLine> = HashMap::new();
-        let mut sung_shapes: HashMap<u8, gpui::ShapedLine> = HashMap::new();
-        if stripes.is_empty() { return; }
-        base_shapes.insert(row_alpha, probe);
+        // Paint each glyph once in a stripe. Two translucent copies (base + sung)
+        // compound antialias coverage and darken/thicken the scan boundary.
+        let mut shapes: HashMap<(u32, u8), gpui::ShapedLine> = HashMap::new();
         for stripe in stripes {
-            let base_alpha = ((1.0 - stripe.scan) * stripe.edge * row_alpha as f32).round() as u8;
-            let sung_alpha = (stripe.scan * stripe.edge * row_alpha as f32).round() as u8;
-            if base_alpha == 0 && (!has_scan || sung_alpha == 0) { continue; }
+            let alpha = (stripe.edge * row_alpha as f32).round() as u8;
+            if alpha == 0 { continue; }
+            let color = mix_color(base_color, colors.sung, stripe.scan);
             let bounds = Bounds::from_corners(
-                point(px(stripe.x0), row_bounds.top()),
-                point(px(stripe.x1), row_bounds.bottom()),
-            );
+                point(px(stripe.x0), row_bounds.top()), point(px(stripe.x1), row_bounds.bottom()));
             window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
-                if base_alpha > 0 {
-                    let line = base_shapes.entry(base_alpha).or_insert_with(|| {
-                        shape(window, &self.text, font_size, base_color, base_alpha)
-                    });
-                    let _ = line.paint(origin, line_height, gpui::TextAlign::Left, None, window, cx);
-                }
-                if has_scan && sung_alpha > 0 {
-                    let line = sung_shapes.entry(sung_alpha).or_insert_with(|| {
-                        shape(window, &self.text, font_size, colors.sung, sung_alpha)
-                    });
-                    let _ = line.paint(origin, line_height, gpui::TextAlign::Left, None, window, cx);
-                }
+                let line = shapes.entry((color, alpha)).or_insert_with(|| shape(window, &self.text, font_size, color, alpha));
+                let _ = line.paint(origin, line_height, gpui::TextAlign::Left, None, window, cx);
             });
         }
     }
+}
+
+fn mix_color(base: u32, sung: u32, amount: f32) -> u32 {
+    let t = amount.clamp(0.0, 1.0);
+    [16, 8, 0].into_iter().fold(0, |color, shift| {
+        let a = ((base >> shift) & 255) as f32;
+        let b = ((sung >> shift) & 255) as f32;
+        color | (((a + (b - a) * t).round() as u32) << shift)
+    })
 }
 
 fn shape(window: &mut gpui::Window, text: &str, font_size: gpui::Pixels,
@@ -460,6 +461,13 @@ fn bezier_ease(t: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
 mod tests {
     use super::*;
     use crate::motion::{staged_fade_in, staged_fade_out};
+
+    #[test]
+    fn scan_color_interpolates_without_compounding_glyph_alpha() {
+        assert_eq!(mix_color(0x808080, 0xFFFFFF, 0.0), 0x808080);
+        assert_eq!(mix_color(0x808080, 0xFFFFFF, 1.0), 0xFFFFFF);
+        assert_eq!(mix_color(0x000000, 0xFFFFFF, 0.5), 0x808080);
+    }
 
     #[test]
     fn multi_character_words_scan_fractionally_and_hold_during_gaps() {

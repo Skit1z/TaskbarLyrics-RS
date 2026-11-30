@@ -91,6 +91,7 @@ pub struct Material {
     shown: Cell<bool>,
     last_opacity: Cell<f32>,
     last_tint: Cell<Option<Color>>,
+    last_blur: Cell<f32>,
 }
 
 unsafe extern "system" fn material_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -141,13 +142,25 @@ impl Material {
         root.Children()?.InsertAtTop(&blur)?;
         root.Children()?.InsertAtTop(&tint)?;
         let material = Self { target, compositor, factory, root, blur, tint, geometry, tint_brush, window,
-            last_bounds: Cell::new(None), shown: Cell::new(false), last_opacity: Cell::new(0.0), last_tint: Cell::new(None) };
+            last_bounds: Cell::new(None), shown: Cell::new(false), last_opacity: Cell::new(0.0), last_tint: Cell::new(None), last_blur: Cell::new(-1.0) };
         material.configure(light, floating)?;
         Ok(material)
     }
 
     pub fn configure(&self, light: bool, floating: bool) -> Result<()> {
-        let (brightness, opacity) = if floating { (0.25, 0.55) } else { (0.20, 0.65) };
+        let appearance = crate::config::peek(|c| c.appearance.clone());
+        let (brightness, opacity) = if floating { (0.25, 0.55) } else {
+            (appearance.brightness.clamp(0, 100) as f32 / 100.0, appearance.opacity.clamp(0, 100) as f32 / 100.0)
+        };
+        let amount = if floating { 32.0 } else { appearance.blur.clamp(0, 100) as f32 };
+        if self.last_blur.get() != amount {
+            let source = CompositionEffectSourceParameter::Create(&HSTRING::from("Backdrop"))?;
+            let effect: IGraphicsEffect = GaussianBlur { amount, source: source.cast()?, name: RefCell::new(HSTRING::from("Blur")) }.into();
+            let brush = self.compositor.CreateEffectFactory(&effect)?.CreateBrush()?;
+            brush.SetSourceParameter(&HSTRING::from("Backdrop"), &self.compositor.CreateHostBackdropBrush()?)?;
+            self.blur.SetBrush(&brush)?;
+            self.last_blur.set(amount);
+        }
         let color = tint_color(light, brightness, opacity);
         if self.last_tint.get() != Some(color) {
             self.tint_brush.SetColor(color)?;

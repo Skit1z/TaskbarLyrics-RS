@@ -16,7 +16,7 @@ use gpui_kit::StatefulInteractiveElement;
 use crate::config::{SpectrumParam, TrackOffsetSort};
 use crate::ui::{FLOATING_MODE, OVERLAY_WIDTH, SCALE_PERCENT};
 
-const SIDEBAR_W: f32 = 250.0;
+const SIDEBAR_W: f32 = 220.0;
 
 /// 设置窗口当前色板：`tool_window_theme` 驱动（System 跟随 AppsUseLightTheme）。
 pub(crate) struct ToolColors {
@@ -114,6 +114,9 @@ const PAGES: [&str; 15] = [
 
 pub struct SettingsWindow {
     pub(crate) page: usize,
+    pub(crate) sidebar_collapsed: bool,
+    pub(crate) content_narrow: bool,
+    pub(crate) appearance_sliders: Option<crate::settings_pages::appearance::PageSliders>,
     pub(crate) width_slider: Entity<SliderState>,
     pub(crate) scale_slider: Entity<SliderState>,
     /// 23 个频谱参数滑杆：与调试窗口共用 config 元数据。
@@ -141,7 +144,7 @@ pub fn toggle_window(cx: &mut gpui::App) {
     let opts = gpui::WindowOptions {
         window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds::centered(
             None,
-            size(px(1180.0), px(760.0)),
+            size(px(std::env::var("TL_PREVIEW_SETTINGS_WIDTH").ok().and_then(|v| v.parse().ok()).unwrap_or(1180.0)), px(760.0)),
             cx,
         ))),
         titlebar: Some(gpui::TitlebarOptions {
@@ -150,7 +153,7 @@ pub fn toggle_window(cx: &mut gpui::App) {
         }),
         kind: gpui::WindowKind::Normal,
         is_resizable: true,
-        window_min_size: Some(size(px(960.0), px(640.0))),
+        window_min_size: Some(size(px(600.0), px(480.0))),
         ..Default::default()
     };
     eprintln!("[settings] opts.show={:?} focus={:?} kind={:?}", opts.show, opts.focus, opts.kind);
@@ -335,6 +338,9 @@ impl SettingsWindow {
         })
         .detach();
         Self {
+            sidebar_collapsed: false,
+            content_narrow: false,
+            appearance_sliders: None,
             page: 3, // 默认落在 显示与外观
             width_slider,
             scale_slider,
@@ -381,8 +387,11 @@ fn nav_icon(index: usize, color: u32) -> gpui::AnyElement {
 }
 
 impl Render for SettingsWindow {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let page = self.page;
+        let compact = self.sidebar_collapsed || f32::from(window.viewport_size().width) < 800.0;
+        let narrow = f32::from(window.viewport_size().width) < 900.0;
+        self.content_narrow = narrow;
         let mut root = gpui::div()
             .flex()
             .flex_row()
@@ -396,7 +405,7 @@ impl Render for SettingsWindow {
             .flex()
             .flex_col()
             .flex_none()
-            .w(px(SIDEBAR_W))
+            .w(px(if compact { 68.0 } else { SIDEBAR_W }))
             .h_full()
             .bg(rgb(colors().bg))
             .border_r_1()
@@ -427,7 +436,7 @@ impl Render for SettingsWindow {
                         .text_size(px(11.0))
                         .child("TL"),
                 )
-                .child(
+                .when(!compact, |d| d.child(
                     gpui::div()
                         .flex()
                         .flex_col()
@@ -444,7 +453,7 @@ impl Render for SettingsWindow {
                                 .text_color(rgb(colors().text_sub))
                                 .child("桌面歌词工具"),
                         ),
-                ),
+                )),
         );
 
         // 仅展示截图中的 10 项主导航；其余页面由对应页面内的入口按 index 直接跳转。
@@ -473,7 +482,7 @@ impl Render for SettingsWindow {
                     } else {
                         colors().text_sub
                     }))
-                    .child(
+                    .when(!compact, |d| d.child(
                         gpui::div()
                             .text_color(if active {
                                 rgb(colors().text_main)
@@ -481,7 +490,7 @@ impl Render for SettingsWindow {
                                 rgba(colors().text_sub << 8 | 0xE6)
                             })
                             .child((*label).to_string()),
-                    ),
+                    )),
             );
         }
 
@@ -500,8 +509,12 @@ impl Render for SettingsWindow {
                 .text_size(px(12.0))
                 .text_color(rgb(colors().text_sub))
                 .hover(|s| s.bg(rgba(colors().sidebar_item_hover)))
-                .child("⟳ 恢复默认"),
+                .child(if compact { "⟳" } else { "⟳ 恢复默认" }),
         );
+
+        sidebar = sidebar.child(gpui::div().id("sidebar-collapse").h(px(30.0))
+            .cursor_pointer().child(if compact { "›" } else { "‹" })
+            .on_click(cx.listener(|this, _, _, cx| { this.sidebar_collapsed = !this.sidebar_collapsed; cx.notify(); })));
 
         // ===== 顶部标题区（固定，不随内容滚动） =====
         let page_title = PAGES.get(page).copied().unwrap_or("设置");
@@ -561,7 +574,7 @@ impl Render for SettingsWindow {
 
         // ===== 内容区（p-6，可滚动） =====
         let mut main = gpui::div()
-            .id("settings-main")
+            .id(format!("settings-main-{page}"))
             .flex()
             .flex_col()
             .flex_1()
@@ -576,7 +589,7 @@ impl Render for SettingsWindow {
         match page {
             0 => main = main.child(pages::onboarding::getting_started_page()),
             1 => main = main.child(pages::sources::sources_page(cx)),
-            2 => main = main.child(pages::lyrics::lyrics_page(cx)),
+            2 => main = main.child(pages::lyrics::lyrics_page(narrow, cx)),
             3 => main = main.child(pages::appearance::appearance_page(self, cx)),
             4 => main = main.child(pages::general::general_page(cx)),
             5 => main = main.child(pages::general::hotkeys_page(self, cx)),

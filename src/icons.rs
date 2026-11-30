@@ -31,6 +31,12 @@ impl PanelAssets {
 
 impl AssetSource for PanelAssets {
     fn load(&self, path: &str) -> anyhow::Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        match path {
+            "lock.svg" => return Ok(Some(std::borrow::Cow::Borrowed(include_bytes!("../assets/lock.svg")))),
+            "unlock.svg" => return Ok(Some(std::borrow::Cow::Borrowed(include_bytes!("../assets/unlock.svg")))),
+            _ => {}
+        }
+
         Ok(self
             .map
             .get(path)

@@ -34,6 +34,7 @@ struct LocalAppearance {
     advanced_open: bool,
     background_open: bool,
     demo_tick: u32,
+    open_dropdown: Option<&'static str>,
 }
 
 impl Default for LocalAppearance {
@@ -50,6 +51,7 @@ impl Default for LocalAppearance {
             advanced_open: false,
             background_open: false,
             demo_tick: 0,
+            open_dropdown: None,
         }
     }
 }
@@ -60,15 +62,27 @@ fn local_state() -> &'static Mutex<LocalAppearance> {
 }
 
 fn local_read() -> LocalAppearance {
-    *local_state().lock().unwrap()
+    let mut state = *local_state().lock().unwrap();
+    crate::config::peek(|c| {
+        let a = &c.appearance;
+        state.x_anchor = a.x_anchor; state.y_anchor = a.y_anchor;
+        state.blur = a.blur; state.brightness = a.brightness; state.opacity = a.opacity;
+        state.alignment = match a.alignment.as_str() { "Center" => "Center", "Right" => "Right", _ => "Left" };
+        state.cover_position = if a.cover_position == "Right" { "Right" } else { "Left" };
+        state.text_shadow = a.text_shadow;
+    });
+    state
 }
 
 fn local_write(f: impl FnOnce(&mut LocalAppearance)) {
-    {
-        let mut guard = local_state().lock().unwrap();
-        f(&mut guard);
-    }
-    crate::config::bump_revision();
+    let mut state = local_read();
+    f(&mut state);
+    *local_state().lock().unwrap() = state;
+    crate::config::with(false, |c| {
+        c.appearance = crate::config::Appearance { x_anchor: state.x_anchor, y_anchor: state.y_anchor,
+            blur: state.blur, brightness: state.brightness, opacity: state.opacity,
+            alignment: state.alignment.into(), cover_position: state.cover_position.into(), text_shadow: state.text_shadow };
+    });
 }
 
 fn set_x_anchor(v: f32) {
@@ -97,7 +111,8 @@ fn set_cover_gap(v: f32) {
 // 滑杆：尺寸/材质滑杆使用 gpui-kit 原生 Slider（白色拇指），懒创建一次。
 // ============================================================================
 
-struct PageSliders {
+#[derive(Clone)]
+pub(crate) struct PageSliders {
     x_anchor: Entity<SliderState>,
     y_anchor: Entity<SliderState>,
     blur: Entity<SliderState>,
@@ -107,9 +122,9 @@ struct PageSliders {
     cover_gap: Entity<SliderState>,
 }
 
-fn page_sliders(cx: &mut Context<SettingsWindow>) -> &'static PageSliders {
-    static SLIDERS: OnceLock<PageSliders> = OnceLock::new();
-    SLIDERS.get_or_init(|| {
+fn page_sliders(this: &mut SettingsWindow, cx: &mut Context<SettingsWindow>) -> PageSliders {
+    if let Some(sliders) = &this.appearance_sliders { return sliders.clone(); }
+    let sliders = {
         let mut make = |min: f32, max: f32, step: f32, initial: f32, apply: fn(f32)| {
             let state = cx.new(|_| {
                 SliderState::new()
@@ -138,7 +153,9 @@ fn page_sliders(cx: &mut Context<SettingsWindow>) -> &'static PageSliders {
             background_opacity: make(0.0, 1.0, 0.05, cfg.0, set_bg_opacity),
             cover_gap: make(0.0, 240.0, 1.0, cfg.1, set_cover_gap),
         }
-    })
+    };
+    this.appearance_sliders = Some(sliders.clone());
+    sliders
 }
 
 // ============================================================================
@@ -178,6 +195,7 @@ fn setting_row(
     div()
         .flex()
         .flex_row()
+        .flex_wrap()
         .items_center()
         .justify_between()
         .gap_3()
@@ -362,7 +380,7 @@ where
     setting_row(label, desc, group.into_any_element())
 }
 
-/// 下拉样式控件：点击循环选项（视觉贴近原版 select-trigger，功能上写回配置）。
+/// 可展开选项列表；选择后即时生效并收起。
 fn dropdown_row(
     label: &'static str,
     options: Vec<(String, String)>,
@@ -376,45 +394,27 @@ fn dropdown_row(
         .find(|(_, value)| value == current)
         .map(|(name, _)| name.clone())
         .unwrap_or_else(|| current.to_string());
-    let index = options
-        .iter()
-        .position(|(_, value)| value == current)
-        .unwrap_or(0);
-    let next = if options.is_empty() {
-        None
-    } else {
-        Some(options[(index + 1) % options.len()].1.clone())
-    };
-    setting_row(
-        label,
-        "点击切换，选择即时生效",
-        div()
-            .w(px(230.0))
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .px_2()
-            .py_1()
-            .rounded(px(6.0))
-            .border_1()
-            .border_color(rgba(c.card_border << 8 | 0xFF))
-            .bg(rgb(0x1F1F22))
-            .text_size(px(11.5))
-            .hover(|s| s.border_color(rgba(c.text_main << 8 | 0xFF)))
-            .on_mouse_down(
-                gpui_kit::MouseButton::Left,
-                cx.listener(move |_, _, _, cx| {
-                    if let Some(value) = &next {
-                        on_select(value.clone());
-                    }
-                    cx.notify();
-                }),
-            )
-            .child(display)
-            .child(div().text_color(rgb(c.text_sub)).child("⌄"))
-            .into_any_element(),
-    )
+    let expanded = local_read().open_dropdown == Some(label);
+    let mut control = div().flex().flex_col().w(px(230.0)).gap_1()
+        .child(div().px_2().py_1().rounded(px(6.0)).border_1()
+            .border_color(rgba(c.card_border << 8 | 0xFF)).text_size(px(11.5))
+            .cursor_pointer().child(format!("{}  ⌄", display))
+            .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |_, _, _, cx| {
+                local_state().lock().unwrap().open_dropdown = if expanded { None } else { Some(label) }; cx.notify();
+            })));
+    if expanded {
+        for (name, value) in options {
+            let selected = value == current;
+            let apply = on_select.clone();
+            control = control.child(div().px_2().py_1().rounded(px(4.0)).text_size(px(11.5))
+                .when(selected, |d| d.bg(rgba(c.selected_bg)))
+                .hover(|d| d.bg(rgba(c.sidebar_item_hover))).cursor_pointer().child(name)
+                .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |_, _, _, cx| {
+                    apply(value.clone()); local_state().lock().unwrap().open_dropdown = None; cx.notify();
+                })));
+        }
+    }
+    setting_row(label, "选择即时生效", control.into_any_element())
 }
 
 fn slider_row(
@@ -518,7 +518,8 @@ pub(crate) fn appearance_page(
     let c = settings::colors();
     let cfg = crate::config::peek(|c| c.clone());
     let local = local_read();
-    let sliders = page_sliders(cx);
+    let narrow = this.content_narrow;
+    let sliders = page_sliders(this, cx);
     let scale_f = cfg.scale_percent as f32 / 100.0;
 
     let mut col = div().flex().flex_col().gap_3().mt_4();
@@ -1085,7 +1086,8 @@ pub(crate) fn appearance_page(
         .flex()
         .flex_col()
         .gap_2()
-        .w(px(270.0))
+        .when(!narrow, |d| d.w(px(270.0)))
+        .when(narrow, |d| d.w_full())
         .flex_none()
         .child(
             div()
@@ -1236,7 +1238,8 @@ pub(crate) fn appearance_page(
     col = col.child(
         div()
             .flex()
-            .flex_row()
+            .when(narrow, |d| d.flex_col())
+            .when(!narrow, |d| d.flex_row())
             .gap_3()
             .items_start()
             .child(left_col)
