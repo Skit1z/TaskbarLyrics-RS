@@ -4,7 +4,7 @@
 //! 全程物理像素，不受 DPI 缩放影响（手册 6.1 模式）。
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::Once;
+use std::sync::{Mutex, Once};
 
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -18,13 +18,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, EnumWindows, EnumChildWindows, FindWindowExW, FindWindowW,
     GetAncestor, GetClassNameW, GetClientRect, GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindow,
     GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
-    LoadCursorW, PostMessageW, RegisterClassExW, RegisterWindowMessageW, SetParent, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, SystemParametersInfoW, TranslateMessage, WNDCLASSEXW, GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE,
-    GW_HWNDPREV, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, MSG, PBT_APMRESUMEAUTOMATIC, SM_CYSCREEN,
-    SM_CXSCREEN, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_CONTEXTMENU,
-    WM_DISPLAYCHANGE, WM_POWERBROADCAST, WM_SETTINGCHANGE, WS_BORDER, WS_CAPTION, WS_CHILD, WS_DLGFRAME,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME, GA_PARENT,
+    KillTimer, LoadCursorW, PostMessageW, RegisterClassExW, RegisterWindowMessageW, SetParent, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage, WNDCLASSEXW, GA_ROOTOWNER,
+    GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, MSG,
+    PBT_APMRESUMEAUTOMATIC, SM_CYSCREEN, SM_CXSCREEN, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_FRAMECHANGED, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_TIMER, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_DLGFRAME, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME, GA_PARENT,
 };
 
 /// 显示/隐藏标题为 `title` 的窗口（托盘"显示/隐藏歌词"）。
@@ -205,6 +205,37 @@ pub fn place_lyrics(x: i32, y: i32, w: i32, h: i32, floating: bool) -> bool {
     let comp = prepare_window(hwnd);
     let parent = unsafe { GetAncestor(hwnd, GA_PARENT) };
     let mut point = POINT { x, y };
+    // 占用空间避让：优先按观察器缓存的目标任务栏（可能是副任务栏）查询，
+    // 找不到可用空隙时保持传入坐标不变。横条调 X，竖条调 Y。
+    if !floating {
+        let adjusted = match taskbar_target_info().or_else(taskbar_rect_ex) {
+            Some(info) => Some((HWND(info.hwnd as *mut core::ffi::c_void), info.rect, info.edge)),
+            None => bar.and_then(|b| {
+                let mut rect = RECT::default();
+                unsafe { GetWindowRect(b, &mut rect) }.ok()?;
+                Some((b, rect, taskbar_edge(rect)))
+            }),
+        };
+        if let Some((query_bar, rect, edge)) = adjusted {
+            let (axis_start, axis_end, anchor, needed) = if edge.is_vertical() {
+                (rect.top, rect.bottom, y - rect.top, h)
+            } else {
+                (rect.left, rect.right, x - rect.left, w)
+            };
+            if axis_end > axis_start && needed > 0 {
+                let occupied = taskbar_occupied_intervals(query_bar, edge);
+                if let Some((start, _)) =
+                    first_free_interval(&occupied, needed, axis_end - axis_start, anchor)
+                {
+                    if edge.is_vertical() {
+                        point.y = rect.top + start;
+                    } else {
+                        point.x = rect.left + start;
+                    }
+                }
+            }
+        }
+    }
     unsafe {
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
         if floating {
@@ -729,12 +760,240 @@ pub fn taskbar_rect_ex() -> Option<TaskbarRectInfo> {
 }
 
 // ---------------------------------------------------------------------------
+// 任务栏占用空间避让
+// 对齐原版 TaskbarOccupiedSpaceProvider / TaskbarFreeSpaceLayout /
+// NativeTaskbarAutomation.ReadOccupiedBounds。原版走 UIA；Win32 只能看到有 HWND
+// 的控件，故这里近似为：任务按钮容器（MSTaskListWClass/TaskList）下若暴露了子
+// 按钮就用子按钮矩形，否则（Win10 自绘按钮）退回容器矩形。所有区间是主轴上的
+// 物理像素绝对坐标，已裁剪到任务栏矩形内并按起点排序、合并重叠段。
+// ---------------------------------------------------------------------------
+
+/// 原版 `TaskbarFreeSpaceLayout` 的 8 单位安全间隙（这里按物理像素计）。
+const OCCUPANCY_SAFETY_GAP: i32 = 8;
+
+/// 合并同轴占用区间：排序后把重叠或相接的段并为一个。
+pub(crate) fn merge_intervals(intervals: &[(i32, i32)]) -> Vec<(i32, i32)> {
+    let mut sorted: Vec<(i32, i32)> = intervals
+        .iter()
+        .copied()
+        .filter(|&(start, end)| end > start)
+        .collect();
+    sorted.sort_unstable();
+    let mut merged: Vec<(i32, i32)> = Vec::with_capacity(sorted.len());
+    for (start, end) in sorted {
+        if let Some(last) = merged.last_mut() {
+            if start <= last.1 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    merged
+}
+
+/// 把矩形投影到任务栏主轴（横条取 X，竖条取 Y），裁剪到 `[axis_start, axis_end]`。
+fn projected_interval(rect: RECT, edge: Edge, axis_start: i32, axis_end: i32) -> Option<(i32, i32)> {
+    let (start, end) = if edge.is_vertical() {
+        (rect.top, rect.bottom)
+    } else {
+        (rect.left, rect.right)
+    };
+    let start = start.max(axis_start).min(axis_end);
+    let end = end.max(axis_start).min(axis_end);
+    (end > start).then_some((start, end))
+}
+
+/// Win32 近似查询：`bar` 下被任务栏按钮/托盘占用的主轴区间。
+/// 返回空切片表示"未知"（没有可见控件），调用方应保持原位置而不是认为整条空闲。
+pub fn taskbar_occupied_intervals(bar: HWND, edge: Edge) -> Vec<(i32, i32)> {
+    let mut bar_rect = RECT::default();
+    if unsafe { GetWindowRect(bar, &mut bar_rect) }.is_err() {
+        return Vec::new();
+    }
+    let (axis_start, axis_end) = if edge.is_vertical() {
+        (bar_rect.top, bar_rect.bottom)
+    } else {
+        (bar_rect.left, bar_rect.right)
+    };
+    if axis_end <= axis_start {
+        return Vec::new();
+    }
+
+    // EnumChildWindows 遍历所有后代（含托盘图标按钮），上限防止 Explorer 异常时爆表。
+    let mut children: Vec<HWND> = Vec::with_capacity(128);
+    unsafe {
+        let _ = EnumChildWindows(
+            Some(bar),
+            Some(collect_child_proc),
+            LPARAM(&mut children as *mut _ as isize),
+        );
+    }
+
+    let mut raw: Vec<(i32, i32)> = Vec::new();
+    for &child in &children {
+        let class = window_class(child);
+        // 按钮容器单独处理（用其子按钮，或自绘时退回容器矩形）。
+        if is_buttons_container(&class)
+            || !unsafe { IsWindowVisible(child) }.as_bool()
+            || !is_occupied_taskbar_class(&class)
+        {
+            continue;
+        }
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(child, &mut rect) }.is_err() {
+            continue;
+        }
+        // 交叉轴也必须与任务栏相交，避免把弹层里的控件算进来。
+        let intersects = if edge.is_vertical() {
+            rect.right > bar_rect.left && rect.left < bar_rect.right
+        } else {
+            rect.bottom > bar_rect.top && rect.top < bar_rect.bottom
+        };
+        if intersects {
+            if let Some(span) = projected_interval(rect, edge, axis_start, axis_end) {
+                raw.push(span);
+            }
+        }
+    }
+
+    // 任务列表容器横跨整片按钮区；有可见子按钮 HWND 时以子按钮为准（保留段间空隙），
+    // 没有时（按钮自绘，无 HWND）用容器矩形代表这片区域已占用。
+    for &child in &children {
+        if !is_buttons_container(&window_class(child)) {
+            continue;
+        }
+        let has_child_button = children.iter().any(|&candidate| {
+            candidate != child
+                && unsafe { IsWindowVisible(candidate) }.as_bool()
+                && unsafe { GetAncestor(candidate, GA_PARENT) } == child
+                && is_occupied_taskbar_class(&window_class(candidate))
+        });
+        if has_child_button {
+            continue;
+        }
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(child, &mut rect) }.is_ok() {
+            if let Some(span) = projected_interval(rect, edge, axis_start, axis_end) {
+                raw.push(span);
+            }
+        }
+    }
+
+    merge_intervals(&raw)
+}
+
+unsafe extern "system" fn collect_child_proc(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
+    let children = unsafe { &mut *(lparam.0 as *mut Vec<HWND>) };
+    if children.len() < 512 {
+        children.push(hwnd);
+    }
+    windows::core::BOOL(1)
+}
+
+/// 任务栏上视为"已占用"的控件类（UIA 的 Button/CheckBox/ListItem/ComboBox/Edit
+/// 在 Win32 侧的近似）。不含按钮容器本身。
+fn is_occupied_taskbar_class(class: &str) -> bool {
+    matches!(
+        class,
+        "ToolbarWindow32"
+            | "MSTaskSwWClass"
+            | "Button"
+            | "Start"
+            | "TrayClockWClass"
+            | "SysPager"
+            | "TrayNotifyWnd"
+    )
+}
+
+fn is_buttons_container(class: &str) -> bool {
+    matches!(class, "MSTaskListWClass" | "TaskList")
+}
+
+/// 纯函数：在 `[0,total]` 轴上找一段长度 `needed`、离 `anchor` 最近的空闲区间。
+/// 占用区间按原版规则裁剪、加安全间隙并合并；返回相对轴起点的 `(start, start+needed)`。
+/// 找不到（needed 非法/超过 total/没有足够宽的空隙）时返回 None。
+pub fn first_free_interval(
+    occupied: &[(i32, i32)],
+    needed: i32,
+    total: i32,
+    anchor: i32,
+) -> Option<(i32, i32)> {
+    if needed <= 0 || total <= 0 || needed > total {
+        return None;
+    }
+    let mut blocked: Vec<(i32, i32)> = Vec::with_capacity(occupied.len());
+    for &(start, end) in occupied {
+        if end <= start || end <= 0 || start >= total {
+            continue;
+        }
+        let clipped_start = start.max(0).min(total);
+        let clipped_end = end.max(0).min(total);
+        let expanded_start = (clipped_start - OCCUPANCY_SAFETY_GAP).max(0);
+        let expanded_end = (clipped_end + OCCUPANCY_SAFETY_GAP).min(total);
+        if expanded_end > expanded_start {
+            blocked.push((expanded_start, expanded_end));
+        }
+    }
+    let blocked = merge_intervals(&blocked);
+
+    let mut best: Option<(i32, i32)> = None; // (start, distance)
+    let mut gap_start = 0;
+    for &(start, end) in &blocked {
+        consider_gap(gap_start, start, needed, total, anchor, &mut best);
+        gap_start = end;
+    }
+    consider_gap(gap_start, total, needed, total, anchor, &mut best);
+
+    best.map(|(start, _)| (start, start + needed))
+}
+
+fn consider_gap(
+    gap_start: i32,
+    gap_end: i32,
+    needed: i32,
+    total: i32,
+    anchor: i32,
+    best: &mut Option<(i32, i32)>,
+) {
+    if gap_end.saturating_sub(gap_start) < needed {
+        return;
+    }
+    let candidate = anchor.clamp(gap_start, gap_end - needed);
+    // 与原版 CompareDistance 一致：anchor<0 取最靠前，anchor>total 取最靠后，
+    // 其余取离 anchor 最近的段；同距离时取起点更小的（稳定）。
+    let distance = if anchor < 0 {
+        candidate
+    } else if anchor > total {
+        -candidate
+    } else {
+        (candidate - anchor).abs()
+    };
+    let better = match *best {
+        None => true,
+        Some((best_start, best_distance)) => {
+            distance < best_distance || (distance == best_distance && candidate < best_start)
+        }
+    };
+    if better {
+        *best = Some((candidate, distance));
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 任务栏变化观察器
 // 原版 DisplayEnvironmentObserver：隐藏的顶层通知窗口（消息窗口收不到广播），
 // 监听 WM_DISPLAYCHANGE / TaskbarCreated / WM_SETTINGCHANGE / 唤醒。
 // ---------------------------------------------------------------------------
 
 static TASKBAR_GENERATION: AtomicU64 = AtomicU64::new(0);
+/// 目标（前景显示器）任务栏变化代数，与显示环境通知代数分开计数。
+static TASKBAR_TARGET_GENERATION: AtomicU64 = AtomicU64::new(0);
+/// 观察器线程写入、UI 线程读取的目标任务栏快照。
+static TASKBAR_TARGET_INFO: Mutex<Option<TaskbarRectInfo>> = Mutex::new(None);
+/// 观察器用定时器轮询前景窗口跨屏导致的目标重选（无对应系统广播）。
+const TARGET_POLL_TIMER: usize = 1;
+const TARGET_POLL_MS: u32 = 100;
 static TASKBAR_CREATED_MESSAGE: AtomicU32 = AtomicU32::new(0);
 static OBSERVER_STARTED: Once = Once::new();
 
@@ -755,6 +1014,38 @@ pub fn taskbar_generation() -> u64 {
 /// 允许调用方（例如 ui.rs 自己探测到任务栏重建）显式推进代数。
 pub fn note_taskbar_change() {
     TASKBAR_GENERATION.fetch_add(1, Ordering::SeqCst);
+}
+
+/// 目标任务栏代数：前景窗口跨屏、显示环境变化导致目标 HWND/显示器改变时递增。
+/// UI 侧在 50ms tick 里比对它并重新定位，以跟随副任务栏。
+pub fn taskbar_target_generation() -> u64 {
+    TASKBAR_TARGET_GENERATION.load(Ordering::SeqCst)
+}
+
+/// 观察器缓存的目标任务栏信息（句柄/矩形/显示器/贴边）。首次轮询前为 None，
+/// 调用方可退回 `taskbar_rect_ex()`。
+pub fn taskbar_target_info() -> Option<TaskbarRectInfo> {
+    *TASKBAR_TARGET_INFO.lock().unwrap()
+}
+
+/// 重新解析 `taskbar_rect_ex()` 的目标；仅在句柄或所在显示器变化时推进代数，
+/// 避免矩形抖动导致每帧都被 UI 当作"目标已变"重定位。
+fn refresh_target() {
+    let Some(info) = taskbar_rect_ex() else { return };
+    let mut changed = false;
+    if let Ok(mut cached) = TASKBAR_TARGET_INFO.lock() {
+        let different = match *cached {
+            None => true,
+            Some(old) => old.hwnd != info.hwnd || old.monitor_rect != info.monitor_rect,
+        };
+        if different {
+            *cached = Some(info);
+            changed = true;
+        }
+    }
+    if changed {
+        TASKBAR_TARGET_GENERATION.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 fn observer_loop() {
@@ -780,6 +1071,8 @@ fn observer_loop() {
             0, 0, 0, 0,
             None, None, None, None,
         ) else { return };
+        let _ = SetTimer(Some(window), TARGET_POLL_TIMER, TARGET_POLL_MS, None);
+        refresh_target(); // 启动时播种目标，UI 首次 tick 即可读到有效信息。
         let mut message = MSG::default();
         loop {
             let status = GetMessageW(&mut message, None, 0, 0);
@@ -789,6 +1082,7 @@ fn observer_loop() {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+        let _ = KillTimer(Some(window), TARGET_POLL_TIMER);
         let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(window);
     }
 }
@@ -801,8 +1095,13 @@ unsafe extern "system" fn observer_wndproc(
         || message == WM_SETTINGCHANGE
         || (taskbar_created != 0 && message == taskbar_created)
         || (message == WM_POWERBROADCAST && wparam.0 == PBT_APMRESUMEAUTOMATIC as usize);
+    if message == WM_TIMER && wparam.0 == TARGET_POLL_TIMER {
+        refresh_target(); // 前景窗口跨屏没有系统广播，靠定时轮询发现目标变化。
+    }
     if changed {
         TASKBAR_GENERATION.fetch_add(1, Ordering::SeqCst);
+        // 显示环境变化可能重排/重建副任务栏，立即重选目标而不等下一次轮询。
+        refresh_target();
     }
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
@@ -1025,6 +1324,56 @@ mod overlay_strategy_tests {
         assert!(lyrics_visibility_decision(true, false, false));
         assert!(!lyrics_visibility_decision(true, true, false));
         assert!(lyrics_visibility_decision(true, true, true));
+    }
+}
+
+#[cfg(test)]
+mod taskbar_avoidance_tests {
+    use super::*;
+
+    #[test]
+    fn merge_intervals_coalesces_overlaps_and_drops_empty_ranges() {
+        assert_eq!(
+            merge_intervals(&[(300, 400), (0, 100), (90, 180), (500, 600)]),
+            vec![(0, 180), (300, 400), (500, 600)]
+        );
+        // 零长区间被丢弃；负数区间保留（调用方 first_free_interval 会裁剪）。
+        assert_eq!(merge_intervals(&[(10, 10), (-5, -1)]), vec![(-5, -1)]);
+    }
+
+    #[test]
+    fn first_free_interval_picks_gap_closest_to_anchor() {
+        let occupied = [(0, 100), (300, 400)];
+        // 8px 间隙后剩余 (108,292) 与 (408,500)；anchor=120 落在第一段内。
+        assert_eq!(first_free_interval(&occupied, 80, 500, 120), Some((120, 200)));
+        // 偏好靠右时选择第二段，并夹到该段右边界。
+        assert_eq!(first_free_interval(&occupied, 80, 500, 450), Some((420, 500)));
+    }
+
+    #[test]
+    fn first_free_interval_merges_nearby_blocks_and_honours_safety_margin() {
+        // 两段被 8px 间隙合并为 (92,268)，只剩 (0,92) 和 (268,400)。
+        let occupied = [(100, 200), (180, 260)];
+        assert_eq!(first_free_interval(&occupied, 50, 400, 270), Some((270, 320)));
+        // 中间 40px 缝隙被间隙吃掉后放不下 60px 歌词。
+        assert_eq!(first_free_interval(&[(0, 200), (240, 500)], 60, 500, 220), None);
+    }
+
+    #[test]
+    fn first_free_interval_rejects_impossible_requests() {
+        assert_eq!(first_free_interval(&[], 0, 500, 0), None);
+        assert_eq!(first_free_interval(&[], -10, 500, 0), None);
+        assert_eq!(first_free_interval(&[], 501, 500, 0), None);
+        assert_eq!(first_free_interval(&[(0, 500)], 10, 500, 250), None);
+    }
+
+    #[test]
+    fn first_free_interval_handles_out_of_range_anchors() {
+        let occupied = [(200, 300)];
+        // anchor<0：最靠前的间隙优先。
+        assert_eq!(first_free_interval(&occupied, 50, 500, -100), Some((0, 50)));
+        // anchor>total：最靠后的间隙优先。
+        assert_eq!(first_free_interval(&occupied, 50, 500, 999), Some((450, 500)));
     }
 }
 
