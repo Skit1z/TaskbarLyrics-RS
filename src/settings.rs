@@ -1,6 +1,6 @@
 //! 设置窗口（1:1 对齐原版布局：侧栏 + 页头 + 内容卡片）。
-//! 本轮交付：外壳 1:1 + "显示与外观"页核心功能（窗口长度/整体缩放滑杆、显示方式卡片）；
-//! 其余页面显示占位，功能按里程碑逐步补齐。
+//! 现有 10 页保持不变，追加播放器兼容 / 文字与颜色 / 主题与色板 / 频谱调参 / 显示器页；
+//! 所有控件直接写回 config 并推进 revision，`placeholder_body()` 仅作越界兜底。
 
 use std::sync::atomic::Ordering;
 
@@ -10,8 +10,10 @@ use gpui_kit::{
     ParentElement, Render, SharedString, Styled, Window,
 };
 use gpui::prelude::FluentBuilder;
-use gpui_kit::component::slider::{Slider, SliderEvent, SliderState, SliderValue};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::StatefulInteractiveElement;
+use crate::config::{SpectrumParam, TrackOffsetSort};
 use crate::ui::{FLOATING_MODE, OVERLAY_WIDTH, SCALE_PERCENT};
 
 const SIDEBAR_W: f32 = 210.0;
@@ -23,7 +25,7 @@ const TEXT_SUB: u32 = 0x8A8A8A;
 const CARD_BG: u32 = 0xF7F7F7;
 const CARD_BORDER: u32 = 0xE4E4E4;
 
-const PAGES: [&str; 10] = [
+const PAGES: [&str; 15] = [
     "开始使用",
     "播放源",
     "歌词",
@@ -34,12 +36,24 @@ const PAGES: [&str; 10] = [
     "高级",
     "歌词匹配",
     "关于",
+    "播放器兼容",
+    "文字与颜色",
+    "主题与色板",
+    "频谱调参",
+    "显示器",
 ];
 
 pub struct SettingsWindow {
     page: usize,
     width_slider: Entity<SliderState>,
     scale_slider: Entity<SliderState>,
+    /// 23 个频谱参数滑杆：与调试窗口共用 config 元数据。
+    spectrum_sliders: Vec<(SpectrumParam, Entity<SliderState>)>,
+    /// 单曲偏移页：搜索框 + 过滤 + 分页。
+    offset_search: Entity<InputState>,
+    offset_page: usize,
+    offset_source: String,
+    offset_sort: TrackOffsetSort,
 }
 
 static mut SETTINGS_HANDLE: Option<gpui::AnyWindowHandle> = None;
@@ -130,6 +144,46 @@ impl SettingsWindow {
             }
         })
         .detach();
+
+        // 频谱调参页：23 个滑杆，参数范围/步进来自 config::SpectrumParam。
+        let cfg = crate::config::peek(|c| c.clone());
+        let mut spectrum_sliders = Vec::new();
+        for param in crate::config::SPECTRUM_PARAMS {
+            let (min, max, step) = param.range();
+            let slider = cx.new(|_| {
+                SliderState::new()
+                    .min(min as f32)
+                    .max(max as f32)
+                    .step(step as f32)
+            });
+            slider.update(cx, |s, cx| {
+                s.set_value(
+                    gpui_kit::component::slider::SliderValue::Single(param.value(&cfg) as f32),
+                    window,
+                    cx,
+                );
+            });
+            cx.subscribe(&slider, move |_, _, event: &SliderEvent, cx| {
+                if let Some(v) = slider_value(event) {
+                    crate::config::set_spectrum_param(param, v as f64);
+                    cx.notify();
+                }
+            })
+            .detach();
+            spectrum_sliders.push((param, slider));
+        }
+
+        let offset_search = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("搜索歌名 / 歌手")
+        });
+        cx.subscribe(&offset_search, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.offset_page = 1;
+                cx.notify();
+            }
+        })
+        .detach();
+
         // 会话快照刷新（来源优先级页展示用）：独立 Smtc 连接，2s 一轮
         cx.spawn(async move |this, cx| {
             let mut conn: Option<crate::smtc::Smtc> = None;
@@ -158,15 +212,18 @@ impl SettingsWindow {
             page: 3, // 默认落在 显示与外观
             width_slider,
             scale_slider,
+            spectrum_sliders,
+            offset_search,
+            offset_page: 1,
+            offset_source: "All".into(),
+            offset_sort: TrackOffsetSort::Updated,
         }
     }
 }
 
 fn slider_value(event: &SliderEvent) -> Option<f32> {
     match event {
-        SliderEvent::Change(v) => Some(v.end()),
-        SliderEvent::Release(v) => Some(v.end()),
-        _ => None,
+        SliderEvent::Change(v) | SliderEvent::Release(v) => Some(v.end()),
     }
 }
 
@@ -329,16 +386,21 @@ impl Render for SettingsWindow {
         );
 
         match page {
-            3 => main = main.child(appearance_page(self, cx)),
             0 => main = main.child(getting_started_page()),
             1 => main = main.child(sources_page(cx)),
             2 => main = main.child(lyrics_page(cx)),
-4 => main = main.child(general_page(cx)),
-5 => main = main.child(hotkeys_page()),
-6 => main = main.child(offset_page(cx)),
-7 => main = main.child(advanced_page(cx)),
-8 => main = main.child(matching_page(cx)),
-9 => main = main.child(about_page()),
+            3 => main = main.child(appearance_page(self, cx)),
+            4 => main = main.child(general_page(cx)),
+            5 => main = main.child(hotkeys_page()),
+            6 => main = main.child(offset_page(self, cx)),
+            7 => main = main.child(advanced_page(cx)),
+            8 => main = main.child(matching_page(cx)),
+            9 => main = main.child(about_page()),
+            10 => main = main.child(player_compat_page()),
+            11 => main = main.child(typography_page(cx)),
+            12 => main = main.child(theme_page(cx)),
+            13 => main = main.child(spectrum_tuning_page(self, cx)),
+            14 => main = main.child(display_page(cx)),
             _ => main = main.child(placeholder_body()),
         }
 
@@ -360,7 +422,13 @@ fn subtitle_for(page: usize) -> String {
         6 => "微调歌词时间轴，修正提前或延后。".to_string(),
         7 => "高级参数与调试工具。".to_string(),
         8 => "查看候选歌词并人工修正匹配结果。".to_string(),
-        _ => "版本与项目信息。".to_string(),
+        9 => "版本与项目信息。".to_string(),
+        10 => "各播放器的 SMTC 识别能力与歌词来源参考。".to_string(),
+        11 => "选择歌词字体家族、字重与前景色。".to_string(),
+        12 => "切换工具窗口主题与预设色板。".to_string(),
+        13 => "23 项频调参数实时调整，改动自动保存。".to_string(),
+        14 => "选择歌词显示所在的显示器。".to_string(),
+        _ => "更多设置。".to_string(),
     }
 }
 
@@ -645,9 +713,20 @@ fn lyrics_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
     col.into_any_element()
 }
 
-/// 常规页：开机自启
+/// 常规页：开机自启 + 控制面板触发 + 显示器避让
 fn general_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
     let startup = crate::startup::is_enabled();
+    let (enable, method, cover, lyrics, floating, bg, avoidance) = crate::config::peek(|c| {
+        (
+            c.enable_control_panel,
+            c.control_panel_trigger_method.clone(),
+            c.control_panel_trigger_cover,
+            c.control_panel_trigger_lyrics,
+            c.enable_floating_control_panel,
+            c.show_floating_background,
+            c.taskbar_avoidance_enabled,
+        )
+    });
     let mut col = gpui::div().flex().flex_col().gap_2().mt_4();
     col = col.child(toggle_row(
         "开机自启",
@@ -658,6 +737,82 @@ fn general_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
             let _ = crate::startup::set_enabled(now);
         },
     ));
+
+    col = col.child(card_title(
+        "控制面板触发",
+        "任务栏嵌入模式下，点击或悬停歌词/封面可打开控制面板；至少保留一个触发区域。",
+    ));
+    col = col.child(toggle_row(
+        "启用控制面板",
+        "关闭后任务栏嵌入模式不再响应触发",
+        enable,
+        |_, _, _| {
+            crate::config::with(false, |c| {
+                c.enable_control_panel = !c.enable_control_panel;
+                c.normalize_control_panel_triggers();
+            });
+        },
+    ));
+    col = col.child(option_row(
+        "触发方式",
+        "与原版 ControlPanelTriggerMethod 对齐",
+        &[("单击", "Click"), ("悬停", "Hover")],
+        &method,
+        std::sync::Arc::new(|v| {
+            crate::config::with(false, |c| {
+                c.control_panel_trigger_method = v;
+                c.normalize_control_panel_triggers();
+            });
+        }),
+        cx,
+    ));
+    col = col.child(toggle_row(
+        "封面触发",
+        "点击/悬停封面时打开控制面板",
+        cover,
+        |_, _, _| {
+            crate::config::with(false, |c| {
+                c.control_panel_trigger_cover = !c.control_panel_trigger_cover;
+                c.normalize_control_panel_triggers();
+            });
+        },
+    ));
+    col = col.child(toggle_row(
+        "歌词触发",
+        "点击/悬停歌词文字时打开控制面板",
+        lyrics,
+        |_, _, _| {
+            crate::config::with(false, |c| {
+                c.control_panel_trigger_lyrics = !c.control_panel_trigger_lyrics;
+                c.normalize_control_panel_triggers();
+            });
+        },
+    ));
+    col = col.child(toggle_row(
+        "浮窗控制面板",
+        "悬浮窗口模式下点击封面打开控制面板",
+        floating,
+        |_, _, _| {
+            crate::config::with(false, |c| c.enable_floating_control_panel = !c.enable_floating_control_panel);
+        },
+    ));
+    col = col.child(toggle_row(
+        "浮窗背景",
+        "悬浮窗口显示半透明背景面板",
+        bg,
+        |_, _, _| {
+            crate::config::with(false, |c| c.show_floating_background = !c.show_floating_background);
+        },
+    ));
+    col = col.child(toggle_row(
+        "任务栏避让",
+        "自动避开任务栏图标区域",
+        avoidance,
+        |_, _, _| {
+            crate::config::with(false, |c| c.taskbar_avoidance_enabled = !c.taskbar_avoidance_enabled);
+        },
+    ));
+    let _ = cx;
     col.into_any_element()
 }
 
@@ -693,13 +848,30 @@ fn hotkeys_page() -> gpui::AnyElement {
     col.into_any_element()
 }
 
-/// 单曲偏移页：当前全局偏移 + 快捷步进
-fn offset_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
+/// 单曲偏移页：全局偏移 + track-offsets.json 的按曲记忆（搜索/过滤/排序/分页）。
+fn offset_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
     let offset = crate::ui::TRACK_OFFSET_MS.load(Ordering::SeqCst);
+    let app: &gpui::App = cx;
+    let search = this.offset_search.read(app).value().to_string();
+    let entries = crate::config::load_track_offsets();
+    let page = crate::config::paginate_track_offsets(
+        &entries,
+        crate::config::TrackOffsetQuery {
+            search: &search,
+            source: &this.offset_source,
+            sort: this.offset_sort,
+            page: this.offset_page,
+            page_size: 8,
+        },
+    );
+    this.offset_page = page.page;
+    let page_no = page.page;
+    let page_count = page.page_count;
+
     let mut col = gpui::div().flex().flex_col().gap_2().mt_4();
     col = col.child(card_title(
-        "歌词偏移",
-        "正数延后、负数提前（毫秒）。当前值全局生效，按曲记忆将在后续版本提供。",
+        "全局歌词偏移",
+        "正数延后、负数提前（毫秒）；无按曲记忆时生效。",
     ));
     col = col.child(
         gpui::div()
@@ -730,7 +902,234 @@ fn offset_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
                     .child(offset_button("+500", 500, cx)),
             ),
     );
+
+    col = col.child(card_title(
+        "按曲偏移",
+        "每条独立保存，播放同一首歌时优先于全局偏移；10ms 步进、范围 ±5000ms。",
+    ));
+    col = col.child(
+        gpui::div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .child(
+                gpui::div()
+                    .w(px(220.0))
+                    .child(Input::new(&this.offset_search)),
+            )
+            .child(pick_button("全部来源", "All", &this.offset_source, cx))
+            .child(pick_button("网易云", "Netease", &this.offset_source, cx))
+            .child(pick_button("本地", "Local", &this.offset_source, cx)),
+    );
+    let sort = this.offset_sort;
+    col = col.child(
+        gpui::div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .child(gpui::div().text_size(px(11.0)).text_color(rgb(TEXT_SUB)).child("排序"))
+            .child(sort_button("最近修改", TrackOffsetSort::Updated, sort, cx))
+            .child(sort_button("标题", TrackOffsetSort::Title, sort, cx))
+            .child(sort_button("偏移", TrackOffsetSort::Offset, sort, cx))
+            .child(
+                gpui::div()
+                    .text_size(px(11.0))
+                    .text_color(rgb(TEXT_SUB))
+                    .child(format!(
+                        "共 {} 条（全部 {} 条）",
+                        page.total_count, page.unfiltered_count
+                    )),
+            ),
+    );
+
+    if page.entries.is_empty() {
+        col = col.child(
+            gpui::div()
+                .p_3()
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+                .text_size(px(11.5))
+                .text_color(rgb(TEXT_SUB))
+                .child(if page.unfiltered_count == 0 {
+                    "还没有按曲偏移。播放歌曲后在托盘调整，或先从全局偏移开始。"
+                } else {
+                    "没有匹配的记录，换个关键词或来源试试。"
+                }),
+        );
+    }
+    for entry in &page.entries {
+        let title = entry.title.clone();
+        let artist = entry.artist.clone();
+        let (source_app, lyric_source) = (entry.source_app.clone(), entry.lyric_source.clone());
+        let duration = entry.duration_seconds;
+        let key = entry.key.clone();
+        let value = entry.offset_ms;
+        col = col.child(
+            gpui::div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .p_3()
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+                .child(
+                    gpui::div()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(gpui::div().text_size(px(12.0)).child(format!(
+                            "{} - {}",
+                            entry.title, entry.artist
+                        )))
+                        .child(
+                            gpui::div()
+                                .text_size(px(10.5))
+                                .text_color(rgb(TEXT_SUB))
+                                .child(format!(
+                                    "{} · {} · {:.0}s",
+                                    source_label(&lyric_source),
+                                    source_label(&source_app),
+                                    duration
+                                )),
+                        ),
+                )
+                .child(
+                    gpui::div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(gpui::div().w(px(72.0)).text_size(px(12.0)).child(format!("{value} ms")))
+                        .child({
+                            let (t, a, s, l) = (title.clone(), artist.clone(), source_app.clone(), lyric_source.clone());
+                            action_button_notify("−100", cx, move || {
+                                crate::config::set_track_offset(
+                                    &t, &a, &s, &l, duration, value - 100,
+                                );
+                            })
+                        })
+                        .child({
+                            let (t, a, s, l) = (title.clone(), artist.clone(), source_app.clone(), lyric_source.clone());
+                            action_button_notify("+100", cx, move || {
+                                crate::config::set_track_offset(
+                                    &t, &a, &s, &l, duration, value + 100,
+                                );
+                            })
+                        })
+                        .child({
+                            let k = key.clone();
+                            action_button_notify("删除", cx, move || {
+                                crate::config::delete_track_offset(&k);
+                            })
+                        }),
+                ),
+        );
+    }
+    col = col.child(
+        gpui::div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .child(
+                gpui::div()
+                    .text_size(px(11.0))
+                    .text_color(rgb(TEXT_SUB))
+                    .child(format!("第 {page_no} / {page_count} 页")),
+            )
+            .child(
+                gpui::div()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(6.0))
+                    .bg(rgb(0x2B7BD3))
+                    .text_size(px(11.0))
+                    .text_color(rgb(0xFFFFFF))
+                    .hover(|s| s.bg(rgb(0x3D8BE3)))
+                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                        this.offset_page = this.offset_page.saturating_sub(1).max(1);
+                        cx.notify();
+                    }))
+                    .child("上一页"),
+            )
+            .child(
+                gpui::div()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(6.0))
+                    .bg(rgb(0x2B7BD3))
+                    .text_size(px(11.0))
+                    .text_color(rgb(0xFFFFFF))
+                    .hover(|s| s.bg(rgb(0x3D8BE3)))
+                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                        this.offset_page = (this.offset_page + 1).min(page_count);
+                        cx.notify();
+                    }))
+                    .child("下一页"),
+            ),
+    );
     col.into_any_element()
+}
+
+fn pick_button(
+    label: &'static str,
+    value: &'static str,
+    current: &str,
+    cx: &mut Context<SettingsWindow>,
+) -> gpui::AnyElement {
+    let active = current == value;
+    gpui::div()
+        .px_2()
+        .py_1()
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(if active {
+            rgba(TEXT_MAIN << 8 | 0xFF)
+        } else {
+            rgba(CARD_BORDER << 8 | 0xFF)
+        })
+        .text_size(px(11.0))
+        .hover(|s| s.bg(rgba(SIDEBAR_ITEM_HOVER)))
+        .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _, _, cx| {
+            this.offset_source = value.to_string();
+            this.offset_page = 1;
+            cx.notify();
+        }))
+        .child(label.to_string())
+        .into_any_element()
+}
+
+fn sort_button(
+    label: &'static str,
+    value: TrackOffsetSort,
+    current: TrackOffsetSort,
+    cx: &mut Context<SettingsWindow>,
+) -> gpui::AnyElement {
+    let active = value == current;
+    gpui::div()
+        .px_2()
+        .py_1()
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(if active {
+            rgba(TEXT_MAIN << 8 | 0xFF)
+        } else {
+            rgba(CARD_BORDER << 8 | 0xFF)
+        })
+        .text_size(px(11.0))
+        .hover(|s| s.bg(rgba(SIDEBAR_ITEM_HOVER)))
+        .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _, _, cx| {
+            this.offset_sort = value;
+            this.offset_page = 1;
+            cx.notify();
+        }))
+        .child(label.to_string())
+        .into_any_element()
 }
 
 fn offset_button(label: &'static str, delta: i64, cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
@@ -808,7 +1207,7 @@ fn about_page() -> gpui::AnyElement {
     col.into_any_element()
 }
 
-fn card_title(title: &'static str, desc: &'static str) -> gpui::AnyElement {
+fn card_title(title: &'static str, desc: &str) -> gpui::AnyElement {
     gpui::div()
         .flex()
         .flex_col()
@@ -1352,6 +1751,90 @@ fn stepper_row(
         .into_any_element()
 }
 
+/// 预设选择行：一组互斥按钮，点击即写回 config 并推进 revision。
+fn option_row(
+    label: &'static str,
+    desc: &'static str,
+    options: &'static [(&'static str, &'static str)],
+    current: &str,
+    on_select: std::sync::Arc<dyn Fn(String) + Send + Sync>,
+    cx: &mut Context<SettingsWindow>,
+) -> gpui::AnyElement {
+    let mut row = gpui::div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .p_3()
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+        .child(
+            gpui::div()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(gpui::div().text_size(px(12.0)).child(label.to_string()))
+                .child(
+                    gpui::div()
+                        .text_size(px(10.5))
+                        .text_color(rgb(TEXT_SUB))
+                        .child(desc.to_string()),
+                ),
+        );
+    let mut buttons = gpui::div().flex().flex_row().gap_1();
+    for (display, value) in options {
+        let selected = current == *value;
+        let value = value.to_string();
+        let on_select = on_select.clone();
+        buttons = buttons.child(
+            gpui::div()
+                .px_2()
+                .py_1()
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(if selected {
+                    rgba(TEXT_MAIN << 8 | 0xFF)
+                } else {
+                    rgba(CARD_BORDER << 8 | 0xFF)
+                })
+                .bg(if selected { rgba(0x00000010) } else { rgba(0x00000000) })
+                .text_size(px(11.0))
+                .hover(|s| s.bg(rgba(SIDEBAR_ITEM_HOVER)))
+                .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |_, _, _, cx| {
+                    on_select(value.clone());
+                    cx.notify();
+                }))
+                .child((*display).to_string()),
+        );
+    }
+    row = row.child(buttons);
+    row.into_any_element()
+}
+
+/// 小按钮 + 点击后通知窗口刷新（新设置控件统一走这里，保证 revision 后画面同步）。
+fn action_button_notify(
+    label: &'static str,
+    cx: &mut Context<SettingsWindow>,
+    on_click: impl Fn() + 'static,
+) -> gpui::AnyElement {
+    gpui::div()
+        .flex_none()
+        .px_2()
+        .py_1()
+        .rounded(px(6.0))
+        .bg(rgb(0x2B7BD3))
+        .hover(|s| s.bg(rgb(0x3D8BE3)))
+        .text_size(px(11.0))
+        .text_color(rgb(0xFFFFFF))
+        .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |_, _, _, cx| {
+            on_click();
+            cx.notify();
+        }))
+        .child(label.to_string())
+        .into_any_element()
+}
+
 /// 小按钮（匹配页/来源页动作）
 fn action_button(
     label: &'static str,
@@ -1728,3 +2211,439 @@ fn row_kv(label: &str, value: &str) -> gpui::AnyElement {
         )
         .into_any_element()
 }
+
+/// 播放器兼容参考：对齐原版“播放器兼容”说明页。
+fn player_compat_page() -> gpui::AnyElement {
+    let rows = [
+        ("网易云音乐", "cloudmusic", "完整", "需 InfLink-rs 补全精确进度与歌曲 ID"),
+        ("QQ 音乐", "qqmusic", "完整", "SMTC 提供标题/歌手/进度"),
+        ("酷狗音乐", "kugou", "有限", "部分版本进度不可靠，可用标题搜索兜底"),
+        ("酷我音乐", "kuwo", "有限", "取决于播放器注册的 SMTC 信息"),
+        ("Spotify", "spotify", "完整", "标题/歌手可用，歌词走在线匹配"),
+        ("foobar2000", "foobar", "有限", "需插件暴露 SMTC 会话"),
+        ("浏览器标签页", "chrome/msedge", "有限", "标签页作为媒体会话时可用"),
+        ("其他播放器", "", "视情况", "只要提供 SMTC 信息即可识别"),
+    ];
+    let mut col = gpui::div().flex().flex_col().gap_2().mt_4();
+    col = col.child(card_title(
+        "识别能力一览",
+        "歌词经 Windows 系统媒体接口（SMTC）读取；来源优先级在「播放源」页调整。",
+    ));
+    for (name, app_id, level, note) in rows {
+        col = col.child(
+            gpui::div()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .p_3()
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+                .child(
+                    gpui::div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(gpui::div().text_size(px(12.5)).child(name.to_string()))
+                        .child(
+                            gpui::div()
+                                .text_size(px(11.0))
+                                .text_color(rgb(0x2B7BD3))
+                                .child(format!("SMTC：{level}")),
+                        ),
+                )
+                .child(
+                    gpui::div()
+                        .text_size(px(10.5))
+                        .text_color(rgb(TEXT_SUB))
+                        .child(format!("{note} · AppId 关键字：{}", if app_id.is_empty() { "—" } else { app_id })),
+                ),
+        );
+    }
+    col.into_any_element()
+}
+
+/// 文字与颜色：字体家族/字重/前景色模式/预设色。
+fn typography_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
+    let (family, weight, mode, color, palette) = crate::config::peek(|c| {
+        (
+            c.font_family.clone(),
+            c.font_weight.clone(),
+            c.foreground_color_mode.clone(),
+            c.foreground_color.clone(),
+            c.color_palette.clone(),
+        )
+    });
+    let mut col = gpui::div().flex().flex_col().gap_2().mt_4();
+    col = col.child(card_title(
+        "歌词文字",
+        "字体与字重写入配置；覆盖层渲染需按 config.font_family / font_weight 取用。",
+    ));
+    col = col.child(option_row(
+        "字体家族",
+        "随包字体为思源黑体（Source Han Sans SC）",
+        &[
+            ("思源黑体", "Source Han Sans SC"),
+            ("微软雅黑 UI", "Microsoft YaHei UI"),
+            ("微软雅黑", "Microsoft YaHei"),
+            ("Segoe UI", "Segoe UI"),
+            ("Consolas", "Consolas"),
+        ],
+        &family,
+        std::sync::Arc::new(|v| crate::config::with(false, |c| c.font_family = v)),
+        cx,
+    ));
+    col = col.child(option_row(
+        "字重",
+        "对齐原版 FontWeight 选项",
+        &[
+            ("细", "Light"),
+            ("常规", "Normal"),
+            ("中等", "Medium"),
+            ("半粗", "SemiBold"),
+            ("粗体", "Bold"),
+        ],
+        &weight,
+        std::sync::Arc::new(|v| crate::config::with(false, |c| c.font_weight = v)),
+        cx,
+    ));
+
+    col = col.child(card_title(
+        "前景色",
+        "跟随系统 / 跟随背景 / 深色 / 浅色 / 自定义。",
+    ));
+    col = col.child(option_row(
+        "取色模式",
+        "ForegroundColorMode",
+        &[
+            ("跟随系统", "System"),
+            ("跟随背景", "Background"),
+            ("深色", "Dark"),
+            ("浅色", "Light"),
+            ("自定义", "Custom"),
+        ],
+        &mode,
+        std::sync::Arc::new(|v| crate::config::with(false, |c| {
+            c.foreground_color_mode = v.clone();
+            if v == "Dark" {
+                c.foreground_color = "#FF111827".into();
+            } else if v == "Light" {
+                c.foreground_color = "#FFFFFFFF".into();
+            }
+        })),
+        cx,
+    ));
+    col = col.child(
+        gpui::div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .p_3()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+            .child(gpui::div().text_size(px(11.5)).child("预设色板"))
+            .child({
+                let mut swatches = gpui::div().flex().flex_row().gap_1();
+                for preset in &palette {
+                    let value = preset.clone();
+                    let selected = value.eq_ignore_ascii_case(&color);
+                    swatches = swatches.child(
+                        gpui::div()
+                            .w(px(22.0))
+                            .h(px(22.0))
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(if selected {
+                                rgba(TEXT_MAIN << 8 | 0xFF)
+                            } else {
+                                rgba(CARD_BORDER << 8 | 0xFF)
+                            })
+                            .bg(parse_hex_rgb(&value))
+                            .hover(|s| s.border_color(rgba(TEXT_MAIN << 8 | 0xFF)))
+                            .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |_, _, _, cx| {
+                                crate::config::with(false, |c| {
+                                    c.foreground_color_mode = "Custom".into();
+                                    c.foreground_color = value.clone();
+                                });
+                                cx.notify();
+                            })),
+                    );
+                }
+                swatches
+            })
+            .child(
+                gpui::div()
+                    .text_size(px(10.5))
+                    .text_color(rgb(TEXT_SUB))
+                    .child(color.clone()),
+            ),
+    );
+    col.into_any_element()
+}
+
+/// 主题与色板：工具窗口主题 + 整组配色预设。
+fn theme_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
+    let (theme, palette_name) = crate::config::peek(|c| {
+        (c.tool_window_theme.clone(), c.color_palette_name.clone())
+    });
+    let mut col = gpui::div().flex().flex_col().gap_2().mt_4();
+    col = col.child(card_title(
+        "工具窗口主题",
+        "System 跟随系统明暗，Light/Dark 强制指定。",
+    ));
+    col = col.child(option_row(
+        "主题",
+        "原版 ToolWindowTheme",
+        &[("跟随系统", "System"), ("浅色", "Light"), ("深色", "Dark")],
+        &theme,
+        std::sync::Arc::new(|v| crate::config::with(false, |c| c.tool_window_theme = v)),
+        cx,
+    ));
+    col = col.child(card_title("色板预设", "一键切换整组提示色；不影响自定义前景色。"));
+    let palettes: &[(&str, &[&str])] = &[
+        ("默认", &["#FFFFFF", "#A1A1AA", "#18181B", "#EF4444", "#F97316", "#EAB308", "#22C55E", "#06B6D4", "#3B82F6", "#A855F7"]),
+        ("夜色", &["#E2E8F0", "#64748B", "#0F172A", "#F87171", "#FB923C", "#FACC15", "#4ADE80", "#22D3EE", "#60A5FA", "#C084FC"]),
+        ("晴空", &["#0F172A", "#475569", "#F8FAFC", "#DC2626", "#EA580C", "#CA8A04", "#16A34A", "#0891B2", "#2563EB", "#9333EA"]),
+        ("森林", &["#ECFDF5", "#6EE7B7", "#064E3B", "#FCA5A5", "#FDBA74", "#FDE047", "#34D399", "#5EEAD4", "#93C5FD", "#D8B4FE"]),
+    ];
+    for (name, colors) in palettes {
+        let selected = *name == palette_name;
+        let list: Vec<String> = colors.iter().map(|s| s.to_string()).collect();
+        let name_owned = name.to_string();
+        col = col.child(
+            gpui::div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .p_3()
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(if selected {
+                    rgba(TEXT_MAIN << 8 | 0xFF)
+                } else {
+                    rgba(CARD_BORDER << 8 | 0xFF)
+                })
+                .child(
+                    gpui::div()
+                        .text_size(px(12.0))
+                        .child(format!("{} · {}", name, if selected { "当前" } else { "" })),
+                )
+                .child(
+                    gpui::div()
+                        .flex()
+                        .flex_row()
+                        .gap_1()
+                        .child({
+                            let mut swatches = gpui::div().flex().flex_row().gap_1();
+                            for color in colors.iter().take(6) {
+                                swatches = swatches.child(
+                                    gpui::div()
+                                        .w(px(16.0))
+                                        .h(px(16.0))
+                                        .rounded_full()
+                                        .bg(parse_hex_rgb(color)),
+                                );
+                            }
+                            swatches
+                        })
+                        .child(action_button_notify("应用", cx, move || {
+                            crate::config::with(false, |c| {
+                                c.color_palette_name = name_owned.clone();
+                                c.color_palette = list.clone();
+                                c.foreground_color = list[0].clone();
+                            });
+                        })),
+                ),
+        );
+    }
+    col.into_any_element()
+}
+
+/// #RRGGBB / #AARRGGBB → GPUI 颜色；解析失败用中性灰。
+fn parse_hex_rgb(value: &str) -> gpui::Rgba {
+    let hex = value.trim_start_matches('#');
+    let (r, g, b) = if hex.len() >= 6 {
+        (
+            u8::from_str_radix(&hex[hex.len() - 6..hex.len() - 4], 16).unwrap_or(128),
+            u8::from_str_radix(&hex[hex.len() - 4..hex.len() - 2], 16).unwrap_or(128),
+            u8::from_str_radix(&hex[hex.len() - 2..], 16).unwrap_or(128),
+        )
+    } else {
+        (128, 128, 128)
+    };
+    rgb((0xFFu32 << 24) | ((r as u32) << 16) | ((g as u32) << 8) | b as u32)
+}
+
+/// 频谱调参页：23 个滑杆，按原版分组显示，改动即时写回 config。
+fn spectrum_tuning_page(this: &mut SettingsWindow, cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
+    let cfg = crate::config::peek(|c| c.clone());
+    let tuned = crate::config::clamp_spectrum(&cfg);
+    let mut col = gpui::div().flex().flex_col().gap_2().mt_4();
+    col = col.child(card_title(
+        "频谱调参（23 项）",
+        &format!(
+            "当前 {} 条 / {} - {} Hz / 刷新 {:.0}ms；改动自动保存，采集线程下一帧生效。",
+            tuned.bar_count, tuned.min_frequency as u32, tuned.max_frequency as u32,
+            tuned.update_interval_ms
+        ),
+    ));
+    col = col.child(
+        gpui::div()
+            .flex()
+            .flex_row()
+            .justify_between()
+            .p_3()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+            .child(
+                gpui::div()
+                    .text_size(px(11.0))
+                    .text_color(rgb(TEXT_SUB))
+                    .child("完整控制见「高级 → 打开调参」调试窗口；两者共用同一份参数。"),
+            )
+            .child(action_button_notify("恢复默认", cx, || {
+                crate::config::reset_spectrum_tuning();
+            })),
+    );
+    let mut group = "";
+    for (param, slider) in &this.spectrum_sliders {
+        if param.group() != group {
+            group = param.group();
+            col = col.child(
+                gpui::div()
+                    .mt_1()
+                    .text_size(px(12.0))
+                    .child(group.to_string()),
+            );
+        }
+        let value = param.value(&cfg);
+        let modified = (value - param.default_value()).abs() > 1e-9;
+        col = col.child(
+            gpui::div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .child(gpui::div().w(px(140.0)).flex_none().text_size(px(11.5)).child(param.label().to_string()))
+                .child(gpui::div().flex_1().min_w_0().child(Slider::new(slider)))
+                .child(
+                    gpui::div()
+                        .w(px(78.0))
+                        .flex_none()
+                        .text_size(px(11.0))
+                        .text_color(if modified { rgb(0x2B7BD3) } else { rgb(TEXT_SUB) })
+                        .child(format!("{value:.4}")),
+                ),
+        );
+    }
+    col.into_any_element()
+}
+
+/// 显示器选择：空列表 = 全部显示器；勾选后仅列出的显示器显示歌词。
+fn display_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
+    let selected = crate::config::peek(|c| c.selected_display_ids.clone());
+    let displays = available_displays();
+    let mut col = gpui::div().flex().flex_col().gap_2().mt_4();
+    col = col.child(card_title(
+        "显示范围",
+        "默认在所有显示器上显示；勾选后只在选择器的显示器上显示（需 UI 层按此字段过滤）。",
+    ));
+    col = col.child(toggle_row(
+        "所有显示器",
+        "清空显示器白名单，跟随系统",
+        selected.is_empty(),
+        |_, _, _| {
+            crate::config::with(false, |c| c.selected_display_ids.clear());
+        },
+    ));
+    if displays.is_empty() {
+        col = col.child(
+            gpui::div()
+                .p_3()
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+                .text_size(px(11.5))
+                .text_color(rgb(TEXT_SUB))
+                .child("未能枚举显示器，可稍后重试或直接编辑配置中的 selected_display_ids。"),
+        );
+    }
+    for id in displays {
+        let checked = selected.iter().any(|s| s == &id);
+        let value = id.clone();
+        col = col.child(
+            gpui::div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .p_3()
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(rgba(CARD_BORDER << 8 | 0xFF))
+                .child(gpui::div().text_size(px(12.0)).child(id.clone()))
+                .child(action_button_notify(if checked { "取消选择" } else { "选择" }, cx, move || {
+                    crate::config::with(false, |c| {
+                        if let Some(pos) = c.selected_display_ids.iter().position(|s| s == &value) {
+                            c.selected_display_ids.remove(pos);
+                        } else {
+                            c.selected_display_ids.push(value.clone());
+                        }
+                    });
+                })),
+        );
+    }
+    let _ = cx;
+    col.into_any_element()
+}
+
+/// 枚举系统显示器设备名（Win32 EnumDisplayMonitors）；失败时返回空列表。
+fn available_displays() -> Vec<String> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::core::BOOL;
+        use windows::Win32::Foundation::{LPARAM, RECT};
+        use windows::Win32::Graphics::Gdi::{
+            EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
+        };
+        unsafe extern "system" fn on_monitor(
+            monitor: HMONITOR,
+            _: HDC,
+            _: *mut RECT,
+            data: LPARAM,
+        ) -> BOOL {
+            let list = &mut *(data.0 as *mut Vec<String>);
+            let mut info = MONITORINFOEXW::default();
+            info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+            if GetMonitorInfoW(monitor, &mut info.monitorInfo as *mut MONITORINFO).as_bool() {
+                let name = String::from_utf16_lossy(&info.szDevice)
+                    .trim_end_matches('\0')
+                    .to_string();
+                if !name.is_empty() {
+                    list.push(name);
+                }
+            }
+            BOOL(1)
+        }
+        let mut list: Vec<String> = Vec::new();
+        unsafe {
+            let _ = EnumDisplayMonitors(
+                None,
+                None,
+                Some(on_monitor),
+                LPARAM(&mut list as *mut Vec<String> as isize),
+            );
+        }
+        list
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Vec::new()
+    }
+}
+

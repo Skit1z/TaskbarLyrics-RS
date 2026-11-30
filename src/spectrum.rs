@@ -1,20 +1,44 @@
-//! 频谱：WASAPI 环回采集默认输出设备 → FFT → 对数频带映射 → 攻击/释放平滑 →
-//! 共享条值（覆盖层背景渲染 + 频谱调试窗口）。对齐原版 SystemAudioSpectrumService：
-//! 条数 8..=32（默认 32）、默认频带 28Hz..4kHz、失败退避重试（100ms→2s）。
+//! 频谱：WASAPI 环回采集默认输出设备 → FFT → 对数频带映射 → 自适应峰值 / 噪声门 /
+//! 输出曲线 → 后端与前端两段 attack-release → 共享条值（覆盖层渲染 + 调试窗口）。
+//! 23 个参数全部来自 `config::SpectrumTuningParams`（对齐原版 SpectrumTuningSettings），
+//! 采集失败 100ms→2s 退避重试，默认输出设备切换后自动重开采集会话。
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
+use std::time::Instant;
 
-const FFT_SIZE: usize = 2048;
+use crate::config::SpectrumTuningParams;
+
+const FFT_MAX: usize = 2048;
 const CAPTURE_RETRY_BASE_MS: u64 = 100;
 const CAPTURE_RETRY_MAX_MS: u64 = 2000;
+const DEFAULT_DEVICE_CHECK_MS: u64 = 2000;
 
-/// 平滑后的条值 0.0..=1.0（渲染与调试窗口读取）
+/// 前端平滑后的条值 0.0..=1.0（渲染与调试窗口读取）
 static BARS: Mutex<Vec<f32>> = Mutex::new(Vec::new());
-/// 最近一次频带计算前的原始峰值（调试窗口看裸数据）
+/// 后端归一化后的条值（调试窗口看裸数据）
 static RAW_BARS: Mutex<Vec<f32>> = Mutex::new(Vec::new());
 static SAMPLE_RATE: Mutex<u32> = Mutex::new(48_000);
 static STARTED: AtomicBool = AtomicBool::new(false);
+/// 暂停时条值回落（main/ui 在播放状态变化时调用 `set_playing`）。
+static PLAYING: AtomicBool = AtomicBool::new(true);
+/// 自适应峰值持有量（原版 _adaptivePeak）。
+static ADAPTIVE_PEAK: Mutex<f64> = Mutex::new(0.06);
+
+/// 播放状态变化：暂停时停止取频谱并让条值平滑回落到 0。
+pub fn set_playing(playing: bool) {
+    PLAYING.store(playing, Ordering::SeqCst);
+}
+
+/// 前端视觉参数（最小条高 px / 条高范围 px / 不透明度）供覆盖层渲染使用。
+pub fn bar_style() -> (f32, f32, f32) {
+    let t = crate::config::spectrum_params();
+    (
+        t.min_bar_height as f32,
+        t.bar_height_range as f32,
+        t.bar_opacity as f32,
+    )
+}
 
 /// 应用启动时调用：拉起采集线程（失败只打日志，条值保持空——渲染层自然隐藏）。
 pub fn start() {
@@ -53,16 +77,35 @@ pub fn debug_snapshot() -> (u32, Vec<f32>, Vec<f32>) {
     )
 }
 
-fn tuning() -> (u32, f64, f64) {
-    crate::config::peek(|c| (c.spectrum_bars, c.spectrum_min_freq, c.spectrum_max_freq))
+/// 当前参数（已经按原版 ApplyTuning 的规则钳制）。
+fn tuning() -> SpectrumTuningParams {
+    crate::config::spectrum_params()
 }
 
 // ===== 采集 =====
 
+fn current_default_device_id() -> anyhow::Result<String> {
+    use windows::Win32::Media::Audio::{
+        eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator,
+    };
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+
+    unsafe {
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
+        let id = device.GetId()?;
+        // PWSTR 由 COM 分配；调用方负责释放，失败时留空（跳过本次切换检测）。
+        let text = id.to_string().unwrap_or_default();
+        windows::Win32::System::Com::CoTaskMemFree(Some(id.0 as *const std::ffi::c_void));
+        Ok(text)
+    }
+}
+
 fn run_capture_session() -> anyhow::Result<()> {
     use windows::Win32::Media::Audio::{
         eConsole, eRender, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator,
-        MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED, WAVEFORMATEX,
+        MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED,
     };
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
@@ -75,6 +118,11 @@ fn run_capture_session() -> anyhow::Result<()> {
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
         let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
+        let active_device_id = device.GetId().ok().and_then(|id| {
+            let text = id.to_string().unwrap_or_default();
+            windows::Win32::System::Com::CoTaskMemFree(Some(id.0 as *const std::ffi::c_void));
+            Some(text)
+        });
         let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
 
         let format_ptr = client.GetMixFormat()?;
@@ -97,12 +145,42 @@ fn run_capture_session() -> anyhow::Result<()> {
         let capture: IAudioCaptureClient = client.GetService()?;
         client.Start()?;
 
-        let mut ring: Vec<f32> = Vec::with_capacity(FFT_SIZE * 2);
+        let mut ring: Vec<f32> = Vec::with_capacity(FFT_MAX * 2);
         let mut frame_buf: Vec<f32> = Vec::new();
+        let mut last_process = Instant::now();
+        let mut next_device_check = Instant::now()
+            + std::time::Duration::from_millis(DEFAULT_DEVICE_CHECK_MS);
 
         loop {
+            // 尽力而为的设备切换检测：默认输出设备变了就结束本会话，外层退避后重开。
+            if Instant::now() >= next_device_check {
+                next_device_check = Instant::now()
+                    + std::time::Duration::from_millis(DEFAULT_DEVICE_CHECK_MS);
+                if let (Some(active), Some(current)) =
+                    (active_device_id.as_deref(), current_default_device_id().ok())
+                {
+                    if !active.is_empty()
+                        && !current.is_empty()
+                        && !active.eq_ignore_ascii_case(&current)
+                    {
+                        eprintln!("[spectrum] default render device changed, restarting capture");
+                        break;
+                    }
+                }
+            }
+
             // windows 0.61：GetNextPacketSize 直接返回 Result<u32>
             if capture.GetNextPacketSize()? == 0 {
+                // 暂停/静音时没有新包也要推进回落动画（不跑 FFT）。
+                let params = tuning();
+                let interval = std::time::Duration::from_millis(
+                    params.update_interval_ms.max(16) as u64,
+                );
+                let window = params.sample_window.max(512) as usize;
+                if last_process.elapsed() >= interval && ring.len() >= window {
+                    process_frame(&ring[ring.len() - window..], sample_rate);
+                    last_process = Instant::now();
+                }
                 std::thread::sleep(std::time::Duration::from_millis(5));
                 continue;
             }
@@ -126,17 +204,22 @@ fn run_capture_session() -> anyhow::Result<()> {
                     frame_buf.push(sum / channels as f32);
                 }
                 ring.extend_from_slice(&frame_buf);
-                if ring.len() > FFT_SIZE * 2 {
-                    let excess = ring.len() - FFT_SIZE;
+                if ring.len() > FFT_MAX * 2 {
+                    let excess = ring.len() - FFT_MAX;
                     ring.drain(0..excess);
                 }
-                if ring.len() >= FFT_SIZE {
-                    process_frame(&ring[ring.len() - FFT_SIZE..], sample_rate);
+                let params = tuning();
+                let interval = std::time::Duration::from_millis(params.update_interval_ms.max(16) as u64);
+                if last_process.elapsed() >= interval && ring.len() >= params.sample_window.max(512) as usize {
+                    let window = params.sample_window.max(512) as usize;
+                    process_frame(&ring[ring.len() - window..], sample_rate);
+                    last_process = Instant::now();
                 }
             }
             capture.ReleaseBuffer(n as u32)?;
         }
     }
+    Ok(())
 }
 
 // ===== FFT + 频带映射 =====
@@ -189,54 +272,135 @@ fn fft_inplace(re: &mut [f32], im: &mut [f32]) {
     }
 }
 
-/// 一帧 FFT → 频带条值 → 平滑 → 发布。
-fn process_frame(samples: &[f32], sample_rate: u32) {
-    let n = samples.len(); // = FFT_SIZE
+/// FFT 幅度（Hann 窗 + 2/N 缩放，对齐原版 CalculateFftMagnitudes）。
+fn fft_magnitudes(samples: &[f32]) -> Vec<f32> {
+    let n = samples.len();
     let mut re: Vec<f32> = samples.to_vec();
     let mut im = vec![0.0f32; n];
-    // Hann 窗抑制频谱泄漏
-    for i in 0..n {
-        let w = 0.5 * (1.0 - (2.0 * std::f32::consts::PI * i as f32 / (n - 1) as f32).cos());
-        re[i] *= w;
+    if n > 1 {
+        for i in 0..n {
+            let w = 0.5 * (1.0 - (2.0 * std::f32::consts::PI * i as f32 / (n - 1) as f32).cos());
+            re[i] *= w;
+        }
     }
     fft_inplace(&mut re, &mut im);
+    let scale = 2.0 / n.max(1) as f32;
+    let mut mags = vec![0.0f32; n / 2 + 1];
+    for (i, mag) in mags.iter_mut().enumerate().skip(1) {
+        *mag = (re[i] * re[i] + im[i] * im[i]).sqrt() * scale;
+    }
+    mags
+}
 
-    let mags: Vec<f32> = (0..n / 2)
-        .map(|i| (re[i] * re[i] + im[i] * im[i]).sqrt())
-        .collect();
+/// 几何频带边界（含频率分布偏置 exponent = 2^bias，对齐原版 CalculateBars）。
+fn band_edges(count: usize, min_f: f64, max_f: f64, bias: f64) -> Vec<(f64, f64)> {
+    let exponent = 2f64.powf(bias.clamp(-1.0, 1.0));
+    let ratio = (max_f / min_f.max(1.0)).max(1.0001);
+    (0..count)
+        .map(|band| {
+            let start = (band as f64 / count as f64).powf(exponent);
+            let end = ((band + 1) as f64 / count as f64).powf(exponent);
+            (min_f * ratio.powf(start), min_f * ratio.powf(end))
+        })
+        .collect()
+}
 
-    let (count, min_f, max_f) = tuning();
-    let count = count.clamp(8, 32) as usize;
-    let min_f = min_f.max(20.0);
-    let max_f = max_f.max(min_f + 100.0).min(sample_rate as f64 / 2.0 * 0.92);
-    let nyquist = (sample_rate / 2) as f64;
+/// 后端条值：频带加权 → 增益 → 自适应峰值 → 噪声门 → 输出曲线。
+/// `adaptive_peak` 跨帧持有（原版 _adaptivePeak），本函数是纯逻辑便于单测。
+fn backend_bars(
+    mags: &[f32],
+    sample_rate: u32,
+    t: &SpectrumTuningParams,
+    adaptive_peak: &mut f64,
+) -> Vec<f32> {
+    let count = t.bar_count.clamp(8, 32) as usize;
+    let nyquist = (sample_rate as f64 / 2.0).max(1000.0);
+    let max_available = 20_000.0f64.min(nyquist * 0.92);
+    let max_f = t.max_frequency.clamp(t.min_frequency + 1.0, max_available.max(t.min_frequency + 1.0));
+    let min_f = t.min_frequency.clamp(20.0, max_f - 1.0);
+    let min_f = min_f.min(max_f - 1.0);
 
-    // 几何等比分频带
-    let log_lo = min_f.log2();
-    let log_hi = max_f.log2();
-    let mut new_bars = vec![0.0f32; count];
-    for (bi, bar) in new_bars.iter_mut().enumerate() {
-        let f_lo = 2f64.powf(log_lo + (log_hi - log_lo) * bi as f64 / count as f64);
-        let f_hi = 2f64.powf(log_lo + (log_hi - log_lo) * (bi + 1) as f64 / count as f64);
-        let bin_lo = ((f_lo / nyquist * (n / 2) as f64) as usize).min(n / 2 - 1);
-        let bin_hi = (((f_hi / nyquist * (n / 2) as f64) as usize).max(bin_lo + 1)).min(n / 2);
-        let peak = mags[bin_lo..bin_hi].iter().cloned().fold(0.0f32, f32::max);
-        // 归一化：FFT_SIZE 幅度下典型音乐峰值约 5..30，取经验增益并压顶
-        *bar = (peak * 0.35).clamp(0.0, 1.0);
+    let edges = band_edges(count, min_f, max_f, t.frequency_distribution_bias);
+    // mags 长度为 n/2+1，反推原始采样窗口长度用于频率→bin 映射。
+    let fft_len = (mags.len().saturating_sub(1) * 2).max(1) as f64;
+    let mut bands = vec![0.0f32; count];
+    let mut peak = 0.0f32;
+    for (band, (start_f, end_f)) in edges.iter().enumerate() {
+        let start_bin = ((start_f * fft_len / sample_rate as f64).floor() as usize).max(1);
+        let end_bin = ((end_f * fft_len / sample_rate as f64).ceil() as usize)
+            .min(mags.len().saturating_sub(1));
+        if end_bin < start_bin {
+            continue;
+        }
+        let mut weighted = 0.0f64;
+        let mut weight_total = 0.0f64;
+        for bin in start_bin..=end_bin {
+            let freq = bin as f64 * sample_rate as f64 / fft_len;
+            let weight = t.frequency_weight_base
+                + (freq.max(2.0) / min_f).log2() * t.frequency_weight_slope;
+            weighted += mags[bin] as f64 * weight.max(0.75);
+            weight_total += 1.0;
+        }
+        let magnitude = if weight_total > 0.0 {
+            (weighted / weight_total) as f32
+        } else {
+            0.0
+        };
+        let gain = (t.low_band_gain + band as f64 * t.band_gain_step) as f32;
+        bands[band] = magnitude * gain;
+        peak = peak.max(bands[band]);
     }
 
-    *RAW_BARS.lock().unwrap() = new_bars.clone();
+    // 自适应峰值：跟随瞬时峰值，按 peak_decay 缓慢回落，并受 floor/ceiling 约束。
+    let peak_f64 = peak as f64;
+    *adaptive_peak = peak_f64
+        .max(*adaptive_peak * t.peak_decay)
+        .clamp(t.peak_floor, t.peak_ceiling);
+    let denom = adaptive_peak.max(1e-6);
+    let noise_floor = t.noise_floor as f32;
+    for value in bands.iter_mut() {
+        let normalized = (*value / denom as f32).clamp(0.0, 1.35);
+        let gated = (normalized - noise_floor).max(0.0) / (1.0 - noise_floor).max(0.001);
+        *value = gated.powf(t.output_curve as f32).clamp(0.0, 1.0);
+    }
+    bands
+}
 
-    // 攻击/释放平滑（响上去快、落下来慢）
+/// 前端 attack-release（原版 WebView 的 rise/fall，本实现直接作用于发布条值）。
+fn smooth_bars(current: &mut Vec<f32>, target: &[f32], rise: f64, fall: f64) {
+    if current.len() != target.len() {
+        current.resize(target.len(), 0.0);
+    }
+    for (value, goal) in current.iter_mut().zip(target.iter()) {
+        let k = if *goal > *value { rise } else { fall };
+        *value += (*goal - *value) * k as f32;
+    }
+}
+
+/// 一帧 FFT → 后端归一化 → 前端 attack-release → 发布。
+fn process_frame(samples: &[f32], sample_rate: u32) {
+    let t = tuning();
+    let count = t.bar_count.clamp(8, 32) as usize;
+    let mut adaptive = *ADAPTIVE_PEAK.lock().unwrap();
+
+    if !PLAYING.load(Ordering::SeqCst) {
+        // 暂停回落：清零原始值，条值按前端 fall 平滑归零，不跑 FFT。
+        adaptive = t.peak_initial.max(t.peak_floor);
+        let zeros = vec![0.0f32; count];
+        *RAW_BARS.lock().unwrap() = zeros.clone();
+        let mut bars = BARS.lock().unwrap();
+        smooth_bars(&mut bars, &zeros, t.frontend_rise, t.frontend_fall);
+        drop(bars);
+        *ADAPTIVE_PEAK.lock().unwrap() = adaptive;
+        return;
+    }
+
+    let mags = fft_magnitudes(samples);
+    let backend = backend_bars(&mags, sample_rate, &t, &mut adaptive);
+    *ADAPTIVE_PEAK.lock().unwrap() = adaptive;
+    *RAW_BARS.lock().unwrap() = backend.clone();
     let mut bars = BARS.lock().unwrap();
-    if bars.len() != count {
-        *bars = vec![0.0; count];
-    }
-    for i in 0..count {
-        let target = new_bars[i];
-        let k = if target > bars[i] { 0.55 } else { 0.12 };
-        bars[i] += (target - bars[i]) * k;
-    }
+    smooth_bars(&mut bars, &backend, t.frontend_rise, t.frontend_fall);
 }
 
 #[cfg(test)]
@@ -266,68 +430,101 @@ mod tests {
 
     #[test]
     fn band_mapping_covers_log_range() {
-        // 直接测发布逻辑的频带边界一致性：条值数量与范围压顶
-        let bars = vec![0.5f32; 32];
-        assert_eq!(bars.len(), 32);
+        let edges = band_edges(8, 28.0, 4000.0, 0.0);
+        assert_eq!(edges.len(), 8);
+        assert!((edges.first().unwrap().0 - 28.0).abs() < 1e-6);
+        assert!((edges.last().unwrap().1 - 4000.0).abs() < 1e-6);
+        for pair in edges.windows(2) {
+            assert!((pair[0].1 - pair[1].0).abs() < 1e-6);
+        }
+        // 偏置为正时低频段被压缩、高频段被拉宽（与原版 2^bias 一致）
+        let biased = band_edges(8, 28.0, 4000.0, 1.0);
+        assert!(biased[0].1 < edges[0].1);
+    }
+
+    #[test]
+    fn backend_bars_apply_peak_noise_curve_and_bar_count() {
+        let mut t = crate::config::clamp_spectrum(&crate::config::Config::default());
+        let mags = vec![0.08f32; 1025];
+        let mut peak = 0.06;
+        let normal = backend_bars(&mags, 48_000, &t, &mut peak);
+        assert_eq!(normal.len(), 32);
+        assert!(normal.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+
+        let mut gated = t;
+        gated.noise_floor = 0.25;
+        let with_gate = backend_bars(&mags, 48_000, &gated, &mut peak);
+        assert!(with_gate.iter().zip(&normal).all(|(a, b)| a <= b));
+
+        let mut curved = t;
+        curved.output_curve = 0.25;
+        let with_curve = backend_bars(&mags, 48_000, &curved, &mut peak);
+        assert!(with_curve.iter().zip(&normal).all(|(a, b)| a >= b));
+
+        t.bar_count = 8;
+        t.min_frequency = 20.0;
+        t.max_frequency = 20_000.0;
+        assert_eq!(backend_bars(&mags, 48_000, &t, &mut peak).len(), 8);
+    }
+
+    #[test]
+    fn attack_and_release_use_configured_rates() {
+        let mut current = vec![0.0f32, 1.0];
+        let target = vec![1.0f32, 0.0];
+        smooth_bars(&mut current, &target, 0.5, 0.1);
+        assert!((current[0] - 0.5).abs() < 1e-6);
+        assert!((current[1] - 0.9).abs() < 1e-6);
     }
 }
 
 // ===== 频谱调试窗口（托盘"频谱调试"，原版 SpectrumTuningWindow 对位） =====
 
 use gpui_kit as gpui;
+use gpui_kit::StatefulInteractiveElement;
 use gpui_kit::{
-    px, rgb, rgba, size, AppContext, Bounds, Context, Entity, IntoElement, ParentElement, Render,
-    Styled, TitlebarOptions, WindowBounds, WindowKind, WindowOptions,
+    px, rgb, size, AppContext, Bounds, Context, Entity, InteractiveElement, IntoElement,
+    ParentElement, Render, Styled, TitlebarOptions, WindowBounds, WindowKind, WindowOptions,
 };
 
 use gpui_kit::component::slider::{SliderEvent, SliderState, SliderValue};
 
+use crate::config::SpectrumParam;
+
 struct SpectrumDebug {
-    bars_slider: Entity<SliderState>,
-    lo_slider: Entity<SliderState>,
-    hi_slider: Entity<SliderState>,
+    /// 23 个参数滑杆，按原版分组渲染；全部直接写回 config 并推进 revision。
+    sliders: Vec<(SpectrumParam, Entity<SliderState>)>,
 }
 
 static mut DEBUG_HANDLE: Option<gpui::AnyWindowHandle> = None;
 
 impl SpectrumDebug {
     fn new(window: &mut gpui::Window, cx: &mut Context<Self>) -> Self {
-        let (bars, lo, hi) = crate::config::peek(|c| {
-            (c.spectrum_bars as f32, c.spectrum_min_freq as f32, c.spectrum_max_freq as f32)
-        });
-        let bars_slider = cx.new(|_| SliderState::new().min(8.0).max(32.0).step(1.0));
-        bars_slider.update(cx, |s, cx| {
-            s.set_value(SliderValue::Single(bars), window, cx);
-        });
-        let lo_slider = cx.new(|_| SliderState::new().min(20.0).max(2000.0).step(1.0));
-        lo_slider.update(cx, |s, cx| {
-            s.set_value(SliderValue::Single(lo), window, cx);
-        });
-        let hi_slider = cx.new(|_| SliderState::new().min(500.0).max(16000.0).step(10.0));
-        hi_slider.update(cx, |s, cx| {
-            s.set_value(SliderValue::Single(hi), window, cx);
-        });
-        cx.subscribe(&bars_slider, |_, _, ev: &SliderEvent, cx| {
-            if let Some(v) = slider_end(ev) {
-                crate::config::with(true, |c| c.spectrum_bars = v.round() as u32);
-                cx.notify();
-            }
-        })
-        .detach();
-        cx.subscribe(&lo_slider, |_, _, ev: &SliderEvent, cx| {
-            if let Some(v) = slider_end(ev) {
-                crate::config::with(true, |c| c.spectrum_min_freq = v as f64);
-                cx.notify();
-            }
-        })
-        .detach();
-        cx.subscribe(&hi_slider, |_, _, ev: &SliderEvent, cx| {
-            if let Some(v) = slider_end(ev) {
-                crate::config::with(true, |c| c.spectrum_max_freq = v as f64);
-                cx.notify();
-            }
-        })
-        .detach();
+        let cfg = crate::config::peek(|c| c.clone());
+        let mut sliders = Vec::new();
+        for param in crate::config::SPECTRUM_PARAMS {
+            let (min, max, step) = param.range();
+            let slider = cx.new(|_| {
+                SliderState::new()
+                    .min(min as f32)
+                    .max(max as f32)
+                    .step(step as f32)
+            });
+            slider.update(cx, |s, cx| {
+                s.set_value(
+                    SliderValue::Single(param.value(&cfg) as f32),
+                    window,
+                    cx,
+                );
+            });
+            cx.subscribe(&slider, move |_, _, ev: &SliderEvent, cx| {
+                if let Some(v) = slider_end(ev) {
+                    crate::config::set_spectrum_param(param, v as f64);
+                    cx.notify();
+                }
+            })
+            .detach();
+            sliders.push((param, slider));
+        }
 
         // 调试窗口自刷新（渲染条形预览 + 数值行）
         cx.spawn(async move |this, cx| {
@@ -340,19 +537,13 @@ impl SpectrumDebug {
         })
         .detach();
 
-        Self {
-            bars_slider,
-            lo_slider,
-            hi_slider,
-        }
+        Self { sliders }
     }
 }
 
 fn slider_end(ev: &SliderEvent) -> Option<f32> {
     match ev {
-        SliderEvent::Change(v) => Some(v.end()),
-        SliderEvent::Release(v) => Some(v.end()),
-        _ => None,
+        SliderEvent::Change(v) | SliderEvent::Release(v) => Some(v.end()),
     }
 }
 
@@ -384,17 +575,18 @@ fn slider_row(label: &str, slider: &Entity<SliderState>, value_text: String) -> 
 impl Render for SpectrumDebug {
     fn render(&mut self, _window: &mut gpui::Window, _cx: &mut Context<Self>) -> impl IntoElement {
         use crate::config;
-        let (bars, lo, hi) = config::peek(|c| {
-            (c.spectrum_bars, c.spectrum_min_freq, c.spectrum_max_freq)
-        });
+        let cfg = config::peek(|c| c.clone());
+        let tuned = config::spectrum_params();
         let (_rate, values, raws) = debug_snapshot();
 
         let mut col = gpui::div()
+            .id("spectrum-debug-scroll")
             .flex()
             .flex_col()
             .size_full()
             .gap_2()
             .p_4()
+            .overflow_y_scroll()
             .bg(rgb(0x0A0A0A))
             .text_color(rgb(0xF8FAFC))
             .font_family("Microsoft YaHei UI");
@@ -403,24 +595,38 @@ impl Render for SpectrumDebug {
             gpui::div()
                 .text_size(px(14.0))
                 .text_color(rgb(0x34D399))
-                .child("频谱调试 · 实时条值与调参"),
+                .child(format!(
+                    "频谱调试 · {} 条 / {} Hz - {} Hz / {:.0}ms",
+                    tuned.bar_count, tuned.min_frequency as u32,
+                    tuned.max_frequency as u32, tuned.update_interval_ms
+                )),
+        );
+        col = col.child(
+            gpui::div()
+                .text_size(px(10.5))
+                .text_color(rgb(0x94A3B8))
+                .child("23 项参数与设置页「频谱调参」共用，改动自动保存并即时生效。"),
         );
 
-        col = col.child(slider_row(
-            "条数",
-            &self.bars_slider,
-            format!("{bars}"),
-        ));
-        col = col.child(slider_row(
-            "最低频率",
-            &self.lo_slider,
-            format!("{lo:.0} Hz"),
-        ));
-        col = col.child(slider_row(
-            "最高频率",
-            &self.hi_slider,
-            format!("{hi:.0} Hz"),
-        ));
+        let mut group = "";
+        for (param, slider) in &self.sliders {
+            if param.group() != group {
+                group = param.group();
+                col = col.child(
+                    gpui::div()
+                        .mt_1()
+                        .text_size(px(11.5))
+                        .text_color(rgb(0x34D399))
+                        .child(group.to_string()),
+                );
+            }
+            let value = param.value(&cfg);
+            col = col.child(slider_row(
+                param.label(),
+                slider,
+                format!("{value:.4}").trim_end_matches('0').trim_end_matches('.').to_string(),
+            ));
+        }
 
         // 条形预览（canvas 手绘，1:1 展示当前条值；canvas 需 'static，数据克隆进闭包）
         let preview_values = values.clone();
