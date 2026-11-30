@@ -3,22 +3,28 @@
 //! EnumWindows 按 PID+标题过滤找到。歌词窗口覆盖任务栏左侧、置顶、可交互但不抢焦点；
 //! 全程物理像素，不受 DPI 缩放影响（手册 6.1 模式）。
 
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::Once;
+
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, ScreenToClient, GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    ClientToScreen, ScreenToClient, GetMonitorInfoW, MonitorFromWindow, HMONITOR, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, EnumChildWindows, FindWindowW, GetAncestor, GetClassNameW, GetClientRect, GetForegroundWindow,
-    GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowRect,
-    GetWindowTextW, GetWindowThreadProcessId, IsWindow, IsWindowVisible, GA_ROOTOWNER, GW_HWNDPREV,
-    PostMessageW, SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, GWL_EXSTYLE, GWL_STYLE,
-    HWND_TOPMOST, SM_CYSCREEN, SM_CXSCREEN, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    SWP_NOACTIVATE, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SW_HIDE, SW_SHOWNOACTIVATE, WS_BORDER, WS_CAPTION, WS_CHILD, WS_DLGFRAME, WS_EX_NOACTIVATE,
-    WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME, WM_CONTEXTMENU, GA_PARENT,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, EnumWindows, EnumChildWindows, FindWindowExW, FindWindowW,
+    GetAncestor, GetClassNameW, GetClientRect, GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindow,
+    GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+    LoadCursorW, PostMessageW, RegisterClassExW, RegisterWindowMessageW, SetParent, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, SystemParametersInfoW, TranslateMessage, WNDCLASSEXW, GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE,
+    GW_HWNDPREV, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, MSG, PBT_APMRESUMEAUTOMATIC, SM_CYSCREEN,
+    SM_CXSCREEN, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_CONTEXTMENU,
+    WM_DISPLAYCHANGE, WM_POWERBROADCAST, WM_SETTINGCHANGE, WS_BORDER, WS_CAPTION, WS_CHILD, WS_DLGFRAME,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME, GA_PARENT,
 };
 
 /// 显示/隐藏标题为 `title` 的窗口（托盘"显示/隐藏歌词"）。
@@ -495,6 +501,524 @@ fn taskbar_on_screen(bar: RECT, monitor: RECT) -> bool {
     let width = bar.right.min(monitor.right) - bar.left.max(monitor.left);
     let height = bar.bottom.min(monitor.bottom) - bar.top.max(monitor.top);
     width > 2 && height > 2
+}
+
+// ---------------------------------------------------------------------------
+// 任务栏枚举 / 多显示器 / 四边几何
+// 对齐原版 EmbeddedTaskbarAnchor.FindTaskbar（641-687）、
+// TaskbarPlacementService.ResolveTaskbarBounds（207-252）、EmbeddedTaskbarPosition（19-25）。
+// 所有矩形均为物理像素、虚拟桌面坐标；不依赖 DPI 缩放。
+// ---------------------------------------------------------------------------
+
+/// 任务栏贴靠的显示器边。
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Edge {
+    Bottom,
+    Top,
+    Left,
+    Right,
+}
+
+impl Edge {
+    /// 竖屏任务栏（左/右）沿垂直方向排布歌词。
+    pub fn is_vertical(self) -> bool {
+        matches!(self, Edge::Left | Edge::Right)
+    }
+}
+
+/// `taskbar_rect_ex()` 的公开结果。
+#[derive(Copy, Clone, Debug)]
+pub struct TaskbarRectInfo {
+    /// 选中的 `Shell_TrayWnd` / `Shell_SecondaryTrayWnd` 句柄值（0 无效）。
+    pub hwnd: isize,
+    /// 任务栏在虚拟桌面上的实际窗口矩形。
+    pub rect: RECT,
+    /// 该任务栏所在显示器的物理矩形。
+    pub monitor_rect: RECT,
+    /// 同一显示器的工作区矩形（任务栏让出的区域之外）。
+    pub work_area: RECT,
+    /// 任务栏贴靠的边。
+    pub edge: Edge,
+    /// 是否为 `Shell_TrayWnd`（主任务栏）。
+    pub primary: bool,
+}
+
+fn rect_width(rect: RECT) -> i32 {
+    (rect.right - rect.left).max(0)
+}
+
+fn rect_height(rect: RECT) -> i32 {
+    (rect.bottom - rect.top).max(0)
+}
+
+/// 纯函数：仅凭任务栏矩形推断贴靠边。
+/// 横条宽 >= 高，靠上/靠下以虚拟桌面原点 (0,0) 为界；副显示器上的精确判定
+/// 请用 `taskbar_edge_in(rect, monitor_rect)`（`taskbar_rect_ex()` 内部即用此函数）。
+pub fn taskbar_edge(rect: RECT) -> Edge {
+    let w = rect_width(rect);
+    let h = rect_height(rect);
+    if w >= h {
+        if rect.top <= h { Edge::Top } else { Edge::Bottom }
+    } else if rect.left <= w {
+        Edge::Left
+    } else {
+        Edge::Right
+    }
+}
+
+/// 纯函数：结合显示器矩形精确判定四边（对负坐标副显示器同样正确）。
+pub fn taskbar_edge_in(rect: RECT, monitor: RECT) -> Edge {
+    let w = rect_width(rect);
+    let h = rect_height(rect);
+    if w >= h {
+        let to_top = (rect.top - monitor.top).abs();
+        let to_bottom = (monitor.bottom - rect.bottom).abs();
+        if to_top <= to_bottom { Edge::Top } else { Edge::Bottom }
+    } else {
+        let to_left = (rect.left - monitor.left).abs();
+        let to_right = (monitor.right - rect.right).abs();
+        if to_left <= to_right { Edge::Left } else { Edge::Right }
+    }
+}
+
+/// 纯函数：按锚点百分比把 `width x height` 的歌词窗口放进任务栏矩形。
+/// 横条：宽度受任务栏宽度约束、高度占满任务条厚度，沿 X 轴按百分比定位；
+/// 竖条：宽度占满任务条厚度（对齐原版 vertical 分支），沿 Y 轴按百分比定位。
+/// 返回屏幕物理坐标 `(x, y, w, h)`，始终被夹在任务栏矩形内。
+pub fn anchored_position(
+    rect: RECT,
+    width: i32,
+    height: i32,
+    anchor_percent: f32,
+    edge: Edge,
+) -> (i32, i32, i32, i32) {
+    let bar_w = rect_width(rect).max(1);
+    let bar_h = rect_height(rect).max(1);
+    let percent = if anchor_percent.is_finite() { anchor_percent.clamp(0.0, 100.0) } else { 0.0 } / 100.0;
+    if edge.is_vertical() {
+        let w = bar_w;
+        let h = height.clamp(1, bar_h);
+        let travel = (bar_h - h).max(0);
+        let offset = (travel as f32 * percent).round() as i32;
+        let y = rect.top + offset.clamp(0, travel);
+        let x = if edge == Edge::Left { rect.left } else { rect.right - w };
+        (x, y, w, h)
+    } else {
+        let w = width.clamp(1, bar_w);
+        let h = bar_h;
+        let travel = (bar_w - w).max(0);
+        let offset = (travel as f32 * percent).round() as i32;
+        let x = rect.left + offset.clamp(0, travel);
+        let y = if edge == Edge::Top { rect.top } else { rect.bottom - h };
+        (x, y, w, h)
+    }
+}
+
+fn intersection_area(first: RECT, second: RECT) -> i64 {
+    let width = (first.right.min(second.right) - first.left.max(second.left)).max(0) as i64;
+    let height = (first.bottom.min(second.bottom) - first.top.max(second.top)).max(0) as i64;
+    width * height
+}
+
+fn center_distance_squared(first: RECT, second: RECT) -> i128 {
+    let dx = ((first.left as i64 + first.right as i64) - (second.left as i64 + second.right as i64)) as i128;
+    let dy = ((first.top as i64 + first.bottom as i64) - (second.top as i64 + second.bottom as i64)) as i128;
+    dx * dx + dy * dy
+}
+
+/// 同时枚举主/副任务栏（HWND 顺序即 Z 序，便于同分时的稳定 tie-break）。
+fn enumerate_taskbars() -> Vec<(HWND, bool)> {
+    let mut bars = Vec::new();
+    if let Ok(primary) = unsafe { FindWindowW(windows::core::w!("Shell_TrayWnd"), None) } {
+        if !primary.0.is_null() {
+            bars.push((primary, true));
+        }
+    }
+    let mut after: Option<HWND> = None;
+    // 任务栏数量上限，避免 Explorer 异常时的死循环。
+    for _ in 0..64 {
+        let Ok(next) = (unsafe {
+            FindWindowExW(None, after, windows::core::w!("Shell_SecondaryTrayWnd"), None)
+        }) else { break };
+        if next.0.is_null() {
+            break;
+        }
+        bars.push((next, false));
+        after = Some(next);
+    }
+    bars
+}
+
+fn root_foreground() -> Option<HWND> {
+    let foreground = unsafe { GetForegroundWindow() };
+    if foreground.0.is_null() {
+        return None;
+    }
+    let owner = unsafe { GetAncestor(foreground, GA_ROOTOWNER) };
+    Some(if owner.0.is_null() { foreground } else { owner })
+}
+
+fn monitor_info(monitor: HMONITOR) -> Option<MONITORINFO> {
+    let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool().then_some(info)
+}
+
+/// 目标显示器：前景窗口所在显示器；无前景时退回主显示器。
+fn foreground_monitor() -> (HMONITOR, RECT) {
+    let monitor = match root_foreground() {
+        Some(hwnd) => unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) },
+        None => unsafe { MonitorFromWindow(HWND::default(), MONITOR_DEFAULTTOPRIMARY) },
+    };
+    if let Some(info) = monitor_info(monitor) {
+        return (monitor, info.rcMonitor);
+    }
+    let screen = RECT {
+        left: 0,
+        top: 0,
+        right: unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(1),
+        bottom: unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(1),
+    };
+    (monitor, screen)
+}
+
+/// 选中前景窗口所在显示器的任务栏：先比与显示器的交集面积，再比中心距离，
+/// 完全同分时优先主任务栏。算法与原版 `FindTaskbar`（641-687）一致。
+pub fn taskbar_rect_ex() -> Option<TaskbarRectInfo> {
+    let bars = enumerate_taskbars();
+    if bars.is_empty() {
+        return None;
+    }
+    let (_target_monitor, target_rect) = foreground_monitor();
+    let mut best: Option<(HWND, bool, i64, i128, RECT)> = None;
+    for (hwnd, is_primary) in bars {
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
+            continue;
+        }
+        let area = intersection_area(rect, target_rect);
+        if area == 0 {
+            continue;
+        }
+        let distance = center_distance_squared(rect, target_rect);
+        let better = match best {
+            None => true,
+            Some((_, best_primary, best_area, best_distance, _)) => {
+                area > best_area
+                    || (area == best_area
+                        && (distance < best_distance || (distance == best_distance && is_primary && !best_primary)))
+            }
+        };
+        if better {
+            best = Some((hwnd, is_primary, area, distance, rect));
+        }
+    }
+    let (hwnd, is_primary, _, _, rect) = best?;
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let (monitor_rect, work_area) = match monitor_info(monitor) {
+        Some(info) => (info.rcMonitor, info.rcWork),
+        None => (target_rect, target_rect),
+    };
+    Some(TaskbarRectInfo {
+        hwnd: hwnd.0 as isize,
+        rect,
+        monitor_rect,
+        work_area,
+        edge: taskbar_edge_in(rect, monitor_rect),
+        primary: is_primary,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 任务栏变化观察器
+// 原版 DisplayEnvironmentObserver：隐藏的顶层通知窗口（消息窗口收不到广播），
+// 监听 WM_DISPLAYCHANGE / TaskbarCreated / WM_SETTINGCHANGE / 唤醒。
+// ---------------------------------------------------------------------------
+
+static TASKBAR_GENERATION: AtomicU64 = AtomicU64::new(0);
+static TASKBAR_CREATED_MESSAGE: AtomicU32 = AtomicU32::new(0);
+static OBSERVER_STARTED: Once = Once::new();
+
+/// 启动后台任务栏变化观察器。幂等：任意次数、任意线程调用只会启动一个。
+pub fn start_taskbar_observer() {
+    OBSERVER_STARTED.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("taskbar-observer".to_string())
+            .spawn(observer_loop);
+    });
+}
+
+/// 当前任务栏/显示器环境代数；每次相关通知递增。供 UI 侧缓存失效使用。
+pub fn taskbar_generation() -> u64 {
+    TASKBAR_GENERATION.load(Ordering::SeqCst)
+}
+
+/// 允许调用方（例如 ui.rs 自己探测到任务栏重建）显式推进代数。
+pub fn note_taskbar_change() {
+    TASKBAR_GENERATION.fetch_add(1, Ordering::SeqCst);
+}
+
+fn observer_loop() {
+    unsafe {
+        let class = windows::core::w!("TaskbarLyrics.TaskbarObserver");
+        TASKBAR_CREATED_MESSAGE.store(RegisterWindowMessageW(windows::core::w!("TaskbarCreated")), Ordering::Relaxed);
+        let window_class = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(observer_wndproc),
+            lpszClassName: class,
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            ..Default::default()
+        };
+        if RegisterClassExW(&window_class) == 0 {
+            return;
+        }
+        // WS_POPUP + NOACTIVATE + TOOLWINDOW：零尺寸隐藏顶层窗口，仍能收广播。
+        let Ok(window) = CreateWindowExW(
+            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            class,
+            class,
+            WS_POPUP,
+            0, 0, 0, 0,
+            None, None, None, None,
+        ) else { return };
+        let mut message = MSG::default();
+        loop {
+            let status = GetMessageW(&mut message, None, 0, 0);
+            if status.0 <= 0 {
+                break;
+            }
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+        let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(window);
+    }
+}
+
+unsafe extern "system" fn observer_wndproc(
+    hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    let taskbar_created = TASKBAR_CREATED_MESSAGE.load(Ordering::Relaxed);
+    let changed = message == WM_DISPLAYCHANGE
+        || message == WM_SETTINGCHANGE
+        || (taskbar_created != 0 && message == taskbar_created)
+        || (message == WM_POWERBROADCAST && wparam.0 == PBT_APMRESUMEAUTOMATIC as usize);
+    if changed {
+        TASKBAR_GENERATION.fetch_add(1, Ordering::SeqCst);
+    }
+    unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+// ---------------------------------------------------------------------------
+// 布局高度 / 置顶策略 / 显隐策略
+// 对齐原版 LyricsLayoutMetrics（93-198）、SmartTopmostPolicy（28-60）、
+// LyricsRegionVisibilityController。
+// ---------------------------------------------------------------------------
+
+const BASE_TEXT_VERTICAL_SPACING: f32 = 12.0;
+const BASE_WINDOW_MINIMUM_HEIGHT: f32 = 36.0;
+const BASE_WINDOW_VERTICAL_SPACING: f32 = 10.0;
+const SINGLE_LINE_FONT_MULTIPLIER: f32 = 1.4;
+
+/// 与原版 `LyricsLayoutMetrics.DesiredWindowHeight` 的单/双行比例一致：
+/// 单行字号 x1.4、文本高度 x1.15；双行文本高度 x2.15；加 12*scale 行距，
+/// 再与 36*scale 最小高度、封面+10*scale 间距取最大并向上取整。
+/// `line_count <= 1` 视为单行，`cover_size <= 0` 视为不显示封面。
+pub fn desired_overlay_height(line_count: usize, font_size: f32, scale_percent: u32, cover_size: f32) -> i32 {
+    let scale = (scale_percent as f32).clamp(25.0, 300.0) / 100.0;
+    let single = line_count <= 1;
+    let base_font = if font_size.is_finite() { font_size.clamp(6.0, 96.0) } else { 14.0 };
+    let base_cover = if cover_size.is_finite() { cover_size.clamp(12.0, 200.0) } else { 34.0 };
+    let font_size = base_font * scale * if single { SINGLE_LINE_FONT_MULTIPLIER } else { 1.0 };
+    let text_height = font_size * if single { 1.15 } else { 2.15 } + BASE_TEXT_VERTICAL_SPACING * scale;
+    let minimum_height = BASE_WINDOW_MINIMUM_HEIGHT * scale;
+    let cover_height = if cover_size > 0.0 {
+        (base_cover * scale).round() + BASE_WINDOW_VERTICAL_SPACING * scale
+    } else {
+        0.0
+    };
+    text_height.max(minimum_height).max(cover_height).ceil().max(1.0) as i32
+}
+
+/// SmartTopmost 的三种结果：普通窗口置顶、全屏降级、桌面层（不做置顶）。
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum TopmostMode {
+    Topmost,
+    Fullscreen,
+    Desktop,
+}
+
+/// 纯函数：桌面层优先；其次全屏降级；否则置顶。
+pub fn topmost_mode(fullscreen: bool, desktop_layer: bool) -> TopmostMode {
+    if desktop_layer {
+        TopmostMode::Desktop
+    } else if fullscreen {
+        TopmostMode::Fullscreen
+    } else {
+        TopmostMode::Topmost
+    }
+}
+
+/// 应用 SmartTopmost 策略到 `title` 窗口。与 `ensure_topmost()` 不同：
+/// 全屏时退回 NOTOPMOST（让位于全屏应用），桌面层时压到窗口栈底；
+/// 嵌入任务栏的子窗口跟随 Explorer，不修改其 Z 序。
+pub fn apply_topmost_policy(title: &str, fullscreen: bool, desktop_layer: bool) {
+    let Some(hwnd) = valid_own_window(title) else { return };
+    if unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } & WS_CHILD.0 as isize != 0 {
+        return;
+    }
+    let insert_after = match topmost_mode(fullscreen, desktop_layer) {
+        TopmostMode::Topmost => HWND_TOPMOST,
+        TopmostMode::Fullscreen => HWND_NOTOPMOST,
+        TopmostMode::Desktop => HWND_BOTTOM,
+    };
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(insert_after),
+            0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// 纯函数：可见性总判定。外壳弹层不是媒体全屏应用，不应因此隐藏歌词。
+pub fn lyrics_visibility_decision(taskbar_visible: bool, fullscreen_app: bool, shell_layer: bool) -> bool {
+    taskbar_visible && (!fullscreen_app || shell_layer)
+}
+
+fn window_class(hwnd: HWND) -> String {
+    let mut class = [0u16; 128];
+    let len = unsafe { GetClassNameW(hwnd, &mut class) } as usize;
+    String::from_utf16_lossy(&class[..len.min(class.len())])
+}
+
+fn foreground_is_fullscreen_app(hwnd: HWND) -> bool {
+    if !unsafe { IsWindowVisible(hwnd) }.as_bool() || unsafe { IsIconic(hwnd) }.as_bool() {
+        return false;
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if pid == std::process::id() {
+        return false;
+    }
+    if is_shell_surface_class(&window_class(hwnd)) || is_shell_flyout(hwnd) {
+        return false;
+    }
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let Some(info) = monitor_info(monitor) else { return false };
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok() && covers_monitor(rect, info.rcMonitor)
+}
+
+fn taskbar_above(hwnd: HWND) -> bool {
+    for (bar, _) in enumerate_taskbars() {
+        let mut above = bar;
+        for _ in 0..1024 {
+            let Ok(next) = (unsafe { GetWindow(above, GW_HWNDPREV) }) else { break };
+            if next.0.is_null() {
+                break;
+            }
+            if next == hwnd {
+                return true;
+            }
+            above = next;
+        }
+    }
+    false
+}
+
+/// 供 ui.rs 调用的综合显隐判定：任务栏可见 && 非全屏应用 && 非外壳弹出层。
+/// 保留 `taskbar_is_visible()` 既有语义（含"任务栏被显式抬到全屏窗口之上"的例外）。
+pub fn lyrics_region_visible() -> bool {
+    if !taskbar_is_visible() {
+        return false;
+    }
+    let Some(foreground) = root_foreground() else { return true };
+    let shell_layer = is_shell_flyout(foreground) || is_shell_surface_class(&window_class(foreground));
+    let fullscreen = foreground_is_fullscreen_app(foreground) && !taskbar_above(foreground);
+    lyrics_visibility_decision(true, fullscreen, shell_layer)
+}
+
+#[cfg(test)]
+mod overlay_strategy_tests {
+    use super::*;
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT { left, top, right, bottom }
+    }
+
+    #[test]
+    fn taskbar_edge_handles_all_four_sides() {
+        assert_eq!(taskbar_edge(rect(0, 1032, 1920, 1080)), Edge::Bottom);
+        assert_eq!(taskbar_edge(rect(0, 0, 1920, 48)), Edge::Top);
+        assert_eq!(taskbar_edge(rect(0, 0, 48, 1080)), Edge::Left);
+        assert_eq!(taskbar_edge(rect(1872, 0, 1920, 1080)), Edge::Right);
+        assert!(Edge::Left.is_vertical() && Edge::Right.is_vertical());
+        assert!(!Edge::Top.is_vertical() && !Edge::Bottom.is_vertical());
+    }
+
+    #[test]
+    fn taskbar_edge_in_handles_negative_monitor_origins() {
+        let left_monitor = rect(-1920, 0, 0, 1080);
+        assert_eq!(taskbar_edge_in(rect(-1920, 1032, 0, 1080), left_monitor), Edge::Bottom);
+        assert_eq!(taskbar_edge_in(rect(-48, 0, 0, 1080), left_monitor), Edge::Right);
+        let upper_monitor = rect(0, -1080, 1920, 0);
+        assert_eq!(taskbar_edge_in(rect(0, -1080, 1920, -1032), upper_monitor), Edge::Top);
+        assert_eq!(taskbar_edge_in(rect(0, -48, 1920, 0), upper_monitor), Edge::Bottom);
+    }
+
+    #[test]
+    fn anchored_position_clamps_and_maps_percentages() {
+        let bottom = rect(0, 1032, 1920, 1080);
+        assert_eq!(anchored_position(bottom, 420, 48, 0.0, Edge::Bottom), (0, 1032, 420, 48));
+        assert_eq!(anchored_position(bottom, 420, 48, 50.0, Edge::Bottom), (750, 1032, 420, 48));
+        assert_eq!(anchored_position(bottom, 420, 48, 100.0, Edge::Bottom), (1500, 1032, 420, 48));
+        assert_eq!(anchored_position(bottom, 9999, 999, -10.0, Edge::Bottom), (0, 1032, 1920, 48));
+        assert_eq!(anchored_position(rect(0, 0, 1920, 48), 420, 48, 25.0, Edge::Top), (375, 0, 420, 48));
+
+        // 竖条：宽度占满任务条厚度，沿 Y 轴按百分比。
+        assert_eq!(anchored_position(rect(0, 0, 48, 1080), 420, 300, 0.0, Edge::Left), (0, 0, 48, 300));
+        assert_eq!(anchored_position(rect(0, 0, 48, 1080), 420, 300, 50.0, Edge::Left), (0, 390, 48, 300));
+        assert_eq!(anchored_position(rect(1872, 0, 1920, 1080), 420, 300, 100.0, Edge::Right), (1872, 780, 48, 300));
+    }
+
+    #[test]
+    fn taskbar_scoring_prefers_large_intersection_then_center_distance() {
+        let monitor = rect(0, 0, 1920, 1080);
+        assert_eq!(intersection_area(rect(0, 1032, 1920, 1080), monitor), 1920 * 48);
+        assert_eq!(intersection_area(rect(1920, 0, 3840, 1080), monitor), 0);
+        let near = rect(0, 1032, 1920, 1080);
+        let far = rect(-1920, 1032, 0, 1080);
+        assert!(center_distance_squared(near, monitor) < center_distance_squared(far, monitor));
+    }
+
+    #[test]
+    fn desired_height_matches_single_and_double_line_proportions() {
+        // 单行字号 x1.4，文本 x1.15；双行 x2.15。
+        assert_eq!(desired_overlay_height(1, 14.0, 100, 12.0), 36);
+        assert_eq!(desired_overlay_height(2, 14.0, 100, 12.0), 43);
+        // 封面高度（含 10*scale 间距）主导，缩放同步生效。
+        assert_eq!(desired_overlay_height(2, 14.0, 100, 34.0), 44);
+        assert_eq!(desired_overlay_height(2, 14.0, 150, 34.0), 66);
+        // 缩放越界按 25..300 夹取，cover_size<=0 视为无封面。
+        assert_eq!(desired_overlay_height(2, 14.0, 0, 0.0), 11);
+        assert_eq!(desired_overlay_height(1, 14.0, 100, 0.0), 36);
+    }
+
+    #[test]
+    fn topmost_policy_matches_smart_topmost() {
+        assert_eq!(topmost_mode(false, false), TopmostMode::Topmost);
+        assert_eq!(topmost_mode(true, false), TopmostMode::Fullscreen);
+        assert_eq!(topmost_mode(true, true), TopmostMode::Desktop);
+        assert_eq!(topmost_mode(false, true), TopmostMode::Desktop);
+    }
+
+    #[test]
+    fn visibility_decision_treats_shell_flyout_as_exemption() {
+        assert!(!lyrics_visibility_decision(false, false, false));
+        assert!(lyrics_visibility_decision(true, false, false));
+        assert!(!lyrics_visibility_decision(true, true, false));
+        assert!(lyrics_visibility_decision(true, true, true));
+    }
 }
 
 #[cfg(test)]
