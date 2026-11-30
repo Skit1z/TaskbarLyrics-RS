@@ -16,7 +16,7 @@ use gpui_kit::StatefulInteractiveElement;
 use crate::config::{SpectrumParam, TrackOffsetSort};
 use crate::ui::{FLOATING_MODE, OVERLAY_WIDTH, SCALE_PERCENT};
 
-const SIDEBAR_W: f32 = 210.0;
+const SIDEBAR_W: f32 = 250.0;
 
 /// 设置窗口当前色板：`tool_window_theme` 驱动（System 跟随 AppsUseLightTheme）。
 pub(crate) struct ToolColors {
@@ -28,6 +28,9 @@ pub(crate) struct ToolColors {
     pub(crate) text_sub: u32,
     pub(crate) card_bg: u32,
     pub(crate) card_border: u32,
+    /// 开关轨道颜色：开启为浅色、关闭为深灰（对齐原版 Web 设置页的 switch）。
+    pub(crate) toggle_on: u32,
+    pub(crate) toggle_off: u32,
 }
 
 pub(crate) fn system_uses_light_theme() -> bool {
@@ -66,12 +69,14 @@ pub(crate) fn colors() -> ToolColors {
         ToolColors {
             bg: 0x18181B,
             sidebar_item_hover: 0x14FFFFFF,
-            sidebar_item_active: 0x20FFFFFF,
-            selected_bg: 0x14FFFFFF,
+            sidebar_item_active: 0xFF2A2A2D,
+            selected_bg: 0xFF2A2A2D,
             text_main: 0xF4F4F5,
             text_sub: 0xA1A1AA,
-            card_bg: 0x27272A,
-            card_border: 0x3F3F46,
+            card_bg: 0x232323,
+            card_border: 0x333333,
+            toggle_on: 0xF4F4F5,
+            toggle_off: 0x3F3F46,
         }
     } else {
         ToolColors {
@@ -83,6 +88,8 @@ pub(crate) fn colors() -> ToolColors {
             text_sub: 0x8A8A8A,
             card_bg: 0xF7F7F7,
             card_border: 0xE4E4E4,
+            toggle_on: 0x2B7BD3,
+            toggle_off: 0xB9B9B9,
         }
     }
 }
@@ -348,9 +355,29 @@ pub(crate) fn slider_value(event: &SliderEvent) -> Option<f32> {
     }
 }
 
-struct NavItem {
-    label: &'static str,
-    index: usize,
+/// 侧栏 10 项导航的线性图标（复用原版 Web 设置页的 Lucide 风格路径）。
+/// GPUI 的 Svg 元素会把 text_color 作为单色遮罩，因此图标随选中/未选中状态变色。
+const NAV_ICONS: [&str; 10] = [
+    r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m9 5 10 7-10 7Z"/></svg>"##,
+    r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M6 4v16M10 7h8M10 12h8M10 17h5"/></svg>"##,
+    r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h10M4 12h16M4 17h12"/></svg>"##,
+    r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>"##,
+    r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19 12a7 7 0 0 0-.1-1l2-1.5-2-3.4-2.4 1A8 8 0 0 0 15 6l-.3-2.6h-4L10.4 6A8 8 0 0 0 9 7.1l-2.4-1-2 3.4L6.7 11a7 7 0 0 0 0 2l-2.1 1.5 2 3.4 2.4-1a8 8 0 0 0 1.4.8l.3 2.9h4l.3-2.9a8 8 0 0 0 1.4-.8l2.4 1 2-3.4-2-1.5c.1-.3.2-.7.2-1Z"/></svg>"##,
+    r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="6" width="18" height="12" rx="2"/><path d="M7 10h.01M10 10h.01M13 10h4M7 14h6M16 14h1"/></svg>"##,
+    r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h10M4 12h16M4 17h9"/><path d="M18 15v6M15 18h6"/></svg>"##,
+    r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m14 4-4 16M5 8l-3 4 3 4M19 8l3 4-3 4"/></svg>"##,
+    r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="5" width="16" height="14" rx="2"/><path d="M8 9h8M8 13h5"/><circle cx="17" cy="16" r="3"/><path d="m19.2 18.2 1.8 1.8"/></svg>"##,
+    r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.5"/></svg>"##,
+];
+
+fn nav_icon(index: usize, color: u32) -> gpui::AnyElement {
+    gpui::svg()
+        .data(NAV_ICONS[index].as_bytes())
+        .w(px(16.0))
+        .h(px(16.0))
+        .flex_none()
+        .text_color(rgb(color))
+        .into_any_element()
 }
 
 impl Render for SettingsWindow {
@@ -373,28 +400,30 @@ impl Render for SettingsWindow {
             .h_full()
             .bg(rgb(colors().bg))
             .border_r_1()
-            .border_color(rgba(colors().card_border << 8 | 0x80))
-            .pt_3()
-            .px_2();
+            .border_color(rgba(colors().card_border << 8 | 0xFF))
+            .pt_4()
+            .px_3();
 
         sidebar = sidebar.child(
             gpui::div()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap_2()
+                .gap_2p5()
                 .px_2()
-                .pb_2()
+                .mb_4()
                 .child(
                     gpui::div()
                         .w(px(30.0))
                         .h(px(30.0))
-                        .rounded(px(6.0))
-                        .bg(rgb(0x2B2B2B))
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(rgba(colors().card_border << 8 | 0xFF))
+                        .bg(rgb(colors().card_bg))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_color(rgb(0xFFFFFF))
+                        .text_color(rgb(colors().text_main))
                         .text_size(px(11.0))
                         .child("TL"),
                 )
@@ -404,21 +433,22 @@ impl Render for SettingsWindow {
                         .flex_col()
                         .child(
                             gpui::div()
-                                .text_size(px(12.5))
-                                .line_height(px(16.0))
+                                .text_size(px(13.0))
+                                .line_height(px(17.0))
                                 .child("TaskbarLyrics"),
                         )
                         .child(
                             gpui::div()
-                                .text_size(px(10.5))
-                                .line_height(px(13.0))
+                                .text_size(px(11.0))
+                                .line_height(px(14.0))
                                 .text_color(rgb(colors().text_sub))
                                 .child("桌面歌词工具"),
                         ),
                 ),
         );
 
-        for (i, label) in PAGES.iter().enumerate() {
+        // 仅展示截图中的 10 项主导航；其余页面由对应页面内的入口按 index 直接跳转。
+        for (i, label) in PAGES.iter().take(10).enumerate() {
             let active = i == page;
             sidebar = sidebar.child(
                 gpui::div()
@@ -426,41 +456,41 @@ impl Render for SettingsWindow {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .h(px(32.0))
-                    .px_2()
-                    .mb(px(1.0))
+                    .gap_2p5()
+                    .h(px(34.0))
+                    .px_2p5()
+                    .mb(px(2.0))
                     .rounded(px(6.0))
                     .text_size(px(12.5))
-                    .when(active, |item| {
-                        item.bg(rgba(colors().sidebar_item_active))
-                    })
+                    .when(active, |item| item.bg(rgba(colors().sidebar_item_active)))
                     .hover(|s| s.bg(rgba(colors().sidebar_item_hover)))
                     .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _, _, cx| {
                         this.page = i;
                         cx.notify();
                     }))
-                    .child(if active {
-                        gpui::div()
-                            .text_color(rgb(colors().text_main))
-                            .child((*label).to_string())
-                            .into_any_element()
+                    .child(nav_icon(i, if active {
+                        colors().text_main
                     } else {
+                        colors().text_sub
+                    }))
+                    .child(
                         gpui::div()
-                            .text_color(rgba(colors().text_main << 8 | 0xB4))
-                            .child((*label).to_string())
-                            .into_any_element()
-                    }),
+                            .text_color(if active {
+                                rgb(colors().text_main)
+                            } else {
+                                rgba(colors().text_sub << 8 | 0xE6)
+                            })
+                            .child((*label).to_string()),
+                    ),
             );
         }
 
-        sidebar = sidebar.child(
-            gpui::div().flex_1(),
-        );
+        sidebar = sidebar.child(gpui::div().flex_1());
         sidebar = sidebar.child(
             gpui::div()
                 .mx_2()
-                .mb_2()
-                .h(px(32.0))
+                .mb_1()
+                .h(px(34.0))
                 .rounded(px(6.0))
                 .border_1()
                 .border_color(rgba(colors().card_border << 8 | 0xFF))
@@ -468,43 +498,79 @@ impl Render for SettingsWindow {
                 .items_center()
                 .justify_center()
                 .text_size(px(12.0))
-                .text_color(rgb(colors().text_main))
+                .text_color(rgb(colors().text_sub))
                 .hover(|s| s.bg(rgba(colors().sidebar_item_hover)))
                 .child("⟳ 恢复默认"),
         );
 
-        // ===== 主区 =====
-        let page_title = PAGES[page];
+        // ===== 顶部标题区（固定，不随内容滚动） =====
+        let page_title = PAGES.get(page).copied().unwrap_or("设置");
+        let topbar = gpui::div()
+            .flex()
+            .flex_row()
+            .flex_none()
+            .items_start()
+            .justify_between()
+            .gap_4()
+            .px_6()
+            .pt_4()
+            .pb_3()
+            .border_b_1()
+            .border_color(rgba(colors().card_border << 8 | 0xFF))
+            .child(
+                gpui::div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        gpui::div()
+                            .text_size(px(24.0))
+                            .line_height(px(30.0))
+                            .child(page_title.to_string()),
+                    )
+                    .child(
+                        gpui::div()
+                            .text_size(px(12.0))
+                            .line_height(px(17.0))
+                            .text_color(rgb(colors().text_sub))
+                            .child(subtitle_for(page)),
+                    ),
+            )
+            .child(
+                gpui::div()
+                    .flex()
+                    .flex_row()
+                    .flex_none()
+                    .items_center()
+                    .gap_2()
+                    .pt_1()
+                    .child(
+                        gpui::div()
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .rounded_full()
+                            .bg(rgb(0x22C55E)),
+                    )
+                    .child(
+                        gpui::div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(colors().text_sub))
+                            .child("更改已实时应用"),
+                    ),
+            );
+
+        // ===== 内容区（p-6，可滚动） =====
         let mut main = gpui::div()
             .id("settings-main")
             .flex()
             .flex_col()
             .flex_1()
             .min_w_0()
-            .h_full()
+            .min_h_0()
             .overflow_y_scroll()
             .px_6()
-            .pt_4();
-
-        main = main.child(
-            gpui::div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    gpui::div()
-                        .text_size(px(20.0))
-                        .line_height(px(26.0))
-                        .child(page_title.to_string()),
-                )
-                .child(
-                    gpui::div()
-                        .text_size(px(12.0))
-                        .line_height(px(16.0))
-                        .text_color(rgb(colors().text_sub))
-                        .child(subtitle_for(page)),
-                ),
-        );
+            .pt_4()
+            .pb_6();
 
         use crate::settings_pages as pages;
         match page {
@@ -526,9 +592,18 @@ impl Render for SettingsWindow {
             _ => main = main.child(placeholder_body()),
         }
 
+        let workspace = gpui::div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .child(topbar)
+            .child(main);
+
         root = root
             .child(sidebar)
-            .child(main);
+            .child(workspace);
         root
     }
 }
@@ -606,8 +681,16 @@ pub(crate) fn toggle_row(
                 .items_center()
                 .justify_center()
                 .text_size(px(10.5))
-                .text_color(rgb(0xFFFFFF))
-                .bg(if on { rgb(0x2B7BD3) } else { rgb(0xB9B9B9) })
+                .text_color(if on {
+                    rgb(colors().bg)
+                } else {
+                    rgb(colors().text_main)
+                })
+                .bg(if on {
+                    rgb(colors().toggle_on)
+                } else {
+                    rgb(colors().toggle_off)
+                })
                 .on_mouse_down(gpui::MouseButton::Left, on_click)
                 .child(if on { "已开启" } else { "已关闭" }),
         )

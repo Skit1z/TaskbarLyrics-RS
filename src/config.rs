@@ -382,7 +382,7 @@ default_fn!(
     ]
 );
 default_fn!(default_palette_name, String, "默认".to_string());
-default_fn!(default_tool_window_theme, String, "System".to_string());
+default_fn!(default_tool_window_theme, String, "Dark".to_string());
 default_fn!(default_trigger_method, String, "Click".to_string());
 
 /// 默认绑定表由 hotkeys.rs 的 9 个动作生成，避免两处硬编码漂移。
@@ -1177,7 +1177,7 @@ mod tests {
         assert_eq!(cfg.font_weight, "Bold");
         assert_eq!(cfg.foreground_color_mode, "System");
         assert_eq!(cfg.foreground_color, "#FFFFFFFF");
-        assert_eq!(cfg.tool_window_theme, "System");
+        assert_eq!(cfg.tool_window_theme, "Dark");
         assert_eq!(cfg.control_panel_trigger_method, "Click");
         assert!(cfg.enable_control_panel && cfg.control_panel_trigger_cover);
         assert!(!cfg.control_panel_trigger_lyrics);
