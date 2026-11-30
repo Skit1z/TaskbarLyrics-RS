@@ -21,14 +21,15 @@ const SIDEBAR_W: f32 = 220.0;
 /// 设置窗口当前色板：`tool_window_theme` 驱动（System 跟随 AppsUseLightTheme）。
 pub(crate) struct ToolColors {
     pub(crate) bg: u32,
-    pub(crate) sidebar_item_hover: u32, // ARGB
-    pub(crate) sidebar_item_active: u32, // ARGB
-    pub(crate) selected_bg: u32, // ARGB
+    // 注意：gpui 的 rgba() 读取 0xRRGGBBAA，而不是 0xAARRGGBB。
+    pub(crate) sidebar_item_hover: u32, // RRGGBBAA
+    pub(crate) sidebar_item_active: u32, // RRGGBBAA
+    pub(crate) selected_bg: u32, // RRGGBBAA
     pub(crate) text_main: u32,
     pub(crate) text_sub: u32,
     pub(crate) card_bg: u32,
     pub(crate) card_border: u32,
-    /// 开关轨道颜色：开启为浅色、关闭为深灰（对齐原版 Web 设置页的 switch）。
+    /// 开关轨道颜色：开启为蓝色、关闭为深灰（对齐原版设置页的 switch）。
     pub(crate) toggle_on: u32,
     pub(crate) toggle_off: u32,
 }
@@ -68,15 +69,16 @@ pub(crate) fn colors() -> ToolColors {
     if dark {
         ToolColors {
             bg: 0x18181B,
-            sidebar_item_hover: 0x14FFFFFF,
-            sidebar_item_active: 0xFF2A2A2D,
-            selected_bg: 0xFF2A2A2D,
+            sidebar_item_hover: 0xFFFFFF14,
+            sidebar_item_active: 0x2A2A2DFF,
+            selected_bg: 0x2A2A2DFF,
             text_main: 0xF4F4F5,
             text_sub: 0xA1A1AA,
             card_bg: 0x232323,
             card_border: 0x333333,
-            toggle_on: 0xF4F4F5,
-            toggle_off: 0x3F3F46,
+            // 这两个值只经 rgb() 使用（rgb 取低 24 位），不能带 alpha 字节。
+            toggle_on: 0x002563EB,
+            toggle_off: 0x0052525B,
         }
     } else {
         ToolColors {
@@ -88,8 +90,8 @@ pub(crate) fn colors() -> ToolColors {
             text_sub: 0x8A8A8A,
             card_bg: 0xF7F7F7,
             card_border: 0xE4E4E4,
-            toggle_on: 0x2B7BD3,
-            toggle_off: 0xB9B9B9,
+            toggle_on: 0x002B7BD3,
+            toggle_off: 0x00B9B9B9,
         }
     }
 }
@@ -134,6 +136,22 @@ pub struct SettingsWindow {
 
 static mut SETTINGS_HANDLE: Option<gpui::AnyWindowHandle> = None;
 
+/// 让 gpui-component 的 Input/Slider 等控件跟随本项目的深浅主题，
+/// 否则深色设置窗口里的输入框仍是组件库默认的白底黑字。
+pub(crate) fn sync_component_theme(cx: &mut gpui::App) {
+    use gpui_kit::component::theme::{Theme, ThemeMode};
+    let theme = crate::config::peek(|c| c.tool_window_theme.clone());
+    let dark = crate::config::resolve_tool_window_theme(&theme, system_uses_light_theme())
+        == crate::config::ToolTheme::Dark;
+    if !cx.has_global::<Theme>() || Theme::global(cx).is_dark() != dark {
+        Theme::change(
+            if dark { ThemeMode::Dark } else { ThemeMode::Light },
+            None,
+            cx,
+        );
+    }
+}
+
 pub fn toggle_window(cx: &mut gpui::App) {
     unsafe {
         if let Some(handle) = SETTINGS_HANDLE.take() {
@@ -156,6 +174,7 @@ pub fn toggle_window(cx: &mut gpui::App) {
         window_min_size: Some(size(px(600.0), px(480.0))),
         ..Default::default()
     };
+    sync_component_theme(cx);
     eprintln!("[settings] opts.show={:?} focus={:?} kind={:?}", opts.show, opts.focus, opts.kind);
     let opened = gpui_kit::open_window(opts, cx, |window, cx| {
         cx.new(|cx| SettingsWindow::new(window, cx))
@@ -422,19 +441,10 @@ impl Render for SettingsWindow {
                 .px_2()
                 .mb_4()
                 .child(
-                    gpui::div()
+                    gpui::img("app-icon.ico")
                         .w(px(30.0))
                         .h(px(30.0))
-                        .rounded(px(8.0))
-                        .border_1()
-                        .border_color(rgba(colors().card_border << 8 | 0xFF))
-                        .bg(rgb(colors().card_bg))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_color(rgb(colors().text_main))
-                        .text_size(px(11.0))
-                        .child("TL"),
+                        .rounded(px(8.0)),
                 )
                 .when(!compact, |d| d.child(
                     gpui::div()
@@ -509,6 +519,33 @@ impl Render for SettingsWindow {
                 .text_size(px(12.0))
                 .text_color(rgb(colors().text_sub))
                 .hover(|s| s.bg(rgba(colors().sidebar_item_hover)))
+                .cursor_pointer()
+                .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, window, cx| {
+                    crate::config::with(true, |cfg| {
+                        let mut defaults = crate::config::Config::default();
+                        defaults.track_offsets = cfg.track_offsets.clone();
+                        defaults.lyric_overrides = cfg.lyric_overrides.clone();
+                        defaults.local_lyrics_dir = cfg.local_lyrics_dir.clone();
+                        *cfg = defaults;
+                    });
+                    crate::fonts::set_family(crate::fonts::FAMILY);
+                    sync_component_theme(cx);
+                    this.appearance_sliders = None;
+                    let cfg = crate::config::peek(Clone::clone);
+                    use gpui_kit::component::slider::SliderValue;
+                    this.width_slider.update(cx, |s, cx| s.set_value(SliderValue::Single(cfg.overlay_width as f32), window, cx));
+                    this.scale_slider.update(cx, |s, cx| s.set_value(SliderValue::Single(cfg.scale_percent as f32), window, cx));
+                    for (param, slider) in &this.spectrum_sliders {
+                        slider.update(cx, |s, cx| s.set_value(SliderValue::Single(param.value(&cfg) as f32), window, cx));
+                    }
+                    for (input, action) in this.hotkey_inputs.iter().zip(crate::hotkeys::MediaHotkeyAction::ALL) {
+                        let label = crate::config::hotkey_binding_label(&cfg.hotkey_bindings, action.id());
+                        input.update(cx, |s, cx| s.set_value(label, window, cx));
+                    }
+                    this.color_input.update(cx, |s, cx| s.set_value(cfg.foreground_color.clone(), window, cx));
+                    let _ = crate::hotkeys::install();
+                    cx.notify();
+                }))
                 .child(if compact { "⟳" } else { "⟳ 恢复默认" }),
         );
 
@@ -548,28 +585,6 @@ impl Render for SettingsWindow {
                             .text_color(rgb(colors().text_sub))
                             .child(subtitle_for(page)),
                     ),
-            )
-            .child(
-                gpui::div()
-                    .flex()
-                    .flex_row()
-                    .flex_none()
-                    .items_center()
-                    .gap_2()
-                    .pt_1()
-                    .child(
-                        gpui::div()
-                            .w(px(6.0))
-                            .h(px(6.0))
-                            .rounded_full()
-                            .bg(rgb(0x22C55E)),
-                    )
-                    .child(
-                        gpui::div()
-                            .text_size(px(11.0))
-                            .text_color(rgb(colors().text_sub))
-                            .child("更改已实时应用"),
-                    ),
             );
 
         // ===== 内容区（p-6，可滚动） =====
@@ -587,7 +602,7 @@ impl Render for SettingsWindow {
 
         use crate::settings_pages as pages;
         match page {
-            0 => main = main.child(pages::onboarding::getting_started_page()),
+            0 => main = main.child(pages::onboarding::getting_started_page(cx)),
             1 => main = main.child(pages::sources::sources_page(cx)),
             2 => main = main.child(pages::lyrics::lyrics_page(narrow, cx)),
             3 => main = main.child(pages::appearance::appearance_page(self, cx)),
@@ -596,7 +611,7 @@ impl Render for SettingsWindow {
             6 => main = main.child(pages::general::offset_page(self, cx)),
             7 => main = main.child(pages::general::advanced_page(cx)),
             8 => main = main.child(pages::lyrics::matching_page(cx)),
-            9 => main = main.child(pages::onboarding::about_page()),
+            9 => main = main.child(pages::onboarding::about_page(cx)),
             10 => main = main.child(pages::sources::player_compat_page()),
             11 => main = main.child(pages::appearance::typography_page(self, cx)),
             12 => main = main.child(pages::appearance::theme_page(cx)),

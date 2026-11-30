@@ -130,6 +130,8 @@ fn main() {
             let _ = cx.open_window(opts, |_, cx| cx.new(ui::LyricOverlay::floating_preview));
             return;
         }
+        // gpui-component 控件（Input/Slider）默认浅色，跟随本项目的工具窗口主题
+        settings::sync_component_theme(cx);
         // 频谱采集线程（渲染按 SPECTRUM_MODE 门控；空条值自然隐藏）
         spectrum::start();
         if std::env::args().any(|arg| arg == "--preview-panel") {

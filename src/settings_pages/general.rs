@@ -111,7 +111,7 @@ fn badge(text: String, color: u32) -> AnyElement {
         .px_2()
         .py_1()
         .rounded(px(10.0))
-        .bg(rgba(0x1A000000 | color))
+        .bg(rgba((color << 8) | 0x30))
         .text_color(rgb(color))
         .text_size(px(10.0))
         .line_height(px(13.0))
@@ -133,7 +133,11 @@ fn toggle(
         .rounded_full()
         .flex()
         .items_center()
-        .bg(if on { rgb(0x2563EB) } else { rgb(0x52525B) })
+        .bg(if on {
+            rgb(colors().toggle_on)
+        } else {
+            rgb(colors().toggle_off)
+        })
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, cx.listener(action))
         .child(
@@ -248,9 +252,9 @@ pub(crate) fn general_page(cx: &mut Context<SettingsWindow>) -> AnyElement {
                 .py_1()
                 .rounded(px(5.0))
                 .bg(if selected {
-                    rgb(0x3F3F46)
+                    rgba(colors().sidebar_item_active)
                 } else {
-                    rgb(0x00000000)
+                    rgba(0x00000000)
                 })
                 .text_size(px(11.0))
                 .text_color(if selected {
@@ -259,9 +263,10 @@ pub(crate) fn general_page(cx: &mut Context<SettingsWindow>) -> AnyElement {
                     rgb(colors().text_sub)
                 })
                 .cursor_pointer()
-                .hover(|s| s.bg(rgb(0x3F3F46)))
+                .hover(|s| s.bg(rgba(colors().sidebar_item_hover)))
                 .on_mouse_down(MouseButton::Left, cx.listener(move |_, _, _, cx| {
                     crate::config::with(false, |c| c.tool_window_theme = value.to_string());
+                    crate::settings::sync_component_theme(cx);
                     cx.notify();
                 }))
                 .child(label.to_string()),
