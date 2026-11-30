@@ -1,2 +1,1477 @@
-//! 更新器：版本检查、SHA256 校验、事务式安装与回滚。
-//! 本轮由 agent/updater 实现。
+//! 更新器：GitHub Releases 版本检查、SHA-256 校验、Zip 暂存与事务式安装/回滚。
+//!
+//! 公开入口：
+//! - `check_update` / `check_latest`：查询配置仓库的最新稳定版（默认 `ANYNC/TaskbarLyrics`，
+//!   可用 `TASKBAR_LYRICS_UPDATE_REPO=owner/repo` 覆盖）。
+//! - `download_update`：把命中资产下载到临时更新目录并校验 SHA-256，写出 `.sha256` 伴随文件。
+//! - `install_update`：校验包 → 解压到 staging → 写 journal → 逐文件备份/替换 → 提交；
+//!   任一步失败都按 journal 回滚。
+//! - `rollback`：按 journal 恢复未完成的事务；`recover_pending_on_startup` 供 main 启动时调用。
+//!
+//! 所有联网都只在显式 CLI 入口触发，默认启动不会访问网络。
+
+use std::cmp::Ordering;
+use std::collections::HashSet;
+use std::fmt::Write as FmtWrite;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+
+const DEFAULT_REPOSITORY: &str = "ANYNC/TaskbarLyrics";
+const REPOSITORY_ENV: &str = "TASKBAR_LYRICS_UPDATE_REPO";
+const CURRENT_VERSION_ENV: &str = "TASKBAR_LYRICS_CURRENT_VERSION";
+const DIGEST_ENV: &str = "TASKBAR_LYRICS_EXPECT_SHA256";
+const PRODUCT: &str = "taskbar-lyrics-rs";
+const SCHEMA_VERSION: u32 = 1;
+
+const MAX_PACKAGE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_EXPANDED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_FILES: usize = 10_000;
+const MAX_RELATIVE_LEN: usize = 240;
+const PHASES: [&str; 5] = ["Prepared", "BackedUp", "Installed", "Committed", "Recovered"];
+
+/// 一次版本检查的结果。`check_update` 只在存在更新时返回 `Some`。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateInfo {
+    /// 规范化后的目标版本，例如 `1.2.3`。
+    pub version: String,
+    /// GitHub 原始 tag，例如 `v1.2.3`。
+    pub tag: String,
+    /// 当前运行版本。
+    pub current_version: String,
+    /// 发布页地址。
+    pub release_url: String,
+    /// 命中的 zip 资产名。
+    pub asset_name: String,
+    /// 资产下载地址。
+    pub download_url: String,
+    /// GitHub 资产上的 `sha256:...` 摘要（若有）。
+    pub digest: Option<String>,
+    /// 资产字节数。
+    pub size: u64,
+    /// `version > current_version`。
+    pub has_update: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubRelease {
+    tag_name: Option<String>,
+    html_url: Option<String>,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
+    assets: Vec<GitHubAsset>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubAsset {
+    name: String,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    size: u64,
+    digest: Option<String>,
+    browser_download_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct Journal {
+    schema_version: u32,
+    product: String,
+    transaction_id: String,
+    root: String,
+    previous_version: String,
+    target_version: String,
+    operation_kind: String,
+    phase: String,
+    backed_up: Vec<String>,
+    installed: Vec<String>,
+}
+
+/// 解析 `v?MAJOR.MINOR.PATCH`（可带 `+build` 元数据），禁止前导零。
+pub fn parse_version(text: &str) -> Option<(u64, u64, u64)> {
+    let text = text.trim();
+    let core = text.split('+').next().unwrap_or(text);
+    let core = core
+        .strip_prefix('v')
+        .or_else(|| core.strip_prefix('V'))
+        .unwrap_or(core);
+    if core.is_empty() || core.len() > 32 {
+        return None;
+    }
+    let mut parts = core.split('.');
+    let major = parse_component(parts.next()?)?;
+    let minor = parse_component(parts.next()?)?;
+    let patch = parse_component(parts.next()?)?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+fn parse_component(part: &str) -> Option<u64> {
+    if part.is_empty() || part.len() > 10 || (part.len() > 1 && part.starts_with('0')) {
+        return None;
+    }
+    part.parse::<u64>().ok()
+}
+
+/// 版本比较；无法解析的版本视为比任何合法版本更旧。
+pub fn compare_versions(left: &str, right: &str) -> Ordering {
+    match (parse_version(left), parse_version(right)) {
+        (Some(a), Some(b)) => a.cmp(&b),
+        (Some(_), None) => Ordering::Greater,
+        (None, Some(_)) => Ordering::Less,
+        (None, None) => left.cmp(right),
+    }
+}
+
+/// `candidate` 是否为比 `current` 更新的合法版本。
+pub fn is_newer_version(candidate: &str, current: &str) -> bool {
+    compare_versions(candidate, current) == Ordering::Greater
+}
+
+fn normalize_version(text: &str) -> Option<String> {
+    parse_version(text).map(|(a, b, c)| format!("{a}.{b}.{c}"))
+}
+
+fn current_version() -> String {
+    std::env::var(CURRENT_VERSION_ENV)
+        .unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_string())
+        .split('+')
+        .next()
+        .unwrap_or(env!("CARGO_PKG_VERSION"))
+        .to_string()
+}
+
+fn repository() -> (String, String) {
+    let raw = std::env::var(REPOSITORY_ENV).unwrap_or_else(|_| DEFAULT_REPOSITORY.to_string());
+    let raw = raw.trim().trim_end_matches(".git").trim_matches('/');
+    if let Some((owner, repo)) = raw.split_once('/') {
+        if !owner.is_empty() && !repo.is_empty() && !repo.contains('/') {
+            return (owner.to_string(), repo.to_string());
+        }
+    }
+    let (owner, repo) = DEFAULT_REPOSITORY.split_once('/').expect("default repository");
+    (owner.to_string(), repo.to_string())
+}
+
+/// 把阻塞式网络调用放进独立线程的 current-thread runtime，
+/// 避免调用方已经处在 tokio runtime 内时发生嵌套 runtime 恐慌。
+fn block_on<F, T>(future: F) -> T
+where
+    F: std::future::Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("build tokio runtime for updater");
+                runtime.block_on(future)
+            })
+            .join()
+            .expect("updater worker thread panicked")
+    })
+}
+
+/// 同步版本检查入口。网络或解析失败时返回 `None` 并写日志。
+#[allow(dead_code)] // 对外公开 API；CLI 使用带错误信息的 check_latest。
+pub fn check_update() -> Option<UpdateInfo> {
+    match check_latest() {
+        Ok(info) => info.filter(|info| info.has_update),
+        Err(error) => {
+            crate::log_warn!("update check failed: {error}");
+            None
+        }
+    }
+}
+
+/// 带错误信息的版本检查入口，供 CLI 输出失败原因。
+pub fn check_latest() -> Result<Option<UpdateInfo>> {
+    let current = current_version();
+    block_on(check_latest_async(current))
+}
+
+async fn check_latest_async(current: String) -> Result<Option<UpdateInfo>> {
+    let (owner, repo) = repository();
+    let url = format!("https://api.github.com/repos/{owner}/{repo}/releases/latest");
+    let client = reqwest::Client::builder()
+        .user_agent(format!("{PRODUCT}/{current}"))
+        .timeout(Duration::from_secs(30))
+        .build()
+        .context("build HTTP client")?;
+    let response = client
+        .get(&url)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .send()
+        .await
+        .context("request GitHub release")?
+        .error_for_status()
+        .context("GitHub release request failed")?;
+    let bytes = response.bytes().await.context("read GitHub response")?;
+    if bytes.len() > 2 * 1024 * 1024 {
+        bail!("GitHub release response exceeds 2 MiB");
+    }
+    let release: GitHubRelease = serde_json::from_slice(&bytes).context("parse GitHub release")?;
+    if release.draft || release.prerelease {
+        return Ok(None);
+    }
+    let tag = release.tag_name.context("release has no tag_name")?;
+    let target = normalize_version(&tag).context("invalid release tag")?;
+    if parse_version(&current).is_none() {
+        bail!("invalid current version: {current}");
+    }
+    let has_update = is_newer_version(&target, &current);
+    let asset = select_asset(&release.assets, &target);
+    let release_url = if is_release_url(&release.html_url, &owner, &repo) {
+        release.html_url.clone().unwrap_or_default()
+    } else {
+        format!("https://github.com/{owner}/{repo}/releases/latest")
+    };
+    // 即使当前已是最新版也返回信息（has_update=false），方便 CLI 显示当前版本。
+    let Some(asset) = asset else {
+        if has_update {
+            bail!("latest release {target} has no usable zip asset");
+        }
+        return Ok(None);
+    };
+    Ok(Some(UpdateInfo {
+        version: target,
+        tag,
+        current_version: current.clone(),
+        release_url,
+        asset_name: asset.name.clone(),
+        download_url: asset.browser_download_url.clone(),
+        digest: asset.digest.as_ref().and_then(|d| digest_hex(d)).map(|d| format!("sha256:{d}")),
+        size: asset.size,
+        has_update,
+    }))
+}
+
+fn select_asset<'a>(assets: &'a [GitHubAsset], version: &str) -> Option<&'a GitHubAsset> {
+    let preferred = format!("taskbar-lyrics-rs-{version}.zip");
+    let legacy = format!("TaskbarLyrics-{version}.zip");
+    for wanted in [preferred.as_str(), legacy.as_str()] {
+        if let Some(asset) = assets.iter().find(|a| a.name.eq_ignore_ascii_case(wanted) && usable_asset(a)) {
+            return Some(asset);
+        }
+    }
+    assets
+        .iter()
+        .find(|a| {
+            a.name.to_ascii_lowercase().ends_with(".zip")
+                && a.name.contains(version)
+                && usable_asset(a)
+        })
+}
+
+fn usable_asset(asset: &GitHubAsset) -> bool {
+    if !asset.state.is_empty() && !asset.state.eq_ignore_ascii_case("uploaded") {
+        return false;
+    }
+    if asset.size == 0 || asset.size > MAX_PACKAGE_BYTES {
+        return false;
+    }
+    is_https_url(&asset.browser_download_url)
+        && asset
+            .digest
+            .as_deref()
+            .map(|d| digest_hex(d).is_some())
+            .unwrap_or(true)
+}
+
+fn is_https_url(url: &str) -> bool {
+    url.starts_with("https://") && !url.contains(' ') && !url.contains('\n')
+}
+
+fn is_release_url(url: &Option<String>, owner: &str, repo: &str) -> bool {
+    let Some(url) = url else { return false };
+    let prefix = format!("https://github.com/{owner}/{repo}/releases/");
+    url.starts_with(&prefix)
+}
+
+/// 下载更新包到临时目录，写出伴随 `.sha256` 文件并校验摘要。
+pub fn download_update(info: &UpdateInfo) -> Result<PathBuf> {
+    let directory = updates_base_dir()?
+        .join("downloads")
+        .join(info.version.replace(['\\', '/', ':', ' '], "_"));
+    fs::create_dir_all(&directory).context("create download directory")?;
+    let asset_name = safe_file_name(&info.asset_name)?;
+    let destination = directory.join(&asset_name);
+    let part = directory.join(format!("{asset_name}.part"));
+    let url = info.download_url.clone();
+    let expected = info.digest.clone();
+    let size = info.size;
+    let user_agent = format!("{PRODUCT}/{}", info.current_version);
+    let part_for_download = part.clone();
+
+    block_on(async move {
+        let client = reqwest::Client::builder()
+            .user_agent(&user_agent)
+            .timeout(Duration::from_secs(600))
+            .build()
+            .context("build download client")?;
+        let mut response = client
+            .get(&url)
+            .send()
+            .await
+            .context("download update asset")?
+            .error_for_status()
+            .context("download update asset failed")?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&part_for_download)?;
+        let mut total = 0u64;
+        while let Some(chunk) = response.chunk().await.context("read download chunk")? {
+            total = total
+                .checked_add(chunk.len() as u64)
+                .context("download size overflow")?;
+            if total > MAX_PACKAGE_BYTES || (size > 0 && total > size) {
+                bail!("downloaded asset exceeds declared size");
+            }
+            file.write_all(&chunk)?;
+        }
+        file.flush()?;
+        file.sync_all()?;
+        Ok::<(), anyhow::Error>(())
+    })?;
+
+    let digest = match expected.filter(|d| digest_hex(d).is_some()) {
+        Some(digest) => digest,
+        None => fetch_sidecar_digest(&info.download_url, &asset_name)
+            .with_context(|| format!("asset {} has no SHA-256 digest", info.asset_name))?,
+    };
+    verify_file_sha256(&part, &digest).context("downloaded package failed SHA-256 verification")?;
+    fs::rename(&part, &destination).context("finalize download")?;
+    let sidecar = sidecar_path(&destination);
+    fs::write(&sidecar, format!("{digest}  {asset_name}\n")).context("write digest sidecar")?;
+    Ok(destination)
+}
+
+fn fetch_sidecar_digest(asset_url: &str, asset_name: &str) -> Result<String> {
+    let url = format!("{asset_url}.sha256");
+    if !is_https_url(&url) {
+        bail!("unsafe sidecar URL");
+    }
+    let text = block_on(async move {
+        let client = reqwest::Client::builder()
+            .user_agent(PRODUCT)
+            .timeout(Duration::from_secs(30))
+            .build()?;
+        let response = client
+            .get(&url)
+            .send()
+            .await?
+            .error_for_status()
+            .context("sidecar not available")?;
+        Ok::<String, anyhow::Error>(response.text().await?)
+    })?;
+    digest_from_listing(&text, Some(asset_name))
+        .map(|d| format!("sha256:{d}"))
+        .context("invalid digest sidecar")
+}
+
+/// 安装更新包。`path` 必须是由 `download_update` 生成（或配套发布脚本产出）的 zip，
+/// 同目录需存在 `.sha256` 伴随文件、`SHA256SUMS`/`checksums.txt` 或 `manifest.json`。
+pub fn install_update(path: &Path) -> Result<()> {
+    let root = installation_root()?;
+    install_update_at(path, &root)
+}
+
+fn install_update_at(package: &Path, root: &Path) -> Result<()> {
+    let package = fs::canonicalize(package).context("resolve update package path")?;
+    let digest = resolve_expected_digest(&package)?;
+    verify_file_sha256(&package, &digest).context("update package failed SHA-256 verification")?;
+    let version = target_version(&package, &digest)?;
+    let root = fs::canonicalize(root).context("resolve installation root")?;
+    let transaction_root = transaction_root(&root)?;
+    let transaction = transaction_root.join(transaction_id());
+    fs::create_dir_all(&transaction).context("create transaction directory")?;
+    let staging = transaction.join("staging");
+    fs::create_dir_all(&staging).context("create staging directory")?;
+
+    let files = extract_package(&package, &version, &staging)?;
+    let journal = Journal {
+        schema_version: SCHEMA_VERSION,
+        product: PRODUCT.to_string(),
+        transaction_id: transaction
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+        root: root.to_string_lossy().into_owned(),
+        previous_version: current_version(),
+        target_version: version,
+        operation_kind: "upgrade".to_string(),
+        phase: "Prepared".to_string(),
+        backed_up: Vec::new(),
+        installed: Vec::new(),
+    };
+    save_journal(&transaction, &journal)?;
+    match apply_transaction(&root, &transaction, &staging, &files) {
+        Ok(()) => {
+            let mut journal = load_journal(&transaction)?;
+            journal.phase = "Committed".to_string();
+            save_journal(&transaction, &journal)?;
+            let _ = fs::remove_dir_all(&staging);
+            let _ = fs::remove_dir_all(transaction.join("backup"));
+            Ok(())
+        }
+        Err(error) => {
+            match recover_at(&root, &transaction) {
+                Ok(()) => crate::log_warn!("update failed and was rolled back: {error}"),
+                Err(rollback_error) => {
+                    crate::log_error!("update failed and rollback failed: {rollback_error}");
+                }
+            }
+            Err(error.context("update failed; transaction rolled back"))
+        }
+    }
+}
+
+/// 恢复所有未完成事务。供 main 启动时调用，或由外部显式回滚。
+#[allow(dead_code)] // 对外公开 API；启动时走 recover_pending_on_startup。
+pub fn rollback() -> Result<()> {
+    rollback_at(&installation_root()?)
+}
+
+pub fn recover_pending_on_startup() {
+    let Ok(root) = installation_root() else { return };
+    if let Err(error) = rollback_at(&root) {
+        crate::log_warn!("update recovery failed: {error}");
+    }
+    clean_stale_replacements(&root);
+}
+
+fn installation_root() -> Result<PathBuf> {
+    let executable = std::env::current_exe().context("locate running executable")?;
+    executable
+        .parent()
+        .map(Path::to_path_buf)
+        .context("installation root not found")
+}
+
+fn rollback_at(root: &Path) -> Result<()> {
+    let root = fs::canonicalize(root).context("resolve installation root")?;
+    let directory = transaction_root(&root)?;
+    if !directory.exists() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(&directory).context("read transaction root")? {
+        let path = entry?.path();
+        if !path.is_dir() || !path.join("journal.json").is_file() {
+            continue;
+        }
+        recover_at(&root, &path)?;
+    }
+    Ok(())
+}
+
+fn recover_at(root: &Path, transaction: &Path) -> Result<()> {
+    let root = fs::canonicalize(root).context("resolve installation root")?;
+    let mut journal = load_journal(transaction)?;
+    validate_journal(&journal, &root, transaction)?;
+    if journal.phase == "Committed" || journal.phase == "Recovered" {
+        return Ok(());
+    }
+    // 先整本校验，再动文件，避免半截 journal 造成二次破坏。
+    for relative in journal.installed.iter().rev() {
+        let target = contained(&root, relative)?;
+        if target.exists() {
+            remove_for_replace(&target)?;
+        }
+    }
+    for relative in &journal.backed_up {
+        let backup = contained(&transaction.join("backup"), relative)?;
+        if !backup.exists() {
+            continue;
+        }
+        let target = contained(&root, relative)?;
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        // 目标可能因为半截事务仍存在（例如文件未删除就中断），先移除再恢复备份。
+        if target.exists() {
+            remove_for_replace(&target)?;
+        }
+        durable_copy(&backup, &target)?;
+    }
+    journal.phase = "Recovered".to_string();
+    save_journal(transaction, &journal)?;
+    Ok(())
+}
+
+fn validate_journal(journal: &Journal, root: &Path, transaction: &Path) -> Result<()> {
+    let expected_id = transaction
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy();
+    let expected_root = root.to_string_lossy();
+    if journal.schema_version != SCHEMA_VERSION
+        || journal.product != PRODUCT
+        || journal.transaction_id != expected_id
+        || !journal.root.eq_ignore_ascii_case(&expected_root)
+        || !matches!(journal.operation_kind.as_str(), "upgrade" | "reinstall")
+        || !PHASES.contains(&journal.phase.as_str())
+        || journal.backed_up.len() > MAX_FILES + 1
+        || journal.installed.len() > MAX_FILES + 1
+    {
+        bail!("invalid update journal");
+    }
+    let backup_root = transaction.join("backup");
+    for relative in journal.installed.iter().chain(journal.backed_up.iter()) {
+        if is_protected(relative) {
+            bail!("reserved recovery path: {relative}");
+        }
+        contained(root, relative)?;
+        contained(&backup_root, relative)?;
+    }
+    Ok(())
+}
+
+fn apply_transaction(root: &Path, transaction: &Path, staging: &Path, files: &[String]) -> Result<()> {
+    if files.len() > MAX_FILES {
+        bail!("update contains too many files");
+    }
+    let mut seen = HashSet::new();
+    for relative in files {
+        if !seen.insert(relative.to_ascii_lowercase()) {
+            bail!("duplicate update path: {relative}");
+        }
+    }
+    let mut journal = load_journal(transaction)?;
+
+    // 先备份所有将被替换的文件，journal 在每次改动前落盘。
+    for relative in files {
+        let target = contained(root, relative)?;
+        if !target.exists() {
+            continue;
+        }
+        journal.backed_up.push(relative.clone());
+        save_journal(transaction, &journal)?;
+        let backup = contained(&transaction.join("backup"), relative)?;
+        if let Some(parent) = backup.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let temporary = transaction
+            .join("backup-staging")
+            .join(format!("{:016x}.tmp", nanos()));
+        if let Some(parent) = temporary.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        durable_copy(&target, &temporary)?;
+        fs::rename(&temporary, &backup).context("commit backup")?;
+        remove_for_replace(&target)?;
+    }
+    journal.phase = "BackedUp".to_string();
+    save_journal(transaction, &journal)?;
+
+    for relative in files {
+        journal.installed.push(relative.clone());
+        save_journal(transaction, &journal)?;
+        let target = contained(root, relative)?;
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let source = contained(staging, relative)?;
+        durable_copy(&source, &target)?;
+        let _ = fs::remove_file(&source);
+    }
+    journal.phase = "Installed".to_string();
+    save_journal(transaction, &journal)?;
+    Ok(())
+}
+
+/// 普通文件直接删除；正在运行的 exe 在 Windows 上不能删除，但允许改名。
+fn remove_for_replace(target: &Path) -> Result<()> {
+    match fs::remove_file(target) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            if cfg!(windows) && is_running_executable(target) {
+                let stale = target.with_extension("replace-old");
+                let _ = fs::remove_file(&stale);
+                fs::rename(target, &stale).context("rename running executable for replacement")?;
+                Ok(())
+            } else {
+                Err(error.into())
+            }
+        }
+    }
+}
+
+fn clean_stale_replacements(root: &Path) {
+    let Ok(entries) = fs::read_dir(root) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_stale = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e == "replace-old");
+        if is_stale {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn is_running_executable(target: &Path) -> bool {
+    match std::env::current_exe() {
+        Ok(exe) => paths_equal(&exe, target),
+        Err(_) => false,
+    }
+}
+
+fn paths_equal(left: &Path, right: &Path) -> bool {
+    let canonical = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| lexical_clean(p));
+    canonical(left) == canonical(right)
+}
+
+fn durable_copy(source: &Path, destination: &Path) -> Result<()> {
+    let mut input = File::open(source).with_context(|| format!("open {}", source.display()))?;
+    let mut output = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)
+        .with_context(|| format!("create {}", destination.display()))?;
+    io::copy(&mut input, &mut output)?;
+    output.flush()?;
+    output.sync_all()?;
+    Ok(())
+}
+
+fn save_journal(transaction: &Path, journal: &Journal) -> Result<()> {
+    fs::create_dir_all(transaction)?;
+    let final_path = contained(transaction, "journal.json")?;
+    let temporary = transaction.join("journal.json.tmp");
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&temporary)?;
+    serde_json::to_writer_pretty(&mut file, journal)?;
+    file.flush()?;
+    file.sync_all()?;
+    if fs::rename(&temporary, &final_path).is_err() && final_path.exists() {
+        fs::remove_file(&final_path)?;
+        fs::rename(&temporary, &final_path)?;
+    }
+    Ok(())
+}
+
+fn load_journal(transaction: &Path) -> Result<Journal> {
+    let path = contained(transaction, "journal.json")?;
+    let text = fs::read_to_string(&path).context("read update journal")?;
+    if text.len() > 4 * 1024 * 1024 {
+        bail!("update journal too large");
+    }
+    serde_json::from_str(&text).context("parse update journal")
+}
+
+fn transaction_root(root: &Path) -> Result<PathBuf> {
+    let normalized = root.to_string_lossy().to_ascii_lowercase();
+    let key = sha256_hex(normalized.as_bytes());
+    let base = updates_base_dir()?.join("transactions").join(&key[..16]);
+    fs::create_dir_all(&base)?;
+    Ok(base)
+}
+
+fn updates_base_dir() -> Result<PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    Ok(base.join(PRODUCT).join("updates"))
+}
+
+fn transaction_id() -> String {
+    format!("{:016x}{:08x}", nanos(), std::process::id())
+}
+
+fn nanos() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+}
+
+fn sidecar_path(package: &Path) -> PathBuf {
+    let mut name = package.file_name().unwrap_or_default().to_os_string();
+    name.push(".sha256");
+    package.with_file_name(name)
+}
+
+/// 从包所在目录解析期望摘要：显式环境变量 → 伴随文件 → checksum 清单 → manifest。
+fn resolve_expected_digest(package: &Path) -> Result<String> {
+    if let Ok(value) = std::env::var(DIGEST_ENV) {
+        if digest_hex(&value).is_some() {
+            return Ok(value);
+        }
+    }
+    let file_name = package
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("invalid package file name")?;
+    let directory = package.parent().unwrap_or_else(|| Path::new("."));
+    for suffix in [".sha256", ".sha256sum", ".checksum", ".sha256.txt"] {
+        let candidate = directory.join(format!("{file_name}{suffix}"));
+        if let Ok(text) = fs::read_to_string(&candidate) {
+            if let Some(digest) = digest_from_listing(&text, Some(file_name)) {
+                return Ok(format!("sha256:{digest}"));
+            }
+        }
+    }
+    for name in ["SHA256SUMS", "checksums.txt", "SHA256SUMS.txt"] {
+        let candidate = directory.join(name);
+        if let Ok(text) = fs::read_to_string(&candidate) {
+            if let Some(digest) = digest_from_listing(&text, Some(file_name)) {
+                return Ok(format!("sha256:{digest}"));
+            }
+        }
+    }
+    if let Some((_, text)) = find_manifest(package) {
+        if let Some(digest) = digest_from_manifest(&text, file_name) {
+            return Ok(format!("sha256:{digest}"));
+        }
+    }
+    bail!(
+        "no SHA-256 digest for {}; provide a .sha256 sidecar, SHA256SUMS, or manifest.json",
+        package.display()
+    )
+}
+
+/// 解析单行 `sha256:<hex>`、裸 hex 或 `<hex>  <文件名>` 清单。
+fn digest_from_listing(text: &str, wanted: Option<&str>) -> Option<String> {
+    let mut fallback = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.split_whitespace();
+        let first = fields.next()?;
+        let digest = digest_hex(first)?;
+        let name = fields.next();
+        if let Some(wanted) = wanted {
+            if let Some(name) = name {
+                let name = name.trim_start_matches('*');
+                let base = Path::new(name)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(name);
+                if base.eq_ignore_ascii_case(wanted) {
+                    return Some(digest);
+                }
+                continue;
+            }
+        }
+        if fallback.is_none() {
+            fallback = Some(digest);
+        }
+    }
+    fallback
+}
+
+fn digest_hex(text: &str) -> Option<String> {
+    let text = text.trim();
+    let text = text
+        .strip_prefix("sha256:")
+        .or_else(|| text.strip_prefix("SHA256:"))
+        .unwrap_or(text);
+    let text = text.split_whitespace().next().unwrap_or("");
+    if text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(text.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn find_manifest(package: &Path) -> Option<(PathBuf, String)> {
+    let file_name = package.file_name()?.to_str()?;
+    let directory = package.parent().unwrap_or_else(|| Path::new("."));
+    let candidates = [
+        directory.join(format!("{file_name}.manifest.json")),
+        directory.join("manifest.json"),
+    ];
+    candidates
+        .iter()
+        .find_map(|path| fs::read_to_string(path).ok().map(|text| (path.clone(), text)))
+}
+
+fn digest_from_manifest(text: &str, file_name: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    let object = value.as_object()?;
+    if let Some(digest) = object.get("sha256").and_then(|v| v.as_str()).and_then(digest_hex) {
+        let matches = object
+            .get("asset")
+            .or_else(|| object.get("name"))
+            .or_else(|| object.get("file"))
+            .and_then(|v| v.as_str())
+            .map(|name| name.eq_ignore_ascii_case(file_name))
+            .unwrap_or(true);
+        if matches {
+            return Some(digest);
+        }
+    }
+    for key in ["files", "assets", "updates"] {
+        if let Some(map) = object.get(key).and_then(|v| v.as_object()) {
+            let entry = map
+                .get(file_name)
+                .or_else(|| {
+                    map.iter()
+                        .find(|(name, _)| name.eq_ignore_ascii_case(file_name))
+                        .map(|(_, value)| value)
+                });
+            if let Some(entry) = entry {
+                if let Some(digest) = sha_from_value(entry) {
+                    return Some(digest);
+                }
+            }
+        }
+    }
+    for key in ["assets", "updates", "releases"] {
+        if let Some(array) = object.get(key).and_then(|v| v.as_array()) {
+            for entry in array {
+                let name = entry
+                    .get("name")
+                    .or_else(|| entry.get("asset"))
+                    .or_else(|| entry.get("file"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if name.eq_ignore_ascii_case(file_name) {
+                    if let Some(digest) = sha_from_value(entry) {
+                        return Some(digest);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn sha_from_value(value: &serde_json::Value) -> Option<String> {
+    value
+        .as_str()
+        .and_then(digest_hex)
+        .or_else(|| {
+            value
+                .get("sha256")
+                .and_then(|v| v.as_str())
+                .and_then(digest_hex)
+        })
+        .or_else(|| {
+            value
+                .get("digest")
+                .and_then(|v| v.as_str())
+                .and_then(digest_hex)
+        })
+}
+
+fn version_from_manifest(text: &str, file_name: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    if let Some(version) = value.get("version").and_then(|v| v.as_str()) {
+        if let Some(version) = normalize_version(version) {
+            return Some(version);
+        }
+    }
+    for key in ["files", "assets", "updates"] {
+        if let Some(map) = value.get(key).and_then(|v| v.as_object()) {
+            let entry = map
+                .get(file_name)
+                .or_else(|| {
+                    map.iter()
+                        .find(|(name, _)| name.eq_ignore_ascii_case(file_name))
+                        .map(|(_, value)| value)
+                });
+            if let Some(version) = entry.and_then(|v| v.get("version")).and_then(|v| v.as_str()) {
+                return normalize_version(version);
+            }
+        }
+    }
+    None
+}
+
+fn target_version(package: &Path, _digest: &str) -> Result<String> {
+    let stem = package
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .context("invalid package name")?;
+    if let Some(last) = stem.rsplit('-').next() {
+        if let Some(version) = normalize_version(last) {
+            return Ok(version);
+        }
+    }
+    if let Some((_, text)) = find_manifest(package) {
+        if let Some(file_name) = package.file_name().and_then(|n| n.to_str()) {
+            if let Some(version) = version_from_manifest(&text, file_name) {
+                return Ok(version);
+            }
+        }
+    }
+    bail!(
+        "cannot determine target version from {}; name the zip with a trailing x.y.z",
+        package.display()
+    )
+}
+
+fn safe_file_name(name: &str) -> Result<String> {
+    if name.is_empty()
+        || name.len() > MAX_RELATIVE_LEN
+        || name.contains(['\\', '/', ':', '\0'])
+        || name == "."
+        || name == ".."
+    {
+        bail!("unsafe asset name: {name}");
+    }
+    Ok(name.to_string())
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    hex_encode(&digest)
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(text, "{byte:02x}");
+    }
+    text
+}
+
+/// 流式校验文件摘要，避免把整个更新包读入内存。
+pub fn verify_file_sha256(path: &Path, expected: &str) -> Result<()> {
+    let expected = digest_hex(expected).context("invalid SHA-256 digest")?;
+    let mut file = File::open(path).context("open file for SHA-256 verification")?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    let actual = hex_encode(&hasher.finalize());
+    if actual != expected {
+        bail!("SHA-256 mismatch: expected {expected}, got {actual}");
+    }
+    Ok(())
+}
+
+/// 校验字节摘要，供测试与脚本侧包校验复用。
+#[allow(dead_code)] // 对外公开 API；安装流程使用流式 verify_file_sha256。
+pub fn verify_sha256(bytes: &[u8], expected: &str) -> Result<()> {
+    let expected = digest_hex(expected).context("invalid SHA-256 digest")?;
+    let actual = sha256_hex(bytes);
+    if actual != expected {
+        bail!("SHA-256 mismatch: expected {expected}, got {actual}");
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+struct EntryMeta {
+    index: usize,
+    relative: String,
+    size: u64,
+    is_dir: bool,
+    is_link: bool,
+}
+
+/// 把 zip 解压到 staging，返回规范化后的相对路径列表。
+fn extract_package(package: &Path, version: &str, staging: &Path) -> Result<Vec<String>> {
+    let file = File::open(package).context("open update package")?;
+    let mut archive = zip::ZipArchive::new(file).context("open update zip")?;
+    let mut meta = Vec::with_capacity(archive.len());
+    for index in 0..archive.len() {
+        let entry = archive.by_index_raw(index).context("read zip entry")?;
+        let name = entry.name().replace('\\', "/");
+        if entry.enclosed_name().is_none() {
+            bail!("unsafe zip entry: {name}");
+        }
+        let mode = entry.unix_mode().unwrap_or(0);
+        meta.push(EntryMeta {
+            index,
+            relative: name,
+            size: entry.size(),
+            is_dir: entry.is_dir(),
+            is_link: (mode & 0o170000) == 0o120000,
+        });
+    }
+
+    let prefixes = [
+        format!("taskbar-lyrics-rs-{version}/"),
+        format!("TaskbarLyrics-{version}/"),
+        format!("taskbar-lyrics-rs/"),
+        format!("TaskbarLyrics/"),
+    ];
+    let file_entries: Vec<&EntryMeta> = meta.iter().filter(|e| !e.is_dir).collect();
+    let prefix = prefixes.iter().find(|prefix| {
+        meta.iter().all(|entry| {
+            entry.relative.starts_with(*prefix)
+                || entry.relative.trim_end_matches('/') == prefix.trim_end_matches('/')
+        })
+    });
+    let prefix = match prefix {
+        Some(prefix) => Some(prefix.as_str()),
+        None if file_entries.iter().all(|e| !e.relative.contains('/')) => None,
+        None => bail!("unexpected package layout: multiple root folders"),
+    };
+
+    let mut files = Vec::new();
+    let mut seen = HashSet::new();
+    let mut directories = HashSet::new();
+    let mut total = 0u64;
+    let mut has_executable = false;
+    for entry in &meta {
+        let relative = match prefix {
+            Some(prefix) => {
+                let rest = entry
+                    .relative
+                    .strip_prefix(prefix)
+                    .unwrap_or(entry.relative.as_str());
+                rest.trim_end_matches('/').to_string()
+            }
+            None => entry.relative.trim_end_matches('/').to_string(),
+        };
+        if relative.is_empty() {
+            continue;
+        }
+        if entry.is_link {
+            bail!("linked update entries are not supported: {relative}");
+        }
+        let path = contained(staging, &relative)?;
+        if entry.is_dir {
+            if entry.size != 0 {
+                bail!("invalid directory entry: {relative}");
+            }
+            fs::create_dir_all(&path)?;
+            directories.insert(relative.to_ascii_lowercase());
+            continue;
+        }
+        if is_protected(&relative) {
+            bail!("reserved package path: {relative}");
+        }
+        let lowered = relative.to_ascii_lowercase();
+        if !seen.insert(lowered.clone()) || directories.contains(&lowered) {
+            bail!("duplicate or conflicting package entry: {relative}");
+        }
+        let mut parent = relative.as_str();
+        while let Some(index) = parent.rfind('/') {
+            parent = &parent[..index];
+            if seen.contains(&parent.to_ascii_lowercase()) {
+                bail!("file used as directory: {parent}");
+            }
+            directories.insert(parent.to_ascii_lowercase());
+        }
+        total = total
+            .checked_add(entry.size)
+            .context("expanded size overflow")?;
+        if files.len() >= MAX_FILES
+            || entry.size > MAX_PACKAGE_BYTES
+            || total > MAX_EXPANDED_BYTES
+        {
+            bail!("update package exceeds extraction limits");
+        }
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let input = archive.by_index(entry.index).context("read zip entry")?;
+        let mut output = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .context("create staged file")?;
+        let copied = io::copy(&mut input.take(entry.size), &mut output)?;
+        if copied != entry.size {
+            bail!("truncated zip entry: {relative}");
+        }
+        output.flush()?;
+        output.sync_all()?;
+        if relative
+            .rsplit('/')
+            .next()
+            .is_some_and(|name| name.eq_ignore_ascii_case("taskbar-lyrics-rs.exe") || name.eq_ignore_ascii_case("TaskbarLyrics.exe"))
+        {
+            has_executable = true;
+        }
+        files.push(relative);
+    }
+    if files.is_empty() || !has_executable {
+        bail!("update package has no application executable");
+    }
+    files.sort();
+    Ok(files)
+}
+
+fn is_protected(relative: &str) -> bool {
+    let top = relative.split('/').next().unwrap_or("");
+    top.eq_ignore_ascii_case("logs") || top.eq_ignore_ascii_case(".tbl-update") || top.eq_ignore_ascii_case(".git")
+}
+
+/// 把相对路径安全地限定在 root 内，拒绝绝对路径、回退、保留设备名与链接。
+fn contained(root: &Path, relative: &str) -> Result<PathBuf> {
+    if relative.is_empty()
+        || relative.len() > MAX_RELATIVE_LEN
+        || relative.contains('\\')
+        || relative.contains(':')
+        || relative.contains('\0')
+    {
+        bail!("invalid update path: {relative}");
+    }
+    for segment in relative.split('/') {
+        if segment.is_empty()
+            || segment == "."
+            || segment == ".."
+            || segment.ends_with('.')
+            || segment.ends_with(' ')
+            || is_reserved_device(segment)
+        {
+            bail!("invalid update path: {relative}");
+        }
+    }
+    let full_root = fs::canonicalize(root).unwrap_or_else(|_| lexical_clean(root));
+    let candidate = relative
+        .split('/')
+        .fold(full_root.clone(), |path, segment| path.join(segment));
+    let resolved = fs::canonicalize(&candidate).unwrap_or_else(|_| lexical_clean(&candidate));
+    if !resolved.starts_with(&full_root) {
+        bail!("update path escapes installation root: {relative}");
+    }
+    let mut current = candidate.parent();
+    while let Some(directory) = current {
+        if directory == full_root {
+            break;
+        }
+        if fs::symlink_metadata(directory)
+            .map(|meta| meta.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            bail!("linked update directories are not supported: {relative}");
+        }
+        current = directory.parent();
+    }
+    if fs::symlink_metadata(&candidate)
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        bail!("linked update files are not supported: {relative}");
+    }
+    Ok(candidate)
+}
+
+fn is_reserved_device(segment: &str) -> bool {
+    let name = segment.split('.').next().unwrap_or("").to_ascii_uppercase();
+    if matches!(name.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        return true;
+    }
+    if name.len() == 4 {
+        if let Some(number) = name.strip_prefix("COM").or_else(|| name.strip_prefix("LPT")) {
+            return number.len() == 1 && number.bytes().all(|b| b.is_ascii_digit());
+        }
+    }
+    false
+}
+
+fn lexical_clean(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    let mut output = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::Prefix(prefix) => output.push(prefix.as_os_str()),
+            Component::RootDir => output.push(std::path::MAIN_SEPARATOR.to_string()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                output.pop();
+            }
+            Component::Normal(part) => output.push(part),
+        }
+    }
+    output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let id = COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "tbl-rs-updater-{label}-{}-{}-{:x}",
+            std::process::id(),
+            nanos(),
+            id
+        ));
+        fs::create_dir_all(&path).expect("create temp dir");
+        path
+    }
+
+    #[test]
+    fn sha256_known_vector_and_prefix() {
+        let expected = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert_eq!(sha256_hex(b"abc"), expected);
+        verify_sha256(b"abc", expected).expect("bare hex accepted");
+        verify_sha256(b"abc", &format!("sha256:{expected}")).expect("prefix accepted");
+        verify_sha256(b"abc", &format!("SHA256:{expected}  payload.zip")).expect("listing line accepted");
+    }
+
+    #[test]
+    fn sha256_rejects_mismatch_and_invalid_digest() {
+        let error = verify_sha256(b"abc", &"00".repeat(32)).unwrap_err().to_string();
+        assert!(error.contains("SHA-256 mismatch"), "{error}");
+        assert!(verify_sha256(b"abc", "not-a-digest").is_err());
+        assert!(verify_sha256(b"abc", &"aa".repeat(31)).is_err());
+    }
+
+    #[test]
+    fn version_parsing_and_comparison() {
+        assert_eq!(parse_version("v1.2.3"), Some((1, 2, 3)));
+        assert_eq!(parse_version("V0.0.0+build.7"), Some((0, 0, 0)));
+        assert_eq!(parse_version("01.2.3"), None);
+        assert_eq!(parse_version("1.2"), None);
+        assert_eq!(parse_version("1.2.3.4"), None);
+        assert_eq!(compare_versions("1.2.3", "1.10.0"), Ordering::Less);
+        assert_eq!(compare_versions("v2.0.0", "1.99.99"), Ordering::Greater);
+        assert_eq!(compare_versions("1.2.3", "1.2.3"), Ordering::Equal);
+        assert!(is_newer_version("1.2.4", "1.2.3"));
+        assert!(!is_newer_version("1.2.3", "1.2.4"));
+    }
+
+    #[test]
+    fn digest_listing_and_manifest_parsing() {
+        let hex = sha256_hex(b"payload");
+        let listing = format!("# checksums\n{hex}  taskbar-lyrics-rs-1.2.3.zip\n");
+        assert_eq!(
+            digest_from_listing(&listing, Some("taskbar-lyrics-rs-1.2.3.zip")),
+            Some(hex.clone())
+        );
+        assert_eq!(digest_from_listing(&listing, Some("other.zip")), None);
+        let manifest = serde_json::json!({
+            "version": "1.2.3",
+            "asset": "taskbar-lyrics-rs-1.2.3.zip",
+            "sha256": format!("sha256:{hex}")
+        })
+        .to_string();
+        assert_eq!(
+            digest_from_manifest(&manifest, "taskbar-lyrics-rs-1.2.3.zip"),
+            Some(hex)
+        );
+    }
+
+    #[test]
+    fn contained_rejects_escapes_and_reserved_paths() {
+        let root = temp_dir("contained");
+        assert!(contained(&root, "app.exe").is_ok());
+        for bad in [
+            "../outside.exe",
+            "a/../../outside.exe",
+            "/absolute.exe",
+            "a\\b.exe",
+            "CON",
+            "dir.",
+            "dir /file.exe",
+        ] {
+            assert!(contained(&root, bad).is_err(), "should reject {bad}");
+        }
+        // 保留目录由解压/回滚分别检查，不归入通用路径校验。
+        assert!(is_protected("logs/app.log"));
+        assert!(is_protected(".tbl-update/journal.json"));
+        assert!(!is_protected("assets/fonts/OFL.txt"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn journal_rollback_restores_backups_and_removes_installed_files() {
+        let root = temp_dir("root");
+        let transaction = root.join("tx");
+        let backup = transaction.join("backup");
+        fs::create_dir_all(&backup).expect("create backup dir");
+        fs::write(root.join("app.exe"), b"old-app").expect("old app");
+        fs::write(root.join("data.txt"), b"old-data").expect("old data");
+        fs::write(root.join("fresh.txt"), b"new-only").expect("new file");
+        fs::write(backup.join("app.exe"), b"old-app").expect("backup app");
+        fs::write(backup.join("data.txt"), b"old-data").expect("backup data");
+
+        let journal = Journal {
+            schema_version: SCHEMA_VERSION,
+            product: PRODUCT.to_string(),
+            transaction_id: "tx".to_string(),
+            root: fs::canonicalize(&root).unwrap().to_string_lossy().into_owned(),
+            previous_version: "1.0.0".to_string(),
+            target_version: "1.1.0".to_string(),
+            operation_kind: "upgrade".to_string(),
+            phase: "Installed".to_string(),
+            backed_up: vec!["app.exe".to_string(), "data.txt".to_string()],
+            installed: vec!["app.exe".to_string(), "fresh.txt".to_string()],
+        };
+        save_journal(&transaction, &journal).expect("save journal");
+
+        recover_at(&root, &transaction).expect("rollback");
+        assert_eq!(fs::read(root.join("app.exe")).unwrap(), b"old-app");
+        assert_eq!(fs::read(root.join("data.txt")).unwrap(), b"old-data");
+        assert!(!root.join("fresh.txt").exists());
+        let recovered = load_journal(&transaction).unwrap();
+        assert_eq!(recovered.phase, "Recovered");
+
+        // 再次回滚是幂等的。
+        recover_at(&root, &transaction).expect("idempotent rollback");
+        assert_eq!(fs::read(root.join("app.exe")).unwrap(), b"old-app");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn extract_package_strips_prefix_and_rejects_bad_layout() {
+        let directory = temp_dir("extract");
+        let package = directory.join("taskbar-lyrics-rs-1.2.3.zip");
+        {
+            let file = File::create(&package).expect("create zip");
+            let mut writer = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            writer
+                .start_file("taskbar-lyrics-rs-1.2.3/taskbar-lyrics-rs.exe", options)
+                .expect("start exe entry");
+            writer.write_all(b"exe").expect("write exe");
+            writer
+                .start_file("taskbar-lyrics-rs-1.2.3/assets/fonts/OFL.txt", options)
+                .expect("start font entry");
+            writer.write_all(b"font license").expect("write font");
+            writer.finish().expect("finish zip");
+        }
+        let staging = directory.join("staging");
+        fs::create_dir_all(&staging).expect("create staging");
+        let files = extract_package(&package, "1.2.3", &staging).expect("extract package");
+        assert_eq!(
+            files,
+            vec![
+                "assets/fonts/OFL.txt".to_string(),
+                "taskbar-lyrics-rs.exe".to_string()
+            ]
+        );
+        assert_eq!(fs::read(staging.join("taskbar-lyrics-rs.exe")).unwrap(), b"exe");
+
+        let evil = directory.join("evil.zip");
+        {
+            let file = File::create(&evil).expect("create evil zip");
+            let mut writer = zip::ZipWriter::new(file);
+            writer
+                .start_file(
+                    "../escape.exe",
+                    zip::write::SimpleFileOptions::default()
+                        .compression_method(zip::CompressionMethod::Stored),
+                )
+                .expect("start evil entry");
+            writer.write_all(b"bad").expect("write evil");
+            writer.finish().expect("finish evil zip");
+        }
+        assert!(extract_package(&evil, "1.2.3", &directory.join("evil-staging")).is_err());
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn full_install_verifies_sidecar_and_commits_journal() {
+        let directory = temp_dir("full-install");
+        let root = directory.join("root");
+        fs::create_dir_all(&root).expect("create root");
+        fs::write(root.join("taskbar-lyrics-rs.exe"), b"v1").expect("old exe");
+        let local_app_data = directory.join("localappdata");
+        fs::create_dir_all(&local_app_data).expect("create LOCALAPPDATA");
+        let previous_local_app_data = std::env::var_os("LOCALAPPDATA");
+        std::env::set_var("LOCALAPPDATA", &local_app_data);
+
+        let package = directory.join("taskbar-lyrics-rs-1.2.3.zip");
+        {
+            let file = File::create(&package).expect("create zip");
+            let mut writer = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            writer
+                .start_file(
+                    "taskbar-lyrics-rs-1.2.3/taskbar-lyrics-rs.exe",
+                    options,
+                )
+                .expect("start exe entry");
+            writer.write_all(b"v2").expect("write exe");
+            writer.finish().expect("finish zip");
+        }
+        let hex = sha256_hex(&fs::read(&package).expect("read zip"));
+        fs::write(
+            sidecar_path(&package),
+            format!("sha256:{hex}  {}\n", package.file_name().unwrap().to_string_lossy()),
+        )
+        .expect("write sidecar");
+
+        let result = install_update_at(&package, &root);
+        match previous_local_app_data {
+            Some(value) => std::env::set_var("LOCALAPPDATA", value),
+            None => std::env::remove_var("LOCALAPPDATA"),
+        }
+        result.expect("install update");
+        assert_eq!(fs::read(root.join("taskbar-lyrics-rs.exe")).unwrap(), b"v2");
+
+        // 篡改包后校验必须失败，且不能触碰安装目录。
+        let tampered = directory.join("taskbar-lyrics-rs-9.9.9.zip");
+        fs::copy(&package, &tampered).expect("copy package");
+        fs::write(sidecar_path(&tampered), format!("sha256:{}  bad\n", "00".repeat(32)))
+            .expect("write bad sidecar");
+        assert!(install_update_at(&tampered, &root).is_err());
+        assert_eq!(fs::read(root.join("taskbar-lyrics-rs.exe")).unwrap(), b"v2");
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn applying_and_rolling_back_a_real_package() {
+        let root = temp_dir("apply-root");
+        let staging = temp_dir("apply-staging");
+        let transaction = root.join("tx");
+        fs::create_dir_all(&transaction).unwrap();
+        fs::write(root.join("taskbar-lyrics-rs.exe"), b"v1").unwrap();
+        fs::write(staging.join("taskbar-lyrics-rs.exe"), b"v2").unwrap();
+        fs::write(staging.join("asset.txt"), b"new asset").unwrap();
+        let journal = Journal {
+            schema_version: SCHEMA_VERSION,
+            product: PRODUCT.to_string(),
+            transaction_id: "tx".to_string(),
+            root: fs::canonicalize(&root).unwrap().to_string_lossy().into_owned(),
+            previous_version: "1.0.0".to_string(),
+            target_version: "1.1.0".to_string(),
+            operation_kind: "upgrade".to_string(),
+            phase: "Prepared".to_string(),
+            backed_up: Vec::new(),
+            installed: Vec::new(),
+        };
+        save_journal(&transaction, &journal).unwrap();
+        let files = vec![
+            "taskbar-lyrics-rs.exe".to_string(),
+            "asset.txt".to_string(),
+        ];
+        apply_transaction(&root, &transaction, &staging, &files).expect("apply");
+        assert_eq!(fs::read(root.join("taskbar-lyrics-rs.exe")).unwrap(), b"v2");
+        assert_eq!(fs::read(root.join("asset.txt")).unwrap(), b"new asset");
+        recover_at(&root, &transaction).expect("rollback after apply");
+        assert_eq!(fs::read(root.join("taskbar-lyrics-rs.exe")).unwrap(), b"v1");
+        assert!(!root.join("asset.txt").exists());
+        let _ = fs::remove_dir_all(root);
+        let _ = fs::remove_dir_all(staging);
+    }
+}

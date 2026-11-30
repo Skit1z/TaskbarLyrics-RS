@@ -44,6 +44,8 @@ pub const PANEL_H_PX: i32 = 124;
 
 fn main() {
     logging::init();
+    // 恢复上次中断的事务：只做本地文件检查，不联网、不阻塞正常启动。
+    updater::recover_pending_on_startup();
     // 单实例只作用于常规启动；诊断/预览 CLI 仍可并行打开独立窗口，行为不变。
     if !diagnostic_invocation() && !single_instance::acquire() {
         return;
@@ -53,6 +55,50 @@ fn main() {
         println!("taskbar_visible={}", overlay::taskbar_is_visible());
         println!("overlay_visible={}", overlay::overlay_is_visible());
         println!("overlay_embedded={}", overlay::overlay_is_embedded());
+        return;
+    }
+    // 更新入口：只有显式传参才会联网/改文件，默认启动保持完全离线。
+    if std::env::args().any(|arg| arg == "--update-check") {
+        match updater::check_latest() {
+            Ok(Some(info)) => {
+                println!("version={}", info.version);
+                println!("current={}", info.current_version);
+                println!("tag={}", info.tag);
+                println!("asset={}", info.asset_name);
+                println!("url={}", info.download_url);
+                println!("release={}", info.release_url);
+                println!("sha256={}", info.digest.as_deref().unwrap_or("unknown"));
+                println!("has_update={}", info.has_update);
+                if std::env::args().any(|arg| arg == "--download") {
+                    match updater::download_update(&info) {
+                        Ok(path) => println!("downloaded={}", path.display()),
+                        Err(error) => {
+                            eprintln!("download failed: {error}");
+                            std::process::exit(1);
+                        }
+                    }
+                }
+            }
+            Ok(None) => println!("no update available"),
+            Err(error) => {
+                eprintln!("update check failed: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if std::env::args().any(|arg| arg == "--install-update") {
+        let Some(path) = arg_value("--install-update") else {
+            eprintln!("--install-update requires a zip path");
+            std::process::exit(1);
+        };
+        match updater::install_update(std::path::Path::new(&path)) {
+            Ok(()) => println!("update installed"),
+            Err(error) => {
+                eprintln!("install failed: {error}");
+                std::process::exit(1);
+            }
+        }
         return;
     }
     gpui_kit::application()
@@ -167,6 +213,22 @@ fn diagnostic_invocation() -> bool {
             | "--settings"
             | "--trace-panel"
             | "--capture-panel-clicks"
-            | "--starve-panel-vsync")
+            | "--starve-panel-vsync"
+            | "--update-check"
+            | "--install-update")
     })
+}
+
+/// 读取 `--flag value` 或 `--flag=value` 形式的参数值。
+fn arg_value(flag: &str) -> Option<String> {
+    let mut args = std::env::args();
+    while let Some(arg) = args.next() {
+        if arg == flag {
+            return args.next();
+        }
+        if let Some(value) = arg.strip_prefix(&format!("{flag}=")) {
+            return Some(value.to_string());
+        }
+    }
+    None
 }
