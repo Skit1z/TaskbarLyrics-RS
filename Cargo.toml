@@ -15,6 +15,10 @@ anyhow = "1"
 # 封面图解码（版本须与 gpui-pre 的 image 依赖一致 0.25.x，Frame/RgbaImage 类型才互通）
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 tray-icon = "0.27"
+# 多源歌词/更新包/本地歌词编码：由准备提交统一加入，避免多 worktree 争抢 Cargo.toml
+sha2 = "0.10"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+encoding_rs = "0.8"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-core = "0.61"

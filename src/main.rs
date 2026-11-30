@@ -9,12 +9,16 @@ mod fonts;
 mod hotkeys;
 mod icons;
 mod lyrics;
+mod lyric_cache;
+mod lyric_resolution;
 mod lyric_view;
+mod local_lyrics;
 mod logging;
 mod material;
 mod monitor;
 mod motion;
 mod netease;
+mod online_sources;
 mod overlay;
 mod panel_probe;
 mod panel_trace;
@@ -25,6 +29,7 @@ mod spectrum;
 mod startup;
 mod tray;
 mod ui;
+mod updater;
 
 use gpui_kit::{
     px, point, size, App, AppContext, Bounds, TitlebarOptions, WindowBackgroundAppearance,
