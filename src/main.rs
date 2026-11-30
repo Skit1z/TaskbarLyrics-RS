@@ -4,11 +4,13 @@
 //! 启动后由 overlay.rs 用 Win32 物理像素贴到任务栏左侧并设为点击穿透。
 
 mod config;
+mod config_migration;
 mod fonts;
 mod hotkeys;
 mod icons;
 mod lyrics;
 mod lyric_view;
+mod logging;
 mod material;
 mod monitor;
 mod motion;
@@ -17,6 +19,7 @@ mod overlay;
 mod panel_probe;
 mod panel_trace;
 mod settings;
+mod single_instance;
 mod smtc;
 mod spectrum;
 mod startup;
@@ -35,6 +38,11 @@ pub const PANEL_W_PX: i32 = 360;
 pub const PANEL_H_PX: i32 = 124;
 
 fn main() {
+    logging::init();
+    // 单实例只作用于常规启动；诊断/预览 CLI 仍可并行打开独立窗口，行为不变。
+    if !diagnostic_invocation() && !single_instance::acquire() {
+        return;
+    }
     panel_trace::init();
     if std::env::args().any(|arg| arg == "--check-taskbar") {
         println!("taskbar_visible={}", overlay::taskbar_is_visible());
@@ -48,8 +56,10 @@ fn main() {
         // init 注册 gpui-component（设置窗口的 Slider 等组件要用）；
         // 歌词覆盖层走裸 open_window（不挂 Root），不受主题插件白底影响
         gpui_kit::init(cx);
-        if let Err(error) = fonts::register(cx) { eprintln!("font registration: {error}"); }
-        // 配置先行：原子量的初值来自 %APPDATA%\taskbar-lyrics-rs\config.json
+        if let Err(error) = fonts::register(cx) { crate::log_error!("font registration: {error}"); }
+        // 配置先行：先把原版 settings.json 迁到 config.json（只在后者不存在时），
+        // 原子量的初值来自 %APPDATA%\taskbar-lyrics-rs\config.json
+        config_migration::migrate();
         config::load();
         // 频谱采集线程（渲染按 SPECTRUM_MODE 门控；空条值自然隐藏）
         spectrum::start();
@@ -86,12 +96,12 @@ fn main() {
             return;
         }
         if let Err(e) = hotkeys::install() {
-            eprintln!("hotkeys: {e}");
+            crate::log_error!("hotkeys: {e}");
         }
         // TrayIcon 被 Drop 时会从托盘移除图标——刻意泄漏保活（进程退出时系统自动回收）
         match tray::init() {
             Ok(tray) => std::mem::forget(tray),
-            Err(e) => eprintln!("tray init failed: {e}"),
+            Err(e) => crate::log_error!("tray init failed: {e}"),
         }
 
         // 初始 bounds 直接取任务栏位置：gpui 对 show:false 的窗口把 placement 延后到
@@ -121,7 +131,7 @@ fn main() {
 
         let opened = cx.open_window(options, |_window, cx| cx.new(|_| ui::LyricOverlay::new()));
         let Ok(handle) = opened else {
-            eprintln!("failed to open overlay window");
+            crate::log_error!("failed to open overlay window");
             return;
         };
 
@@ -136,4 +146,22 @@ fn main() {
         }
 
     });
+}
+
+/// 诊断/预览参数保持原有行为：这些入口不参与单实例检查。
+fn diagnostic_invocation() -> bool {
+    std::env::args().skip(1).any(|arg| {
+        matches!(arg.as_str(),
+            "--check-taskbar"
+            | "--preview-panel"
+            | "--preview-lyrics"
+            | "--fullscreen"
+            | "--smoke-panel"
+            | "--probe-panel"
+            | "--stress-panel"
+            | "--settings"
+            | "--trace-panel"
+            | "--capture-panel-clicks"
+            | "--starve-panel-vsync")
+    })
 }
