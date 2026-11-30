@@ -4,7 +4,7 @@
 
 use std::sync::{Arc, Mutex, OnceLock};
 
-use gpui_kit::{AppContext, StyledImage};
+use gpui_kit::AppContext;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::prelude::FluentBuilder;
@@ -1119,7 +1119,7 @@ pub(crate) fn appearance_page(
     left_col = left_col.child(bg_card);
 
     // Stream the unmodified original GIF, then hold the final frame until replay.
-    let frame = this.demo.image.clone();
+    let demo = this.demo.clone();
     let aspect = if cfg.floating_mode { 766.0 / 332.0 } else { 688.0 / 292.0 };
     let preview = card_base().flex().flex_col().gap_3()
         .when(!narrow, |d| d.w(px(330.0)))
@@ -1127,12 +1127,12 @@ pub(crate) fn appearance_page(
         .flex_none()
         .child(div().text_size(px(13.0)).child("模式演示"))
         .child(div().w_full().aspect_ratio(aspect).rounded(px(7.0)).overflow_hidden()
-            .bg(rgb(0x101013)).when_some(frame, |d, frame| d.child(gpui_kit::img(frame).w_full().h_full().object_fit(gpui_kit::ObjectFit::Contain))))
+            .bg(rgb(0x101013)).child(demo))
         .child(div().flex().flex_wrap().justify_between().gap_2()
             .child(div().text_size(px(12.0)).child(if cfg.floating_mode { "悬浮窗口" } else { "任务栏嵌入" }))
             .child(div().id("demo-replay").cursor_pointer().px_2().py_1().rounded(px(6.0)).border_1()
                 .border_color(rgba(c.card_border << 8 | 0xFF)).text_size(px(11.0)).child("⟳ 重播演示")
-                .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|this, _, _, cx| { this.demo.replay(); cx.notify(); }))))
+                .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|this, _, _, cx| { this.demo.update(cx, |demo, cx| demo.replay(cx)); }))))
         .child(div().text_size(px(11.0)).text_color(rgb(c.text_sub))
             .child("打开页面或切换模式时播放一次；演示使用固定示例，实际效果请查看歌词窗口。"));
     let section = std::rc::Rc::new(std::cell::Cell::new(None));

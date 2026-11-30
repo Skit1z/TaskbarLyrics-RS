@@ -40,6 +40,7 @@ pub fn hovered() -> bool {
 }
 
 pub fn sync(visible: bool, dpi: f32) {
+    if !crate::ui::FLOATING_MODE.load(std::sync::atomic::Ordering::Relaxed) && UNLOCK.get().is_none() { return; }
     let Some(owner) = crate::overlay::own_window(crate::OVERLAY_TITLE) else { return; };
     let cfg = crate::config::peek(Clone::clone);
     // With no visible cover retain the input surface, so hiding the cover never traps a locked window.

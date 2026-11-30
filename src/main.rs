@@ -4,6 +4,7 @@
 //! 启动后由 overlay.rs 用 Win32 物理像素贴到任务栏左侧并设为点击穿透。
 
 mod config;
+mod performance;
 mod demo;
 mod sticky;
 mod config_migration;
@@ -111,11 +112,11 @@ fn main() {
         // init 注册 gpui-component（设置窗口的 Slider 等组件要用）；
         // 歌词覆盖层走裸 open_window（不挂 Root），不受主题插件白底影响
         gpui_kit::init(cx);
-        if let Err(error) = fonts::register(cx) { crate::log_error!("font registration: {error}"); }
         // 配置先行：先把原版 settings.json 迁到 config.json（只在后者不存在时），
         // 原子量的初值来自 %APPDATA%\taskbar-lyrics-rs\config.json
         config_migration::migrate();
         config::load();
+        if let Err(error) = fonts::register(cx) { crate::log_error!("font registration: {error}"); }
         // Standalone, isolated UI preview for visual regression checks.
         if std::env::args().any(|a| a == "--preview-settings") {
             settings::toggle_window(cx);

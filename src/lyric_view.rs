@@ -380,6 +380,11 @@ impl Row {
         let split = scan_head.map(|head| {
             f32::from(px(snap_pixel(f32::from(origin.x) + head, device_scale))).clamp(left, right)
         }).unwrap_or(left);
+        // Most frames have no scan or edge fade. Reuse the already-shaped probe.
+        if scan_head.is_none() && scroll == 0.0 {
+            let _ = probe.paint(origin, line_height, gpui::TextAlign::Left, None, window, cx);
+            return;
+        }
         let stripes = bands(left, right, split, half, edge_width(device_scale),
             motion && scroll > 0.0, scan_head.is_some());
         // Paint each glyph once in a stripe. Two translucent copies (base + sung)

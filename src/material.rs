@@ -80,7 +80,7 @@ impl Drop for NativeWindow { fn drop(&mut self) { let _ = unsafe { DestroyWindow
 pub struct Material {
     target: DesktopWindowTarget,
     compositor: Compositor,
-    factory: CompositionEffectFactory,
+    factory: RefCell<CompositionEffectFactory>,
     root: ContainerVisual,
     blur: SpriteVisual,
     tint: SpriteVisual,
@@ -141,8 +141,8 @@ impl Material {
         tint.SetClip(&clip)?;
         root.Children()?.InsertAtTop(&blur)?;
         root.Children()?.InsertAtTop(&tint)?;
-        let material = Self { target, compositor, factory, root, blur, tint, geometry, tint_brush, window,
-            last_bounds: Cell::new(None), shown: Cell::new(false), last_opacity: Cell::new(0.0), last_tint: Cell::new(None), last_blur: Cell::new(-1.0) };
+        let material = Self { target, compositor, factory: RefCell::new(factory), root, blur, tint, geometry, tint_brush, window,
+            last_bounds: Cell::new(None), shown: Cell::new(false), last_opacity: Cell::new(0.0), last_tint: Cell::new(None), last_blur: Cell::new(if floating {32.0*scale} else {24.0*scale}) };
         material.configure(light, floating)?;
         Ok(material)
     }
@@ -156,9 +156,11 @@ impl Material {
         if self.last_blur.get() != amount {
             let source = CompositionEffectSourceParameter::Create(&HSTRING::from("Backdrop"))?;
             let effect: IGraphicsEffect = GaussianBlur { amount, source: source.cast()?, name: RefCell::new(HSTRING::from("Blur")) }.into();
-            let brush = self.compositor.CreateEffectFactory(&effect)?.CreateBrush()?;
+            let factory = self.compositor.CreateEffectFactory(&effect)?;
+            let brush = factory.CreateBrush()?;
             brush.SetSourceParameter(&HSTRING::from("Backdrop"), &self.compositor.CreateHostBackdropBrush()?)?;
             self.blur.SetBrush(&brush)?;
+            *self.factory.borrow_mut() = factory;
             self.last_blur.set(amount);
         }
         let color = tint_color(light, brightness, opacity);
@@ -191,7 +193,7 @@ impl Material {
     }
 
     pub fn is_loaded(&self) -> bool {
-        self.factory.LoadStatus().is_ok_and(|status| status == CompositionEffectFactoryLoadStatus::Success)
+        self.factory.borrow().LoadStatus().is_ok_and(|status| status == CompositionEffectFactoryLoadStatus::Success)
     }
 
     fn position(&self, owner: HWND, scale: f32) -> Result<()> {

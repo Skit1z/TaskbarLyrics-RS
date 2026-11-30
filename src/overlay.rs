@@ -1061,10 +1061,8 @@ fn refresh_target() {
             None => true,
             Some(old) => old.hwnd != info.hwnd || old.monitor_rect != info.monitor_rect,
         };
-        if different {
-            *cached = Some(info);
-            changed = true;
-        }
+        if different { changed = true; }
+        *cached = Some(info);
     }
     if changed {
         TASKBAR_TARGET_GENERATION.fetch_add(1, Ordering::SeqCst);
