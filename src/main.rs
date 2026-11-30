@@ -4,6 +4,8 @@
 //! 启动后由 overlay.rs 用 Win32 物理像素贴到任务栏左侧并设为点击穿透。
 
 mod config;
+mod demo;
+mod sticky;
 mod config_migration;
 mod fonts;
 mod floating_lock;

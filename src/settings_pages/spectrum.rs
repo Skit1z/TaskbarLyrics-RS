@@ -513,7 +513,9 @@ pub(crate) fn spectrum_tuning_page(
             .flex_row()
             .items_center()
             .gap_2()
-            .h(px(36.0))
+            .flex_wrap()
+            .min_h(px(36.0))
+            .py_1()
             .child(
                 gpui::div()
                     .w(px(6.0))
@@ -545,7 +547,7 @@ pub(crate) fn spectrum_tuning_page(
             .child(
                 gpui::div()
                     .flex_1()
-                    .min_w_0()
+                    .min_w(px(100.0))
                     .child(
                         Slider::new(slider)
                             .bg(rgb(0x454545))

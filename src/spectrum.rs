@@ -560,7 +560,7 @@ fn slider_row(label: &str, slider: &Entity<SliderState>, value_text: String) -> 
                 .text_size(px(12.0))
                 .child(label.to_string()),
         )
-        .child(gpui_kit::component::slider::Slider::new(slider).w_full())
+        .child(gpui::div().flex_1().min_w(px(96.0)).child(gpui_kit::component::slider::Slider::new(slider).w_full()))
         .child(
             gpui::div()
                 .w(px(72.0))
@@ -574,6 +574,7 @@ fn slider_row(label: &str, slider: &Entity<SliderState>, value_text: String) -> 
 
 impl Render for SpectrumDebug {
     fn render(&mut self, _window: &mut gpui::Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        crate::icons::apply_native_icon("频谱调试");
         use crate::config;
         let cfg = config::peek(|c| c.clone());
         let tuned = config::spectrum_params();
@@ -718,6 +719,7 @@ pub fn toggle_debug_window(cx: &mut gpui::App) {
         }),
         kind: WindowKind::Normal,
         is_resizable: true,
+        window_min_size: Some(size(px(340.0), px(400.0))),
         ..Default::default()
     };
     if let Ok((handle, _)) = gpui_kit::open_window(opts, cx, |window, cx| {

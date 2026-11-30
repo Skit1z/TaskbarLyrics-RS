@@ -58,6 +58,7 @@ impl MonitorWindow {
 
 impl Render for MonitorWindow {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        crate::icons::apply_native_icon("SMTC Monitor");
         const FG: u32 = 0xF8FAFC;
         const DIM: u32 = 0x94A3B8;
         const ACCENT: u32 = 0x34D399;
@@ -169,6 +170,7 @@ pub fn toggle_window(cx: &mut gpui::App) {
         kind: WindowKind::Normal,
         is_movable: true,
         is_resizable: true,
+        window_min_size: Some(size(px(520.0), px(340.0))),
         window_background: WindowBackgroundAppearance::Transparent,
         ..Default::default()
     };

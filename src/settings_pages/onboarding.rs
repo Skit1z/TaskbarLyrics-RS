@@ -24,11 +24,20 @@ const PLAYERS: [(&str, &str, bool); 9] = [
     ("酷狗音乐", "kugou", false),
     ("Spotify", "spotify", false),
     ("Apple Music", "applemusic", false),
-    ("汽水音乐", "sodamusic", true),
+    ("汽水音乐", "sodamusic", false),
     ("foobar2000", "foobar2000", true),
     ("浏览器", "browser", false),
-    ("其他播放器", "other", true),
+    ("其他播放器", "other", false),
 ];
+
+fn setup_guide(key: &str) -> Option<&'static str> {
+    match key {
+        "netease" => Some("https://github.com/apoint123/inflink-rs"),
+        "foobar2000" => Some("https://github.com/ungive/foo_mediacontrol"),
+        "kugou" => Some("https://github.com/MoeKoeMusic/MoeKoeMusic"),
+        _ => None,
+    }
+}
 
 const ACCENT: u32 = 0x2B7BD3;
 const GREEN: u32 = 0x4ADE80;
@@ -102,7 +111,7 @@ fn divider() -> gpui::AnyElement {
 }
 
 /// 开始使用：选择播放器 → 查看该播放器的配置说明。
-pub(crate) fn getting_started_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
+pub(crate) fn getting_started_page(narrow: bool, cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
     let c = colors();
     let selected = SELECTED_PLAYER.load(Ordering::SeqCst).min(PLAYERS.len() - 1);
     let (name, key, needs_plugin) = PLAYERS[selected];
@@ -112,7 +121,8 @@ pub(crate) fn getting_started_page(cx: &mut Context<SettingsWindow>) -> gpui::An
         .flex()
         .flex_col()
         .flex_none()
-        .w(px(300.0))
+        .when(!narrow, |d| d.w(px(260.0)))
+        .when(narrow, |d| d.w_full())
         .gap_3();
 
     selector = selector.child(
@@ -146,6 +156,7 @@ pub(crate) fn getting_started_page(cx: &mut Context<SettingsWindow>) -> gpui::An
             .h(px(32.0))
             .flex()
             .flex_row()
+            .flex_wrap()
             .items_center()
             .gap_2()
             .px_3()
@@ -179,6 +190,7 @@ pub(crate) fn getting_started_page(cx: &mut Context<SettingsWindow>) -> gpui::An
                 .id(SharedString::new(format!("onboarding-player-{i}")))
                 .flex()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .gap_2()
                 .h(px(36.0))
@@ -223,14 +235,16 @@ pub(crate) fn getting_started_page(cx: &mut Context<SettingsWindow>) -> gpui::An
     } else {
         "支持"
     };
-    let prepare_value = if needs_plugin {
-        "安装 inlink-rs"
+    let prepare_value = if key == "foobar2000" { "安装 foo_mediacontrol" } else if needs_plugin {
+        "安装 inflink-rs"
     } else {
         "无需额外配置"
     };
-    let (step1, step2) = if needs_plugin {
+    let (step1, step2) = if key == "foobar2000" {
+        ("下载与 foobar2000 版本匹配的 foo_mediacontrol 插件。", "按官方说明安装后，重启播放器并播放歌曲。")
+    } else if needs_plugin {
         (
-            "安装 inlink-rs 插件，补全播放进度与歌曲 ID。",
+            "安装 inflink-rs 插件，补全播放进度与歌曲 ID。",
             "播放任意歌曲，确认任务栏歌词正常显示。",
         )
     } else {
@@ -243,7 +257,8 @@ pub(crate) fn getting_started_page(cx: &mut Context<SettingsWindow>) -> gpui::An
     let mut detail = gpui::div()
         .flex()
         .flex_col()
-        .flex_1()
+        .when(narrow, |d| d.w_full().flex_none())
+        .when(!narrow, |d| d.flex_1())
         .min_w_0()
         .gap_3()
         .p_4()
@@ -296,7 +311,7 @@ pub(crate) fn getting_started_page(cx: &mut Context<SettingsWindow>) -> gpui::An
     );
 
     // 三个兼容性小卡。
-    let mut compat = gpui::div().flex().flex_row().gap_2();
+    let mut compat = gpui::div().flex().flex_wrap().gap_2();
     for (label, value, value_color) in [
         ("歌曲识别", "支持", GREEN),
         ("歌词同步", sync_value, if needs_plugin { AMBER } else { GREEN }),
@@ -307,7 +322,7 @@ pub(crate) fn getting_started_page(cx: &mut Context<SettingsWindow>) -> gpui::An
                 .flex()
                 .flex_col()
                 .flex_1()
-                .min_w_0()
+                .min_w(px(125.0))
                 .gap_1()
                 .p_3()
                 .rounded(px(8.0))
@@ -344,6 +359,7 @@ pub(crate) fn getting_started_page(cx: &mut Context<SettingsWindow>) -> gpui::An
             gpui::div()
                 .flex()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .gap_2()
                 .child(
@@ -362,6 +378,7 @@ pub(crate) fn getting_started_page(cx: &mut Context<SettingsWindow>) -> gpui::An
                 )
                 .child(
                     gpui::div()
+                        .flex_1().min_w_0()
                         .text_size(px(11.5))
                         .text_color(rgb(c.text_sub))
                         .child(text),
@@ -376,10 +393,12 @@ pub(crate) fn getting_started_page(cx: &mut Context<SettingsWindow>) -> gpui::An
         gpui::div()
             .flex()
             .flex_row()
+            .flex_wrap()
             .items_center()
             .gap_2()
-            .child(primary_button("查看安装说明", cx, |_, cx| {
-                cx.open_url("https://github.com/Skit1z/TaskbarLyrics-RS#运行");
+            .child(primary_button(if setup_guide(key).is_some() { "查看安装说明" } else { "显示歌词" }, cx, move |_, cx| {
+                if let Some(url) = setup_guide(key) { cx.open_url(url); }
+                else { crate::config::with(true, |c| c.lyrics_visible = true); cx.notify(); }
             }))
             .child(ghost_button("跳过引导", cx, |this, cx| {
                 // 实际切换到「播放源」页，而不是只写日志。
@@ -396,7 +415,8 @@ pub(crate) fn getting_started_page(cx: &mut Context<SettingsWindow>) -> gpui::An
 
     gpui::div()
         .flex()
-        .flex_row()
+        .when(narrow, |d| d.flex_col())
+        .when(!narrow, |d| d.flex_row())
         .items_start()
         .gap_4()
         .mt_4()
@@ -406,7 +426,7 @@ pub(crate) fn getting_started_page(cx: &mut Context<SettingsWindow>) -> gpui::An
 }
 
 /// 关于：当前项目（TaskbarLyrics RS）的版本、目标与技术信息。
-pub(crate) fn about_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
+pub(crate) fn about_page(narrow: bool, cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
     let c = colors();
     let mut col = gpui::div().flex().flex_col().gap_3().mt_4();
 
@@ -424,6 +444,7 @@ pub(crate) fn about_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
             gpui::div()
                 .flex()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .gap_3()
                 .child(
@@ -437,6 +458,7 @@ pub(crate) fn about_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
                     gpui::div()
                         .flex()
                         .flex_col()
+                        .flex_1().min_w(px(200.0))
                         .gap_1()
                         .child(
                             gpui::div()
@@ -478,6 +500,7 @@ pub(crate) fn about_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
             gpui::div()
                 .flex()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .gap_2()
                 .p_3()
@@ -524,7 +547,7 @@ pub(crate) fn about_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
         "TaskbarLyrics RS 的定位、源码与技术实现。",
     ));
 
-    let mut left = gpui::div().flex().flex_col().flex_1().gap_3();
+    let mut left = gpui::div().flex().flex_col().flex_1().min_w_0().gap_3();
     for (label, value) in [
         ("项目", "TaskbarLyrics RS · GPUI 原生重写"),
         ("目标", "单进程 / 内存 < 120 MB / 逐词卡拉 OK"),
@@ -548,7 +571,7 @@ pub(crate) fn about_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
                 ),
         );
     }
-    let mut right = gpui::div().flex().flex_col().flex_1().gap_3();
+    let mut right = gpui::div().flex().flex_col().flex_1().min_w_0().gap_3();
     for (label, value) in [
         ("源代码", "github.com/Skit1z/TaskbarLyrics-RS"),
         ("主要依赖", "gpui-kit / windows-rs / reqwest / tokio"),
@@ -574,8 +597,19 @@ pub(crate) fn about_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
                 ),
         );
     }
-    meta = meta.child(gpui::div().flex().flex_row().gap_4().child(left).child(right));
+    meta = meta.child(gpui::div().flex().when(narrow, |d| d.flex_col()).when(!narrow, |d| d.flex_row()).gap_4().child(left).child(right));
     col = col.child(meta);
 
     col.into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn installation_buttons_use_the_original_player_guides() {
+        assert_eq!(setup_guide("netease"), Some("https://github.com/apoint123/inflink-rs"));
+        assert_eq!(setup_guide("foobar2000"), Some("https://github.com/ungive/foo_mediacontrol"));
+        assert_eq!(setup_guide("spotify"), None);
+    }
 }
