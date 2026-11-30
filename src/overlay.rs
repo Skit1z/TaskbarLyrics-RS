@@ -1,6 +1,6 @@
 //! 覆盖窗口定位与样式（Win32）：
 //! 任务栏矩形由「屏幕尺寸 - 工作区」推算（不依赖 FindWindow），自己的窗口用
-//! EnumWindows 按 PID+标题过滤找到，贴到任务栏左侧，加点击穿透与不抢焦点样式。
+//! EnumWindows 按 PID+标题过滤找到。歌词窗口覆盖任务栏左侧、置顶、可交互但不抢焦点；
 //! 全程物理像素，不受 DPI 缩放影响（手册 6.1 模式）。
 
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
@@ -11,28 +11,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetSystemMetrics, GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId,
     SetWindowLongPtrW, SetWindowPos, SystemParametersInfoW, GWL_EXSTYLE, HWND_TOPMOST,
     SM_CYSCREEN, SM_CXSCREEN, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
+    SWP_SHOWWINDOW, WS_EX_NOACTIVATE,
 };
 
 /// DWMWA_BORDER_COLOR 的特殊值：无边框色（SDK 常量 DWMWA_COLOR_NONE = 0xFFFFFFFE）。
 const DWMWA_COLOR_NONE: u32 = 0xFFFFFFFE;
 
-/// 去掉 Win11 的 1px 边框与自动圆角（覆盖层要和任务栏融为一体）。
-fn remove_window_chrome(hwnd: HWND) {
-    unsafe {
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_BORDER_COLOR,
-            &DWMWA_COLOR_NONE as *const u32 as *const _,
-            4,
-        );
-        let prefer = DWMWCP_DONOTROUND.0;
-        let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &prefer as *const _ as *const _, 4);
-    }
-}
-
 /// 主显示器任务栏矩形（横置任务栏：屏幕底部被工作区让出的那一条）。
-/// 若推算结果为空（如任务栏自动隐藏），返回底部 48px 兜底。
+/// 若推算结果过小（任务栏可能自动隐藏），返回底部 48px 兜底。
 pub fn taskbar_rect() -> Option<RECT> {
     let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
     let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
@@ -42,17 +28,20 @@ pub fn taskbar_rect() -> Option<RECT> {
 
     let mut area = RECT::default();
     let ok = unsafe {
-        SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut area as *mut _ as _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0))
+        SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some(&mut area as *mut _ as _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
     }
     .is_ok();
     if !ok {
         return None;
     }
 
-    // 工作区不含任务栏；任务栏 = 底部差集（MVP 假定任务栏在屏幕底部）
     let top = area.bottom.max(0).min(screen_h);
     if screen_h - top < 8 {
-        // 工作区 ≈ 全屏：任务栏可能自动隐藏，给 48px 兜底
         return Some(RECT {
             left: 0,
             top: screen_h - 48,
@@ -68,17 +57,11 @@ pub fn taskbar_rect() -> Option<RECT> {
     })
 }
 
-/// 把标题为 `title` 的窗口贴到任务栏左侧；返回是否成功。
-/// 每次调用都重新对齐任务栏位置（任务栏移动/显示状态变化时自愈）。
+/// 把标题为 `title` 的窗口贴到任务栏左侧（歌词主窗口）。
+/// 每次调用都重新对齐任务栏位置并重申置顶（托盘弹层等把 z 序压下去时自愈）。
 pub fn apply_overlay(title: &str, width_px: i32) -> bool {
-    let Some(rect) = taskbar_rect() else {
-        eprintln!("[overlay] taskbar_rect unavailable");
-        return false;
-    };
-    let Some(hwnd) = find_own_window(title) else {
-        eprintln!("[overlay] find_own_window failed: {title}");
-        return false;
-    };
+    let Some(rect) = taskbar_rect() else { return false };
+    let Some(hwnd) = find_own_window(title) else { return false };
 
     let bar_w = rect.right - rect.left;
     let bar_h = rect.bottom - rect.top;
@@ -88,6 +71,26 @@ pub fn apply_overlay(title: &str, width_px: i32) -> bool {
     } else {
         (rect.right.max(0), 0, width_px, bar_h.max(48))
     };
+
+    place_window(hwnd, x, y, w, h);
+    true
+}
+
+/// 把 `title` 窗口放到任意物理矩形（控制面板：任务栏上方）。
+pub fn apply_window_rect(title: &str, x: i32, y: i32, w: i32, h: i32) -> bool {
+    let Some(hwnd) = find_own_window(title) else { return false };
+    place_window(hwnd, x, y, w, h);
+    true
+}
+
+/// 关闭（隐藏）窗口样式：去 DWM 边框/圆角 + 不抢焦点。
+/// 注意：不加 WS_EX_TRANSPARENT——歌词区需要接收点击（封面/面板交互）。
+/// 样式/DWM 属性只写一次（重复写会引发 DWM 逐帧重算，悬停高亮卡顿）；
+/// SetWindowPos 每 tick 保留，用于重申置顶 z 序。
+fn place_window(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+    static CHROME_DONE: Mutex<Option<HashSet<isize>>> = Mutex::new(None);
 
     unsafe {
         let _ = SetWindowPos(
@@ -99,13 +102,34 @@ pub fn apply_overlay(title: &str, width_px: i32) -> bool {
             h,
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
-        // 点击穿透 + 不抢焦点：歌词是纯展示层（白底元凶是主题插件，与此无关）
-        let old = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let add = (WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0) as isize;
-        let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, old | add);
-        remove_window_chrome(hwnd);
+
+        let mut done = CHROME_DONE.lock().unwrap();
+        let set = done.get_or_insert_with(HashSet::new);
+        if set.insert(hwnd.0 as isize) {
+            let old = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, old | WS_EX_NOACTIVATE.0 as isize);
+            remove_window_chrome(hwnd);
+        }
     }
-    true
+}
+
+/// 去掉 Win11 的 1px 边框与自动圆角（覆盖层要和任务栏融为一体）。
+fn remove_window_chrome(hwnd: HWND) {
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &DWMWA_COLOR_NONE as *const u32 as *const _,
+            4,
+        );
+        let prefer = DWMWCP_DONOTROUND.0;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &prefer as *const _ as *const _,
+            4,
+        );
+    }
 }
 
 extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {

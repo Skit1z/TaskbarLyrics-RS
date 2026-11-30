@@ -3,6 +3,7 @@
 //! windows-future 的 IAsyncOperation 是真异步（Completed+waker），直接在 gpui 执行器上 await。
 
 use std::future::IntoFuture;
+use std::sync::Mutex;
 use std::time::Instant;
 
 use windows::Media::Control::{
@@ -10,8 +11,16 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionManager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus,
 };
+use windows::Storage::Streams::IRandomAccessStreamReference;
 
 #[derive(Debug, Clone)]
+pub enum MediaCmd {
+    Toggle,
+    Next,
+    Prev,
+}
+
+#[derive(Clone)]
 pub struct TrackSnapshot {
     pub title: String,
     pub artist: String,
@@ -20,6 +29,7 @@ pub struct TrackSnapshot {
     pub playing: bool,
     pub position_ms: u64,
     pub duration_ms: Option<u64>,
+    pub thumb: Option<IRandomAccessStreamReference>,
     pub observed_at: Instant,
 }
 
@@ -47,21 +57,29 @@ impl TrackSnapshot {
 
 pub struct Smtc {
     manager: GlobalSystemMediaTransportControlsSessionManager,
+    /// 最近一次识别到的会话（用于发送播放控制命令）。
+    current: Mutex<Option<GlobalSystemMediaTransportControlsSession>>,
 }
 
 impl Smtc {
     pub async fn connect() -> windows::core::Result<Self> {
         let manager =
             GlobalSystemMediaTransportControlsSessionManager::RequestAsync()?.into_future().await?;
-        Ok(Self { manager })
+        Ok(Self {
+            manager,
+            current: Mutex::new(None),
+        })
     }
 
     /// 轮询一次。优先网易云会话；无网易云时退回第一个可读会话。
+    /// 选中的会话会保存下来供 send_command 使用。
     pub async fn poll(&self) -> Option<TrackSnapshot> {
         let sessions = self.manager.GetSessions().ok()?;
         let count = sessions.Size().unwrap_or(0);
-        let mut fallback = None;
 
+        // 先按优先级挑会话
+        let mut chosen: Option<GlobalSystemMediaTransportControlsSession> = None;
+        let mut fallback: Option<GlobalSystemMediaTransportControlsSession> = None;
         for i in 0..count {
             let Ok(session) = sessions.GetAt(i) else { continue };
             let source = session
@@ -69,19 +87,29 @@ impl Smtc {
                 .map(|h| h.to_string())
                 .unwrap_or_default();
             let is_netease = source.to_ascii_lowercase().contains("cloudmusic");
-
             if is_netease {
-                if let Some(snapshot) = read_session(&session).await {
-                    return Some(snapshot);
-                }
+                chosen = Some(session);
+                break;
             } else if fallback.is_none() {
-                if let Some(snapshot) = read_session(&session).await {
-                    fallback = Some(snapshot);
-                }
+                fallback = Some(session);
             }
         }
+        let session = chosen.or(fallback)?;
+        *self.current.lock().unwrap() = Some(session.clone());
+        read_session(&session).await
+    }
 
-        fallback
+    pub async fn send_command(&self, cmd: MediaCmd) {
+        let session = self.current.lock().unwrap().clone();
+        let Some(session) = session else { return };
+        let op = match cmd {
+            MediaCmd::Toggle => session.TryTogglePlayPauseAsync(),
+            MediaCmd::Next => session.TrySkipNextAsync(),
+            MediaCmd::Prev => session.TrySkipPreviousAsync(),
+        };
+        if let Ok(op) = op {
+            let _ = op.into_future().await;
+        }
     }
 }
 
@@ -118,6 +146,8 @@ async fn read_session(
     let end = timeline.EndTime().ok()?.Duration;
     let duration_ms = (end > 0).then(|| (end / 10_000).max(0) as u64);
 
+    let thumb = props.Thumbnail().ok();
+
     Some(TrackSnapshot {
         title,
         artist,
@@ -125,6 +155,7 @@ async fn read_session(
         playing,
         position_ms,
         duration_ms,
+        thumb,
         observed_at: Instant::now(),
     })
 }

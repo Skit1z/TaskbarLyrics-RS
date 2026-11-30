@@ -3,6 +3,7 @@
 //! gpui-kit 0.11（gpui-pre 快照）为唯一 gpui 来源；窗口 PopUp 无边框置顶，
 //! 启动后由 overlay.rs 用 Win32 物理像素贴到任务栏左侧并设为点击穿透。
 
+mod icons;
 mod lyrics;
 mod netease;
 mod overlay;
@@ -15,10 +16,15 @@ use gpui_kit::{
 };
 
 pub const OVERLAY_TITLE: &str = "taskbar-lyrics-rs-overlay-v1";
+pub const PANEL_TITLE: &str = "taskbar-lyrics-rs-panel-v1";
 pub const OVERLAY_WIDTH_PX: i32 = 420;
+pub const PANEL_W_PX: i32 = 300;
+pub const PANEL_H_PX: i32 = 104;
 
 fn main() {
-    gpui_kit::application().run(|cx: &mut App| {
+    gpui_kit::application()
+        .with_assets(icons::PanelAssets::new())
+        .run(|cx: &mut App| {
         // 不调 gpui_kit::init / open_window：它们挂 base::Root + WindowState 插件，
         // 会往窗口表面刷主题背景色（白色圆角块）。歌词覆盖层是纯定制渲染，
         // 直接用重导出的裸 gpui open_window；M5 设置窗口再走 kit 组件路线。
