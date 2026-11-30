@@ -38,9 +38,9 @@ struct Palette {
 
 const ALPHA_DIM: u32 = 0xCC;
 const FONT: &str = "Microsoft YaHei UI";
-const TEXT_SIZE_PX: f32 = 14.0;
-const SUB_SIZE_PX: f32 = 11.5;
-const COVER_SIZE_PX: f32 = 36.0;
+const TEXT_SIZE_PX: f32 = 15.0;
+const SUB_SIZE_PX: f32 = 12.0;
+const COVER_SIZE_PX: f32 = 40.0;
 
 const POLL_MS: u64 = 300;
 const SMOOTH_FRAME_MS: u64 = 40;
@@ -131,6 +131,8 @@ pub struct LyricOverlay {
     pure_music: bool,
     pending_cover: Option<(IRandomAccessStreamReference, String)>,
     panel: Option<WindowHandle<ControlPanel>>,
+    /// SMTC 瞬断宽限起点（切歌间隙不清内容）
+    gap_since: Option<std::time::Instant>,
     panel_state: Arc<Mutex<PanelShared>>,
     tick: u32,
     overlay_pinned: bool,
@@ -149,6 +151,7 @@ impl LyricOverlay {
             pure_music: false,
             pending_cover: None,
             panel: None,
+            gap_since: None,
             panel_state: Arc::new(Mutex::new(PanelShared::default())),
             tick: 0,
             overlay_pinned: false,
@@ -163,6 +166,10 @@ impl LyricOverlay {
                 cx.background_executor()
                     .timer(Duration::from_millis(SMOOTH_FRAME_MS))
                     .await;
+                // 每 40ms 重申置顶：点击任务栏等把我们压下去时立即自愈
+                if LYRICS_VISIBLE.load(Ordering::SeqCst) {
+                    overlay::ensure_topmost(crate::OVERLAY_TITLE);
+                }
                 let _ = this.update(cx, |_, cx| cx.notify());
             }
         })
@@ -325,6 +332,7 @@ impl LyricOverlay {
         // ===== 快照吸收 =====
         match snapshot {
             Some(track) => {
+                self.gap_since = None;
                 let key = track.key();
                 let song_changed = self.track.as_ref().map(|t| t.key()).as_ref() != Some(&key);
                 {
@@ -366,6 +374,19 @@ impl LyricOverlay {
                 }
             }
             None => {
+                // 切歌间隙宽限：SMTC 瞬间无会话/无标题时保留最后内容 5 秒，
+                // 避免"点击任务栏时歌词闪没"的观感
+                match self.gap_since {
+                    None => {
+                        self.gap_since = Some(std::time::Instant::now());
+                    }
+                    Some(t0) => {
+                        if t0.elapsed() < Duration::from_secs(5) {
+                            cx.notify();
+                            return None;
+                        }
+                    }
+                }
                 self.track = None;
                 self.lyrics = None;
                 self.cover = None;
@@ -470,7 +491,7 @@ impl Render for LyricOverlay {
             .mt(px(6.0 * scale))
             .ml(px(6.0 * scale))
             .mr(px(8.0 * scale))
-            .rounded(px(3.0))
+            .rounded(px(5.0))
             .overflow_hidden()
             .flex()
             .items_center()
@@ -512,7 +533,7 @@ impl Render for LyricOverlay {
                     .child(
                         gpui::div()
                             .text_size(main_size)
-                            .line_height(px(18.0 * scale))
+                            .line_height(px(19.0 * scale))
                             .text_color(rgba(pal.unsung << 8 | ALPHA_DIM))
                             .child("纯音乐"),
                     )
@@ -533,8 +554,8 @@ impl Render for LyricOverlay {
                     .child(
                         gpui::div()
                             .text_size(sub_size)
-                            .line_height(px(15.0 * scale))
-                            .h(px(15.0 * scale))
+                            .line_height(px(16.0 * scale))
+                            .h(px(16.0 * scale))
                             .text_color(rgba(pal.dim << 8 | ALPHA_DIM))
                             .overflow_hidden(),
                     )
@@ -544,7 +565,7 @@ impl Render for LyricOverlay {
                     .child(
                         gpui::div()
                             .text_size(main_size)
-                            .line_height(px(18.0 * scale))
+                            .line_height(px(19.0 * scale))
                             .text_color(rgba(pal.dim << 8 | ALPHA_DIM))
                             .overflow_hidden()
                             .child(plain_text(&first.words)),
@@ -555,7 +576,7 @@ impl Render for LyricOverlay {
                     .child(
                         gpui::div()
                             .text_size(main_size)
-                            .line_height(px(18.0 * scale))
+                            .line_height(px(19.0 * scale))
                             .text_color(rgba(pal.unsung << 8 | ALPHA_DIM))
                             .overflow_hidden()
                             .child("…"),
@@ -577,7 +598,7 @@ impl Render for LyricOverlay {
                 .child(
                     gpui::div()
                         .text_size(main_size)
-                        .line_height(px(18.0 * scale))
+                        .line_height(px(19.0 * scale))
                         .text_color(rgba(pal.unsung << 8 | ALPHA_DIM))
                         .overflow_hidden()
                         .child(placeholder),
@@ -600,8 +621,8 @@ impl Render for LyricOverlay {
 fn empty_sub_row(sub_size: gpui::Pixels) -> gpui::AnyElement {
     gpui::div()
         .text_size(sub_size)
-        .line_height(px(15.0))
-        .h(px(15.0))
+        .line_height(px(16.0))
+        .h(px(16.0))
         .into_any_element()
 }
 
@@ -622,7 +643,7 @@ fn render_karaoke_line(
         .flex_row()
         .overflow_hidden()
         .text_size(px(TEXT_SIZE_PX * scale))
-        .line_height(px(18.0 * scale));
+        .line_height(px(19.0 * scale));
 
     if word_level && WORD_SCAN_ON.load(Ordering::SeqCst) && line.words.len() > 1 {
         for word in &line.words {
@@ -837,7 +858,7 @@ impl Render for ControlPanel {
                     .flex_none()
                     .w(px(64.0))
                     .h(px(64.0))
-                    .rounded(px(6.0))
+                    .rounded(px(8.0))
                     .overflow_hidden()
                     .bg(rgba(0xFFFFFF14))
                     .child(match &cover {

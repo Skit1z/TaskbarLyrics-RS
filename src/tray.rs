@@ -184,3 +184,18 @@ pub fn init() -> anyhow::Result<TrayIcon> {
         .build()?;
     Ok(tray)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn icon_has_visible_pixels() {
+        let rgba = icon_rgba();
+        let opaque = rgba.chunks_exact(4).filter(|p| p[3] > 200).count();
+        let white = rgba.chunks_exact(4).filter(|p| p[3] > 200 && p[0] > 200).count();
+        println!("opaque px: {opaque}, white px: {white}");
+        assert!(opaque > 500, "图标几乎全透明: {opaque}");
+        assert!(white > 50, "白色歌词线缺失: {white}");
+    }
+}

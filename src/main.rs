@@ -30,8 +30,10 @@ fn main() {
         // init 注册 gpui-component（设置窗口的 Slider 等组件要用）；
         // 歌词覆盖层走裸 open_window（不挂 Root），不受主题插件白底影响
         gpui_kit::init(cx);
-        if let Err(e) = tray::init() {
-            eprintln!("tray init failed: {e}");
+        // TrayIcon 被 Drop 时会从托盘移除图标——刻意泄漏保活（进程退出时系统自动回收）
+        match tray::init() {
+            Ok(tray) => std::mem::forget(tray),
+            Err(e) => eprintln!("tray init failed: {e}"),
         }
 
         let bounds = Bounds::centered(None, size(px(420.0), px(48.0)), cx);

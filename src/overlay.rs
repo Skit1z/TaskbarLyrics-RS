@@ -9,9 +9,10 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetSystemMetrics, GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId,
+    IsWindow,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, GWL_EXSTYLE, HWND_TOPMOST,
     SM_CYSCREEN, SM_CXSCREEN, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WS_EX_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WS_EX_NOACTIVATE,
 };
 
 /// 显示/隐藏标题为 `title` 的窗口（托盘"显示/隐藏歌词"）。
@@ -19,6 +20,51 @@ pub fn set_visible(title: &str, visible: bool) {
     let Some(hwnd) = find_own_window(title) else { return };
     unsafe {
         let _ = ShowWindow(hwnd, if visible { SW_SHOW } else { SW_HIDE });
+    }
+}
+
+/// 仅重申置顶 z 序（不动几何）：点击任务栏等把我们压下去时 40ms 内自愈。
+/// hwnd 缓存会失效（gpui 可能重建窗口）——SetWindowPos 失败即清缓存重枚举一次。
+pub fn ensure_topmost(title: &str) {
+    let Some(hwnd) = find_own_window(title) else { return };
+    let ok = unsafe {
+        SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+    }
+    .is_ok();
+    if !ok {
+        invalidate_cache(title);
+        let Some(hwnd) = find_own_window(title) else { return };
+        if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+            invalidate_cache(title);
+            return;
+        }
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
+fn invalidate_cache(title: &str) {
+    if let Ok(mut cache) = HWND_CACHE.lock() {
+        if cache.as_ref().is_some_and(|(t, _)| t == title) {
+            *cache = None;
+        }
     }
 }
 
@@ -69,7 +115,7 @@ pub fn taskbar_rect() -> Option<RECT> {
 /// 每次调用都重新对齐任务栏位置并重申置顶（托盘弹层等把 z 序压下去时自愈）。
 pub fn apply_overlay(title: &str, width_px: i32) -> bool {
     let Some(rect) = taskbar_rect() else { return false };
-    let Some(hwnd) = find_own_window(title) else { return false };
+    let Some(hwnd) = valid_own_window(title) else { return false };
 
     let bar_w = rect.right - rect.left;
     let bar_h = rect.bottom - rect.top;
@@ -86,7 +132,7 @@ pub fn apply_overlay(title: &str, width_px: i32) -> bool {
 
 /// 把 `title` 窗口放到任意物理矩形（控制面板：任务栏上方）。
 pub fn apply_window_rect(title: &str, x: i32, y: i32, w: i32, h: i32) -> bool {
-    let Some(hwnd) = find_own_window(title) else { return false };
+    let Some(hwnd) = valid_own_window(title) else { return false };
     place_window(hwnd, x, y, w, h);
     true
 }
@@ -163,12 +209,42 @@ struct FindCtx {
     found: Option<HWND>,
 }
 
+/// 查找并校验窗口句柄仍有效（IsWindow）；失效则清缓存重新枚举。
+fn valid_own_window(title: &str) -> Option<HWND> {
+    let hwnd = find_own_window(title)?;
+    if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        invalidate_cache(title);
+        return find_own_window(title);
+    }
+    Some(hwnd)
+}
+
 fn find_own_window(title: &str) -> Option<HWND> {
+    // 缓存命中直接返回（EnumWindows 全表遍历较重，平滑帧每 40ms 调用不起）
+    if let Some(hwnd) = hwnd_cache_get(title) {
+        return Some(hwnd);
+    }
     let mut ctx = FindCtx {
         pid: std::process::id(),
         title: title.to_string(),
         found: None,
     };
     unsafe { EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut _ as isize)).ok() };
-    ctx.found
+    if let Some(hwnd) = ctx.found {
+        hwnd_cache_put(title, hwnd);
+        return Some(hwnd);
+    }
+    None
+}
+
+static HWND_CACHE: std::sync::Mutex<Option<(String, isize)>> = std::sync::Mutex::new(None);
+fn hwnd_cache_get(title: &str) -> Option<HWND> {
+    let cache = HWND_CACHE.lock().unwrap();
+    cache
+        .as_ref()
+        .filter(|(t, _)| t == title)
+        .map(|(_, h)| HWND(h as *const isize as *mut core::ffi::c_void))
+}
+fn hwnd_cache_put(title: &str, hwnd: HWND) {
+    *HWND_CACHE.lock().unwrap() = Some((title.to_string(), hwnd.0 as isize));
 }
