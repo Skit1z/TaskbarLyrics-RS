@@ -19,16 +19,18 @@
 
 | 维度 | 原版 TaskbarLyrics | TaskbarLyrics RS | 本项目收益 |
 | --- | --- | --- | --- |
-| 技术栈 | .NET 10、WPF、WebView2，界面由 C#/XAML/JS/CSS 混合实现 | Rust + GPUI（`gpui-kit 0.11`，原生渲染） | 不依赖 .NET 运行时与 WebView2 Runtime，界面层不再由浏览器引擎承担 |
-| 进程结构 | 主进程 + 多个 Chromium 子进程（原版 README 实测 6 个） | **单进程** | 无浏览器子进程，任务栏歌词只是一个轻量原生窗口 |
-| 内存（实测场景） | 原版 README 记录约 **970 MB**（主进程 555 MB + Chromium 6 进程 416 MB） | 本机 release 空闲态实测 **182 MB 工作集 / 197 MB 私有提交** | 约为原版记录值的 1/5；**目标 < 120 MB 尚未达成**，且两组数据场景不同，不能视为同条件压测 |
-| 分发体积 | `publish/win-x64` 目录约 **129 MB**，另需 WebView2 Runtime | release 单文件 EXE 约 **67 MB**，字体与播放器图标全部内嵌 | 拷贝单个 EXE 即可运行，无需附带 `Assets` / `Web` 等目录 |
+| 技术栈 | .NET 10、WPF + WebView2，歌词与设置界面由 Web 技术承载 | Rust + GPUI（`gpui-kit 0.11`，原生渲染） | 不依赖 .NET 运行时与 WebView2 Runtime，界面层不再由浏览器引擎承担 |
+| 进程结构 | 实测为 1 个主进程 + **2 个 WebView2 浏览器进程 + 10 个子进程（共 13 个）** | **单进程** | 无浏览器子进程，任务栏歌词只是一个轻量原生窗口 |
+| 内存（本机实测） | 主进程 **433 MB**；整棵进程树 **约 1293 MB 工作集 / 831 MB 私有提交** | 本机 release 空闲态 **182 MB 工作集 / 197 MB 私有提交** | 约为原版进程树工作集的 1/7；**目标 < 120 MB 尚未达成**，且两者场景不同，不是同条件压测 |
+| 分发体积 | `publish/win-x64` 目录约 **129 MB**，且依赖系统已安装 WebView2 Runtime | release 单文件 EXE 约 **67 MB**，字体与播放器图标全部内嵌 | 拷贝单个 EXE 即可运行，无需附带 `Assets` / `Web` 目录，也不要求系统预装浏览器控件运行时 |
 | 默认联网 | 界面与歌词依赖多组件运行 | 常规启动**完全离线**；只有显式 `--update-check` / `--install-update` 才联网改文件 | 启动行为可预测，避免后台自动联网 |
 | 歌词来源 | 在线匹配 + 本地歌词 | 网易云 ID 精确取词 + QQ/酷狗/LRCLIB **多源并发早停**、超时重试；本地 `.lrc/.qrc/.krc` 与音频内嵌歌词，GBK 回退，磁盘缓存 TTL/淘汰 | 更多来源与更宽松的本地格式兼容，取词失败可快速切换 |
 | 更新安全 | 应用内更新 | SHA256 校验 + **事务安装/回滚** + 启动恢复中断事务 | 更新中断或校验失败时不会留下半安装状态 |
 | 完成度 | 功能与视觉的完整成熟版本 | 播放主链路与大部分设置已落地，**尚未一比一复刻** | 逐项差距见 [复刻核对清单](docs/replica-audit.md) |
 
-> 对比数据说明：原版内存数字引用其 README 的实测记录；本项目数据取自本机 `target/release/taskbar-lyrics-rs.exe` 空闲运行时的进程计数器，并非相同播放场景下的严格 A/B 测试。
+> 关于 WebView2 的核实：原版 `TaskbarLyrics.App.csproj` 引用 `Microsoft.Web.WebView2`；`MainWindow.xaml.cs` 与 `SettingsWindow.xaml.cs` 中实际创建并初始化 `WebView2` / `CoreWebView2`，加载 `Web` 目录下的页面；本机实时进程树中，`TaskbarLyrics.exe` 直接派生了两个 `msedgewebview2.exe` 浏览器进程（命令行含 `--webview-exe-name=TaskbarLyrics.exe`），各自又派生 GPU、网络、存储、渲染等子进程。因此“原版不使用 WebView2”并不成立；只是它使用系统级 WebView2 Runtime，不随发布包附带 Chromium。
+>
+> 对比数据说明：原版数据来自本机正在运行的 `TaskbarLyrics.exe`（PID 17428）及其子进程的实时计数器；本项目数据来自本机 `target/release/taskbar-lyrics-rs.exe` 空闲运行时，并非相同播放场景下的严格 A/B 测试。
 
 ## 功能与效果
 
