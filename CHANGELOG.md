@@ -6,14 +6,6 @@
 ## [Unreleased]
 
 ### 新增
-
-### 修复
-
-### 优化
-
-## [v0.2.5] - 2026-12-01
-
-### 新增
 - 支持从本地音频文件提取内嵌封面（ID3v2 `APIC`、FLAC `PICTURE`、MP4 `covr`），在无 SMTC 缩略图与旁置封面时自动回退读取。
 - 新增后台定时自动检查更新调度器（启动 30 秒后首次检查，每 12 小时复查，发现新版本时通过托盘通知并同步至设置「关于」页）。
 - 增强进程与 UWP/AppsFolder AUMID 识别，小众或自定义播放器在控制面板中显示真实应用名而非通用的“系统媒体”。
@@ -26,9 +18,10 @@
 - 修正 Inno Setup 安装器中的项目主页、问题反馈与更新链接为 `Skit1z/TaskbarLyrics-RS`。
 
 ### 优化
-- 优化 GitHub Actions 发布构建速度：关闭 Release 阶段的 ThinLTO 链接耗时、Inno Setup 改用 `lzma2/fast` 压缩、固定 Release 缓存键并跳过发版回推触发的重复 CI。
 - 优化“正在检索歌词…”状态的最短展示时长（320ms），避免网速较快时短暂闪烁。
-## [v0.2.3] - 2026-12-01
+- 优化 GitHub Actions 发布构建速度：关闭 Release 阶段的 ThinLTO、Inno Setup 改用 `lzma2/fast` 压缩、直接定位预装 `ISCC.exe` 并将版本号回推延后至构建成功后执行。
+
+## [v0.2.4] - 2026-12-01
 
 ### 新增
 - 接入 `lyric_cache` 磁盘歌词缓存（支持 7 天 TTL、LRU 淘汰与自动清理）。
