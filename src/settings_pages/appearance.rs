@@ -1132,7 +1132,7 @@ pub(crate) fn appearance_page(
             .child(div().text_size(px(12.0)).child(if cfg.floating_mode { "悬浮窗口" } else { "任务栏嵌入" }))
             .child(div().id("demo-replay").cursor_pointer().px_2().py_1().rounded(px(6.0)).border_1()
                 .border_color(rgba(c.card_border << 8 | 0xFF)).text_size(px(11.0)).child("⟳ 重播演示")
-                .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|this, _, _, cx| { this.demo.update(cx, |demo, cx| demo.replay(cx)); }))))
+                .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|this, _, window, cx| { this.demo.update(cx, |demo, cx| demo.replay(window, cx)); }))))
         .child(div().text_size(px(11.0)).text_color(rgb(c.text_sub))
             .child("打开页面或切换模式时播放一次；演示使用固定示例，实际效果请查看歌词窗口。"));
     let section = std::rc::Rc::new(std::cell::Cell::new(None));

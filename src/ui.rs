@@ -138,12 +138,14 @@ pub struct LyricOverlay {
     cover_changed: Option<Instant>,
     lyrics_key: String,
     cover_key: String,
+    cover_spec: Option<CoverSpec>,
     fetching: bool,
     pure_music: bool,
     pending_cover: Option<(IRandomAccessStreamReference, String)>,
     /// SMTC 无封面时的本地旁置封面回退队列。
     pending_local_cover: Option<(std::path::PathBuf, String)>,
     panel: Option<WindowHandle<ControlPanel>>,
+    panel_last_used: Instant,
     /// SMTC 瞬断宽限起点（切歌间隙不清内容）
     gap_since: Option<std::time::Instant>,
     panel_state: Arc<Mutex<PanelShared>>,
@@ -174,6 +176,9 @@ pub struct LyricOverlay {
     /// 当前生效的时间偏移：优先按曲偏移存储，否则全局 TRACK_OFFSET_MS。
     track_offset_ms: i64,
 }
+
+#[derive(Clone, Copy, PartialEq)]
+struct CoverSpec { edge: u32, radius: f32 }
 
 /// 浮窗拖动：按下时记 grab 点与窗口原点，移动时按差值搬窗口，松开落盘。
 #[derive(Clone, Copy)]
@@ -323,11 +328,13 @@ impl LyricOverlay {
             cover_changed: None,
             lyrics_key: String::new(),
             cover_key: String::new(),
+            cover_spec: None,
             fetching: false,
             pure_music: false,
             pending_cover: None,
             pending_local_cover: None,
             panel: None,
+            panel_last_used: Instant::now(),
             gap_since: None,
             panel_state: Arc::new(Mutex::new(PanelShared::default())),
             tick: 0,
@@ -505,14 +512,15 @@ impl LyricOverlay {
                     Some(TickAction::FetchCover(thumb, key)) => {
                         // Only WinRT stream I/O stays on the foreground executor.
                         // Decode, resize and mask work must never stall an opening panel.
+                        let Ok(Some(spec)) = this.update(cx, |state, _| state.cover_spec) else { continue; };
                         let bytes = read_cover_bytes(thumb).await;
-                        let fraction = config::peek(|c| (c.cover_radius / c.cover_size.clamp(12.0, 200.0)).clamp(0.0, 0.5));
                         let img = cx.background_executor().spawn(async move {
-                            bytes.and_then(|bytes| decode_cover(&bytes, fraction))
+                            bytes.and_then(|bytes| decode_cover(&bytes, spec))
                         }).await;
                         let _ = this.update(cx, |state, cx| {
-                            if state.lyrics_key != key { return; }
+                            if state.lyrics_key != key || state.cover_spec != Some(spec) { return; }
                             state.cover_changed = state.previous_cover.as_ref().map(|_| Instant::now());
+                            if let Some(old) = state.cover.take() { state.retired_covers.push(old); }
                             state.cover = img.clone();
                             state.cover_key = key;
                             if let Ok(mut shared) = state.panel_state.lock() {
@@ -522,13 +530,14 @@ impl LyricOverlay {
                         });
                     }
                     Some(TickAction::FetchLocalCover(path, key)) => {
-                        let fraction = config::peek(|c| (c.cover_radius / c.cover_size.clamp(12.0, 200.0)).clamp(0.0, 0.5));
+                        let Ok(Some(spec)) = this.update(cx, |state, _| state.cover_spec) else { continue; };
                         let img = cx.background_executor().spawn(async move {
-                            std::fs::read(path).ok().and_then(|bytes| decode_cover(&bytes, fraction))
+                            std::fs::read(path).ok().and_then(|bytes| decode_cover(&bytes, spec))
                         }).await;
                         let _ = this.update(cx, |state, cx| {
-                            if state.lyrics_key != key { return; }
+                            if state.lyrics_key != key || state.cover_spec != Some(spec) { return; }
                             state.cover_changed = state.previous_cover.as_ref().map(|_| Instant::now());
+                            if let Some(old) = state.cover.take() { state.retired_covers.push(old); }
                             state.cover = img.clone();
                             state.cover_key = key;
                             if let Ok(mut shared) = state.panel_state.lock() {
@@ -725,6 +734,8 @@ impl LyricOverlay {
             self.close_panel(cx);
         }
         self.position_overlay();
+        self.sync_cover_demand();
+        self.release_idle_panel(cx);
         let revision = config::revision();
         if revision != self.config_revision {
             self.config_revision = revision;
@@ -822,23 +833,10 @@ impl LyricOverlay {
                     } else { if let Some(old) = self.cover.take() { self.retired_covers.push(old); } None };
                     self.cover_changed = None;
                     self.cover_key.clear();
+                    self.cover_spec = None;
                     self.lyrics_key = key.clone();
                     self.fetching = true;
-                    self.pending_cover = self
-                        .track
-                        .as_ref()
-                        .and_then(|t| t.thumb.clone())
-                        .map(|t| (t, key.clone()));
-                    // SMTC 无封面时查找本地旁置封面（cover/folder/front/album）。
-                    self.pending_local_cover = if self.pending_cover.is_some() {
-                        None
-                    } else {
-                        let t = self.track.as_ref().expect("just set");
-                        smtc::local_cover_candidates(&t.title, &t.artist, None)
-                            .into_iter()
-                            .next()
-                            .map(|path| (path, key.clone()))
-                    };
+                    self.sync_cover_demand();
                     let track = self.track.as_ref().expect("just set").clone();
                     // 按曲偏移优先于全局值（原版 TrackLyricOffsetStore 语义）。
                     self.track_offset_ms = config::track_offset_for(&config::Config::track_key(
@@ -887,6 +885,7 @@ impl LyricOverlay {
                 self.pure_music = false;
                 self.lyrics_key.clear();
                 self.cover_key.clear();
+                self.cover_spec = None;
                 self.pending_cover = None;
                 self.pending_local_cover = None;
                 self.fetching = false;
@@ -924,8 +923,69 @@ impl LyricOverlay {
         for image in self.retired_covers.drain(..) { let _ = window.drop_image(image); }
     }
 
+    fn desired_cover_spec(&self) -> Option<CoverSpec> {
+        if !self.overlay_shown || self.track.is_none() { return None; }
+        config::peek(|c| {
+            let panel = if c.floating_mode { c.enable_floating_control_panel } else { c.enable_control_panel };
+            if !c.show_cover && !panel { return None; }
+            let lyric_size = if c.show_cover { c.cover_size.clamp(12.0, 200.0) * c.scale_percent as f32 / 100.0 } else { 0.0 };
+            let edge = (lyric_size.max(if panel { 64.0 } else { 0.0 }) * self.device_scale).ceil() as u32;
+            Some(CoverSpec {
+                // Small buckets avoid redecoding for every slider pixel; keep the
+                // previous 512px ceiling for extreme scale/DPI combinations.
+                edge: edge.clamp(16, 512).div_ceil(16) * 16,
+                radius: (c.cover_radius / c.cover_size.clamp(12.0, 200.0)).clamp(0.0, 0.5),
+            })
+        })
+    }
+
+    fn sync_cover_demand(&mut self) {
+        let desired = self.desired_cover_spec();
+        if self.cover_spec == desired && (desired.is_some()
+            || (self.cover.is_none() && self.previous_cover.is_none()
+                && self.pending_cover.is_none() && self.pending_local_cover.is_none())) { return; }
+        self.cover_spec = desired;
+        self.pending_cover = None;
+        self.pending_local_cover = None;
+        self.cover_key.clear();
+        if desired.is_none() {
+            if let Some(old) = self.cover.take() { self.retired_covers.push(old); }
+            if let Some(old) = self.previous_cover.take() { self.retired_covers.push(old); }
+            self.cover_changed = None;
+            self.panel_state.lock().unwrap().cover = None;
+            return;
+        }
+        let Some(track) = &self.track else { return; };
+        let key = track.key();
+        self.pending_cover = track.thumb.clone().map(|thumb| (thumb, key.clone()));
+        if self.pending_cover.is_none() {
+            self.pending_local_cover = smtc::local_cover_candidates(&track.title, &track.artist, None)
+                .into_iter().next().map(|path| (path, key));
+        }
+    }
+
+    fn release_idle_panel(&mut self, cx: &mut Context<Self>) {
+        if self.panel_open && !config::peek(|c| c.enable_control_panel) { self.close_panel(cx); }
+        let cover_trigger = self.overlay_shown && self.cover_hovered
+            && config::peek(|c| c.enable_control_panel && c.control_panel_trigger_cover);
+        if self.panel_open || cover_trigger {
+            self.panel_last_used = Instant::now();
+            return;
+        }
+        if self.panel_last_used.elapsed() < Duration::from_secs(15) { return; }
+        let Some(handle) = self.panel else { return; };
+        let released = handle.update(cx, |panel, window, _| {
+            if panel.native_visible || panel.open_requested { return false; }
+            // Drop the popup's swapchain and its Composition backdrop together.
+            window.remove_window();
+            true
+        });
+        if !matches!(released, Ok(false)) { self.panel = None; }
+    }
+
     /// Warm the HWND, compositor and GPU surface before the first cover click.
     fn prepare_panel(&mut self, cx: &mut Context<Self>) {
+        self.panel_last_used = Instant::now();
         if self.panel.is_some() { return; }
         let (w, h) = (crate::PANEL_W_PX, crate::PANEL_H_PX);
         // 面板跟随歌词窗口所在显示器；歌词窗口未就绪时回退到目标任务栏。
@@ -1044,9 +1104,13 @@ impl LyricOverlay {
     }
 
     fn close_panel(&mut self, cx: &mut Context<Self>) {
+        if self.panel_open { self.panel_last_used = Instant::now(); }
         self.panel_open = false;
         if let Some(handle) = self.panel {
-            let _ = handle.update(cx, |panel, _, _| panel.hide_immediately());
+            let _ = handle.update(cx, |panel, window, _| {
+                panel.hide_immediately();
+                if let Some(old) = panel.displayed_cover.take() { let _ = window.drop_image(old); }
+            });
         }
         self.notify_visible(cx);
     }
@@ -1149,7 +1213,8 @@ impl Render for LyricOverlay {
             .cursor_pointer()
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                 this.cover_hovered = *hovered;
-                if *hovered && !FLOATING_MODE.load(Ordering::SeqCst) && config::peek(|c| c.enable_control_panel) { this.prepare_panel(cx); }
+                if *hovered && !FLOATING_MODE.load(Ordering::SeqCst)
+                    && config::peek(|c| c.enable_control_panel && c.control_panel_trigger_cover) { this.prepare_panel(cx); }
                 if *hovered && !FLOATING_MODE.load(Ordering::SeqCst)
                     && config::peek(|c| c.control_panel_trigger_cover && c.control_panel_trigger_method == "Hover")
                     && !this.panel_open { this.toggle_panel(cx); }
@@ -1475,16 +1540,16 @@ async fn read_cover_bytes(thumb: IRandomAccessStreamReference) -> Option<Vec<u8>
     Some(bytes)
 }
 
-fn decode_cover(bytes: &[u8], fraction: f32) -> Option<Arc<gpui::RenderImage>> {
+fn decode_cover(bytes: &[u8], spec: CoverSpec) -> Option<Arc<gpui::RenderImage>> {
     // A thumbnail can contain a multi-megapixel original. Bound both decoding
-    // and per-window GPU uploads; 512px still exceeds the normal displayed cover.
+    // and per-window GPU uploads. Most panels only need 64 physical pixels at 100% DPI.
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(128 * 1024 * 1024);
     reader.limits(limits);
     let dyn_img = reader.decode().ok()?;
-    let dyn_img = if dyn_img.width() > 512 || dyn_img.height() > 512 {
-        dyn_img.resize(512, 512, image::imageops::FilterType::Triangle)
+    let dyn_img = if dyn_img.width() > spec.edge || dyn_img.height() > spec.edge {
+        dyn_img.resize(spec.edge, spec.edge, image::imageops::FilterType::Triangle)
     } else { dyn_img };
     let rgba = dyn_img.to_rgba8();
     let (w, h) = rgba.dimensions();
@@ -1494,7 +1559,7 @@ fn decode_cover(bytes: &[u8], fraction: f32) -> Option<Arc<gpui::RenderImage>> {
     }
     // 圆角烤进位图：gpui 的 rounded+overflow_hidden 不裁剪 img 子元素（实测方角）。
     // 圆角率 = 基础圆角 / 基础封面大小（缩放前比值，面板与覆盖层同率显示）
-    round_alpha_corners(&mut bgra, w, h, fraction);
+    round_alpha_corners(&mut bgra, w, h, spec.radius);
     let frame = image::Frame::new(image::RgbaImage::from_raw(w, h, bgra)?);
     Some(Arc::new(gpui::RenderImage::new(vec![frame])))
 }
@@ -1538,6 +1603,7 @@ enum MaterialPhase { Unprepared, Preparing, Ready, Fallback }
 
 pub struct ControlPanel {
     state: Arc<Mutex<PanelShared>>,
+    displayed_cover: Option<Arc<gpui::RenderImage>>,
     fade: Motion,
     open_requested: bool,
     native_visible: bool,
@@ -1590,6 +1656,7 @@ impl ControlPanel {
         .detach();
         Self {
             state,
+            displayed_cover: None,
             fade: Motion::new(0.0),
             open_requested: false,
             native_visible: false,
@@ -1723,6 +1790,8 @@ impl Render for ControlPanel {
         if self.fade.active(now) || self.material_mix.active(now) { window.request_animation_frame(); }
         if !self.open_requested && !self.fade.active(now) {
             self.hide_immediately();
+            if let Some(old) = self.displayed_cover.take() { let _ = window.drop_image(old); }
+            return gpui::div();
         }
         if self.open_requested { self.last_paint.get_or_insert(now); }
         if let (true, MaterialPhase::Ready, Some(material), Some(owner)) = (self.native_visible, self.material_phase, &self.material,
@@ -1742,6 +1811,15 @@ impl Render for ControlPanel {
                 s.source_name,
             )
         };
+        let same_cover = match (&self.displayed_cover, &cover) {
+            (Some(old), Some(new)) => Arc::ptr_eq(old, new),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same_cover {
+            if let Some(old) = self.displayed_cover.take() { let _ = window.drop_image(old); }
+            self.displayed_cover = cover.clone();
+        }
         let light = system_uses_light_theme();
         let text = if light { 0x1C1D20 } else { 0xF6F7F8 };
         let subtle = if light { 0x626771 } else { 0xA9ADB5 };
@@ -1986,14 +2064,14 @@ mod panel_tests {
         let pixels = image::RgbaImage::from_pixel(2048, 32, image::Rgba([5, 17, 90, 255]));
         let mut encoded = std::io::Cursor::new(Vec::new());
         image::DynamicImage::ImageRgba8(pixels).write_to(&mut encoded, image::ImageFormat::Png).unwrap();
-        let cover = decode_cover(encoded.get_ref(), 0.0).unwrap();
-        assert_eq!((cover.size(0).width.0, cover.size(0).height.0), (512, 8));
+        let cover = decode_cover(encoded.get_ref(), CoverSpec { edge: 64, radius: 0.0 }).unwrap();
+        assert_eq!((cover.size(0).width.0, cover.size(0).height.0), (64, 1));
         assert_eq!(&cover.as_bytes(0).unwrap()[..4], &[90, 17, 5, 255]);
     }
 
     #[test]
     fn corrupt_cover_does_not_create_a_gpu_image() {
-        assert!(decode_cover(b"invalid thumbnail", 0.125).is_none());
+        assert!(decode_cover(b"invalid thumbnail", CoverSpec { edge: 64, radius: 0.125 }).is_none());
     }
 
     #[test]

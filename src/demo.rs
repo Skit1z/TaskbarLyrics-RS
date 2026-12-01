@@ -5,8 +5,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use gpui_kit::{Context, IntoElement, ParentElement, Render, Styled, StyledImage};
 use gpui_kit::RenderImage;
 
+enum DemoCommand { Play(bool, u64), Stop, Wake }
+
 pub struct DemoPlayer {
-    commands: Sender<Option<(bool, u64)>>,
+    commands: Sender<DemoCommand>,
     latest: Arc<Mutex<Option<(u64, image::Frame)>>>,
     pub image: Option<Arc<RenderImage>>,
     expired: Vec<Arc<RenderImage>>,
@@ -14,6 +16,7 @@ pub struct DemoPlayer {
     generation: u64,
     generation_shared: Arc<AtomicU64>,
     finished: Arc<AtomicBool>,
+    visible: Arc<AtomicBool>,
 }
 impl DemoPlayer {
     pub fn new() -> Self {
@@ -24,15 +27,30 @@ impl DemoPlayer {
         let finished = Arc::new(AtomicBool::new(true));
         let worker_generation = generation_shared.clone();
         let worker_finished = finished.clone();
+        let visible = Arc::new(AtomicBool::new(false));
+        let worker_visible = visible.clone();
         std::thread::spawn(move || {
             let mut pending = None;
             'player: loop {
                 let command = match pending.take() { Some(cmd) => cmd, None => match rx.recv() { Ok(cmd) => cmd, Err(_) => break } };
-                let Some((floating, generation)) = command else { continue; };
+                let DemoCommand::Play(floating, generation) = command else { continue; };
                 let bytes: &[u8] = if floating { include_bytes!("../assets/demos/floating.gif") } else { include_bytes!("../assets/demos/embedded.gif") };
-                let Ok(decoder) = image::codecs::gif::GifDecoder::new(Cursor::new(bytes)) else { continue; };
-                for frame in decoder.into_frames() {
-                    let Ok(frame) = frame else { break; };
+                let Ok(decoder) = image::codecs::gif::GifDecoder::new(Cursor::new(bytes)) else {
+                    if worker_generation.load(Ordering::Relaxed) == generation { worker_finished.store(true, Ordering::Relaxed); }
+                    continue;
+                };
+                let mut frames = decoder.into_frames();
+                loop {
+                    // Keep decoder position while offscreen, without a polling
+                    // timer or decoding/uploading frames nobody can see.
+                    while !worker_visible.load(Ordering::Relaxed) {
+                        match rx.recv() {
+                            Ok(DemoCommand::Wake) => {}
+                            Ok(cmd) => { pending = Some(cmd); continue 'player; }
+                            Err(_) => return,
+                        }
+                    }
+                    let Some(Ok(frame)) = frames.next() else { break; };
                     let (num, den) = frame.delay().numer_denom_ms();
                     let delay = Duration::from_millis((num as u64 / den.max(1) as u64).max(10));
                     // RenderImage expects BGRA, while the image decoder emits RGBA.
@@ -40,6 +58,7 @@ impl DemoPlayer {
                     for pixel in buffer.pixels_mut() { pixel.0.swap(0, 2); }
                     *output.lock().unwrap() = Some((generation, image::Frame::new(buffer)));
                     match rx.recv_timeout(delay) {
+                        Ok(DemoCommand::Wake) => {}
                         Ok(cmd) => { pending = Some(cmd); continue 'player; }
                         Err(RecvTimeoutError::Timeout) => {}
                         Err(RecvTimeoutError::Disconnected) => return,
@@ -48,7 +67,7 @@ impl DemoPlayer {
                 if worker_generation.load(Ordering::Relaxed) == generation { worker_finished.store(true, Ordering::Relaxed); }
             }
         });
-        Self { commands, latest, image: None, expired: Vec::new(), active: None, generation: 0, generation_shared, finished }
+        Self { commands, latest, image: None, expired: Vec::new(), active: None, generation: 0, generation_shared, finished, visible }
     }
     pub fn set_mode(&mut self, mode: Option<bool>) {
         if self.active == mode { return; }
@@ -61,7 +80,16 @@ impl DemoPlayer {
         self.finished.store(self.active.is_none(), Ordering::Relaxed);
         self.latest.lock().unwrap().take();
         if let Some(old) = self.image.take() { self.expired.push(old); }
-        let _ = self.commands.send(self.active.map(|mode| (mode, self.generation)));
+        let command = self.active.map(|mode| DemoCommand::Play(mode, self.generation)).unwrap_or(DemoCommand::Stop);
+        let _ = self.commands.send(command);
+    }
+    fn set_visible(&self, visible: bool) {
+        if self.visible.swap(visible, Ordering::Relaxed) != visible { let _ = self.commands.send(DemoCommand::Wake); }
+    }
+    fn release_gpu(&self, window: &mut gpui_kit::Window) {
+        // Retain one CPU frame so visibility restoration can reupload it without
+        // restarting the original animation or losing its final poster frame.
+        if let Some(image) = &self.image { let _ = window.drop_image(image.clone()); }
     }
     pub fn release_expired(&mut self, window: &mut gpui_kit::Window) {
         for old in self.expired.drain(..) { let _ = window.drop_image(old); }
@@ -82,19 +110,37 @@ impl DemoPlayer {
 pub struct DemoView {
     player: DemoPlayer,
     pump: Option<gpui_kit::Task<()>>,
+    viewport_visible: std::rc::Rc<std::cell::Cell<bool>>,
 }
 impl DemoView {
-    pub fn new() -> Self { Self { player: DemoPlayer::new(), pump: None } }
-    pub fn set_mode(&mut self, mode: Option<bool>, cx: &mut Context<Self>) {
+    pub fn new(window: &mut gpui_kit::Window, cx: &mut Context<Self>) -> Self {
+        cx.observe_window_visibility(window, |view, _, window, cx| view.sync_visibility(window, cx)).detach();
+        Self { player: DemoPlayer::new(), pump: None, viewport_visible: Default::default() }
+    }
+    pub fn set_mode(&mut self, mode: Option<bool>, window: &mut gpui_kit::Window, cx: &mut Context<Self>) {
         if self.player.active == mode { return; }
         self.player.set_mode(mode);
+        self.player.release_expired(window);
         self.pump.take();
-        if mode.is_some() { self.start_pump(cx); }
+        self.sync_visibility(window, cx);
         cx.notify();
     }
-    pub fn replay(&mut self, cx: &mut Context<Self>) {
+    pub fn replay(&mut self, window: &mut gpui_kit::Window, cx: &mut Context<Self>) {
         self.player.replay();
-        self.start_pump(cx);
+        self.player.release_expired(window);
+        self.pump.take();
+        self.sync_visibility(window, cx);
+        cx.notify();
+    }
+    fn sync_visibility(&mut self, window: &mut gpui_kit::Window, cx: &mut Context<Self>) {
+        let visible = self.player.active.is_some() && window.is_visible() && self.viewport_visible.get();
+        self.player.set_visible(visible);
+        if visible {
+            if self.pump.is_none() && !self.player.finished.load(Ordering::Relaxed) { self.start_pump(cx); }
+        } else {
+            self.pump.take();
+            self.player.release_gpu(window);
+        }
         cx.notify();
     }
     fn start_pump(&mut self, cx: &mut Context<Self>) {
@@ -102,18 +148,35 @@ impl DemoView {
             cx.background_executor().timer(Duration::from_millis(33)).await;
             let keep_running = entity.update(cx, |view, cx| {
                 if view.player.poll() { cx.notify(); }
-                !view.player.finished.load(Ordering::Relaxed)
+                if view.player.finished.load(Ordering::Relaxed) { view.pump.take(); false } else { true }
             });
             if !matches!(keep_running, Ok(true)) { break; }
         }));
     }
 }
 impl Render for DemoView {
-    fn render(&mut self, window: &mut gpui_kit::Window, _: &mut Context<Self>) -> impl IntoElement {
-        self.player.present(window);
+    fn render(&mut self, window: &mut gpui_kit::Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let visible = self.player.active.is_some() && window.is_visible() && self.viewport_visible.get();
+        if visible { self.player.present(window); }
         self.player.release_expired(window);
-        let mut view = gpui_kit::div().size_full();
-        if let Some(image) = &self.player.image {
+        let observed = self.viewport_visible.clone();
+        let entity = cx.weak_entity();
+        let mut view = gpui_kit::div().relative().size_full().child(gpui_kit::canvas(move |bounds, window, cx| {
+            let clip = window.content_mask().bounds;
+            let visible = bounds.size.width > gpui_kit::px(0.0) && bounds.size.height > gpui_kit::px(0.0)
+                && clip.size.width > gpui_kit::px(0.0) && clip.size.height > gpui_kit::px(0.0)
+                && bounds.right() > clip.left() && bounds.left() < clip.right()
+                && bounds.bottom() > clip.top() && bounds.top() < clip.bottom();
+            if observed.replace(visible) != visible {
+                let handle = window.window_handle();
+                cx.defer(move |cx| {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        let _ = entity.update(cx, |view, cx| view.sync_visibility(window, cx));
+                    });
+                });
+            }
+        }, |_, _, _, _| {}).absolute().inset_0());
+        if let Some(image) = self.player.image.as_ref().filter(|_| visible) {
             view = view.child(gpui_kit::img(image.clone()).size_full().object_fit(gpui_kit::ObjectFit::Contain));
         }
         view

@@ -372,7 +372,7 @@ impl SettingsWindow {
         })
         .detach();
         Self {
-            demo: cx.new(|_| crate::demo::DemoView::new()),
+            demo: cx.new(|cx| crate::demo::DemoView::new(window, cx)),
             scroll: gpui::ScrollHandle::new(),
             sidebar_collapsed: false,
             content_narrow: false,
@@ -429,7 +429,7 @@ impl Render for SettingsWindow {
         let page = self.page;
         crate::spectrum::set_settings_demand(page == 13 && window.is_visible());
         let demo_mode = (page == 3).then(|| crate::config::peek(|c| c.floating_mode));
-        self.demo.update(cx, |demo, cx| demo.set_mode(demo_mode, cx));
+        self.demo.update(cx, |demo, cx| demo.set_mode(demo_mode, window, cx));
         let compact = self.sidebar_collapsed || f32::from(window.viewport_size().width) < 800.0;
         let narrow = f32::from(window.viewport_size().width) < 900.0;
         self.content_narrow = narrow;
