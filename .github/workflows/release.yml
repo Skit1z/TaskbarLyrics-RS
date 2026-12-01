@@ -133,19 +133,9 @@ jobs:
           $releaseNotes += "- **ZIP 版** ``taskbar-lyrics-rs-$version.zip``：供应用内更新器使用，附带 ``.sha256`` 和 ``manifest.json``。`n"
           [System.IO.File]::WriteAllText((Join-Path (Get-Location) "release-notes.md"), $releaseNotes, [System.Text.UTF8Encoding]::new($false))
 
-          # 若 Cargo.toml / Cargo.lock / CHANGELOG.md 有变化，提交并推送回当前分支
-          $status = git status --porcelain Cargo.toml Cargo.lock CHANGELOG.md
-          if ($status) {
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add Cargo.toml Cargo.lock CHANGELOG.md
-            git commit -m "chore(release): $tag [skip ci]"
-            git push origin HEAD
-          }
-
           "version=$version" >> $env:GITHUB_ENV
           "tag=$tag" >> $env:GITHUB_ENV
-          Write-Host "发布版本：$current -> $version（bump=$bump）"
+          Write-Host "准备发布版本：$current -> $version（bump=$bump，构建成功后才推送回 main）"
 
       - name: Locate or install Inno Setup
         shell: pwsh
@@ -174,6 +164,18 @@ jobs:
             -Version $env:version -Force -InnoSetupCompiler $env:ISCC
           if ($LASTEXITCODE -ne 0) { throw "publish-release.ps1 失败：$LASTEXITCODE" }
           Get-ChildItem ./publish | Select-Object Name,Length
+
+      - name: Commit and push version bump & CHANGELOG after build succeeds
+        shell: pwsh
+        run: |
+          $status = git status --porcelain Cargo.toml Cargo.lock CHANGELOG.md
+          if ($status) {
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add Cargo.toml Cargo.lock CHANGELOG.md
+            git commit -m "chore(release): $env:tag [skip ci]"
+            git push origin HEAD
+          }
 
       - name: Create GitHub Release with three assets
         uses: softprops/action-gh-release@v2
