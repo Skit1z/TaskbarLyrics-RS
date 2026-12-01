@@ -26,6 +26,7 @@
 - 修正 Inno Setup 安装器中的项目主页、问题反馈与更新链接为 `Skit1z/TaskbarLyrics-RS`。
 
 ### 优化
+- 优化 GitHub Actions 发布构建速度：关闭 Release 阶段的 ThinLTO 链接耗时、Inno Setup 改用 `lzma2/fast` 压缩、固定 Release 缓存键并跳过发版回推触发的重复 CI。
 - 优化“正在检索歌词…”状态的最短展示时长（320ms），避免网速较快时短暂闪烁。
 ## [v0.2.3] - 2026-12-01
 

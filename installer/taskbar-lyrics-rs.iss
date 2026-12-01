@@ -30,7 +30,7 @@ CloseApplications=no
 UninstallDisplayIcon={app}\{#MyExe}
 VersionInfoVersion={#AppVersion}
 OutputBaseFilename=taskbar-lyrics-rs-{#AppVersion}-Setup
-Compression=lzma2
+Compression=lzma2/fast
 SolidCompression=yes
 WizardStyle=modern
 

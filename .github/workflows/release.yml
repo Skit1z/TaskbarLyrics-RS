@@ -44,6 +44,8 @@ jobs:
 
       - name: Cache cargo build artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "release-win"
 
       - name: Compute version, update Cargo.toml and archive CHANGELOG
         shell: pwsh
@@ -137,7 +139,7 @@ jobs:
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git add Cargo.toml Cargo.lock CHANGELOG.md
-            git commit -m "chore(release): $tag"
+            git commit -m "chore(release): $tag [skip ci]"
             git push origin HEAD
           }
 
