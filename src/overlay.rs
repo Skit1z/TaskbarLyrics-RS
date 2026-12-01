@@ -259,11 +259,63 @@ pub fn place_lyrics(x: i32, y: i32, w: i32, h: i32, floating: bool) -> bool {
 }
 
 /// Ask Explorer for its actual taskbar context menu at the cursor position.
+/// On Windows 11, the XAML taskbar menu is owned by `Windows.UI.Composition.DesktopWindowContentBridge`
+/// inside `Shell_TrayWnd` / `Shell_SecondaryTrayWnd`, which responds to `WM_RBUTTONDOWN` + `WM_RBUTTONUP`
+/// rather than legacy `WM_CONTEXTMENU` on `Shell_TrayWnd`.
 pub fn show_taskbar_context_menu() {
+    use windows::Win32::Graphics::Gdi::ScreenToClient;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowExW, GetCursorPos, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    };
     if crate::ui::FLOATING_MODE.load(std::sync::atomic::Ordering::SeqCst) { return; }
-    let Ok(bar) = (unsafe { FindWindowW(windows::core::w!("Shell_TrayWnd"), None) }) else { return };
     let mut cursor = POINT::default();
-    if unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut cursor) }.is_err() { return; }
+    if unsafe { GetCursorPos(&mut cursor) }.is_err() { return; }
+    // 找到光标所在任务栏（兼容主屏 Shell_TrayWnd 与副屏 Shell_SecondaryTrayWnd）
+    let mut bar = unsafe { FindWindowW(windows::core::w!("Shell_TrayWnd"), None) }.ok();
+    if let Some(primary) = bar {
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(primary, &mut rect) }.is_ok()
+            && !(cursor.x >= rect.left && cursor.x < rect.right && cursor.y >= rect.top && cursor.y < rect.bottom)
+        {
+            let mut sec = HWND::default();
+            while let Ok(next) = unsafe {
+                FindWindowExW(None, Some(sec), windows::core::w!("Shell_SecondaryTrayWnd"), None)
+            } {
+                if next.0.is_null() { break; }
+                let mut r = RECT::default();
+                if unsafe { GetWindowRect(next, &mut r) }.is_ok()
+                    && cursor.x >= r.left && cursor.x < r.right && cursor.y >= r.top && cursor.y < r.bottom
+                {
+                    bar = Some(next);
+                    break;
+                }
+                sec = next;
+            }
+        }
+    }
+    let Some(bar) = bar else { return; };
+
+    // Windows 11：优先转发给任务栏内的 XAML ContentBridge 子窗口
+    if let Ok(bridge) = unsafe {
+        FindWindowExW(
+            Some(bar),
+            None,
+            windows::core::w!("Windows.UI.Composition.DesktopWindowContentBridge"),
+            None,
+        )
+    } {
+        if !bridge.0.is_null() {
+            let mut client = cursor;
+            if unsafe { ScreenToClient(bridge, &mut client) }.as_bool() {
+                let lparam = ((client.x as u32 & 0xffff) | ((client.y as u32 & 0xffff) << 16)) as isize;
+                let _ = unsafe { PostMessageW(Some(bridge), WM_RBUTTONDOWN, WPARAM(0x0002), LPARAM(lparam)) };
+                let _ = unsafe { PostMessageW(Some(bridge), WM_RBUTTONUP, WPARAM(0), LPARAM(lparam)) };
+                return;
+            }
+        }
+    }
+
+    // Windows 10 回退：直接给 Shell_TrayWnd 发送 WM_CONTEXTMENU
     let coordinates = ((cursor.x as u32 & 0xffff) | ((cursor.y as u32 & 0xffff) << 16)) as isize;
     let _ = unsafe { PostMessageW(Some(bar), WM_CONTEXTMENU, WPARAM(bar.0 as usize), LPARAM(coordinates)) };
 }
@@ -386,7 +438,26 @@ unsafe extern "system" fn nonactivating_proc(
 ) -> windows::Win32::Foundation::LRESULT {
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{WM_MOUSEACTIVATE, MA_NOACTIVATE,
-        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK, WM_NCDESTROY, WM_ACTIVATE, WM_SHOWWINDOW};
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK, WM_NCDESTROY, WM_ACTIVATE, WM_SHOWWINDOW,
+        WM_NCHITTEST, HTTRANSPARENT};
+    // 任务栏嵌入模式下，未开启“歌词区触发控制面板”时让非封面区域返回 HTTRANSPARENT，
+    // 使右键/左键原生穿透至 Windows 11 任务栏（可直接弹出“任务管理器 / 任务栏设置”菜单）。
+    if is_panel == 0
+        && message == WM_NCHITTEST
+        && !crate::ui::FLOATING_MODE.load(std::sync::atomic::Ordering::Relaxed)
+        && !crate::config::peek(|c| c.enable_control_panel && c.control_panel_trigger_lyrics)
+    {
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok() {
+            let x = (l.0 & 0xffff) as i16 as i32;
+            let h = (rect.bottom - rect.top).max(0);
+            let cover_interactive = crate::config::peek(|c| c.enable_control_panel && c.control_panel_trigger_cover);
+            let cover_hit_right = if cover_interactive { rect.left + h + 12 } else { rect.left };
+            if x > cover_hit_right {
+                return windows::Win32::Foundation::LRESULT(HTTRANSPARENT as isize);
+            }
+        }
+    }
     let click = matches!(message, WM_MOUSEACTIVATE | WM_LBUTTONDOWN | WM_LBUTTONDBLCLK);
     if click { crate::panel_trace::input(); }
     let traced = matches!(message, WM_MOUSEACTIVATE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_ACTIVATE | WM_SHOWWINDOW);
