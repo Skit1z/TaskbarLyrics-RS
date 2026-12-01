@@ -17,6 +17,7 @@ static MONITOR_OPEN: AtomicBool = AtomicBool::new(false);
 
 struct MonitorWindow {
     sessions: Vec<smtc::SessionInfo>,
+    refresh_task: Option<gpui::Task<()>>,
 }
 
 fn fmt_ms(ms: u64) -> String {
@@ -33,7 +34,7 @@ impl MonitorWindow {
     fn start(&mut self, cx: &mut Context<Self>) {
         // Smtc 不 Clone（内含发送命令用的会话句柄），连接与轮询都留在本异步闭包里，
         // 只把纯数据快照推进实体。
-        cx.spawn(async move |this, cx| {
+        self.refresh_task = Some(cx.spawn(async move |this, cx| {
             let mut smtc: Option<smtc::Smtc> = None;
             loop {
                 cx.background_executor()
@@ -46,13 +47,12 @@ impl MonitorWindow {
                     Some(s) => s.list_sessions().await,
                     None => Vec::new(),
                 };
-                let _ = this.update(cx, |state, cx| {
+                if this.update(cx, |state, cx| {
                     state.sessions = sessions;
                     cx.notify();
-                });
+                }).is_err() { break; }
             }
-        })
-        .detach();
+        }));
     }
 }
 
@@ -176,7 +176,7 @@ pub fn toggle_window(cx: &mut gpui::App) {
     };
     if let Ok(handle) = cx.open_window(opts, |_window, cx| {
         cx.new(|cx| {
-            let mut win = MonitorWindow { sessions: Vec::new() };
+            let mut win = MonitorWindow { sessions: Vec::new(), refresh_task: None };
             win.start(cx);
             win
         })

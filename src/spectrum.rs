@@ -329,65 +329,93 @@ fn band_edges(count: usize, min_f: f64, max_f: f64, bias: f64) -> Vec<(f64, f64)
         .collect()
 }
 
-/// 后端条值：频带加权 → 增益 → 自适应峰值 → 噪声门 → 输出曲线。
-/// `adaptive_peak` 跨帧持有（原版 _adaptivePeak），本函数是纯逻辑便于单测。
-fn backend_bars(
-    mags: &[f32],
+#[derive(PartialEq)]
+struct BandPlanKey {
+    bins: usize,
     sample_rate: u32,
-    t: &SpectrumTuningParams,
-    adaptive_peak: &mut f64,
-) -> Vec<f32> {
-    let count = t.bar_count.clamp(8, 32) as usize;
-    let nyquist = (sample_rate as f64 / 2.0).max(1000.0);
-    let max_available = 20_000.0f64.min(nyquist * 0.92);
-    let max_f = t.max_frequency.clamp(t.min_frequency + 1.0, max_available.max(t.min_frequency + 1.0));
-    let min_f = t.min_frequency.clamp(20.0, max_f - 1.0);
-    let min_f = min_f.min(max_f - 1.0);
+    count: usize,
+    min_frequency: f64,
+    max_frequency: f64,
+    bias: f64,
+    weight_base: f64,
+    weight_slope: f64,
+    low_gain: f64,
+    gain_step: f64,
+}
 
-    let edges = band_edges(count, min_f, max_f, t.frequency_distribution_bias);
-    // mags 长度为 n/2+1，反推原始采样窗口长度用于频率→bin 映射。
-    let fft_len = (mags.len().saturating_sub(1) * 2).max(1) as f64;
-    let mut bands = vec![0.0f32; count];
-    let mut peak = 0.0f32;
-    for (band, (start_f, end_f)) in edges.iter().enumerate() {
-        let start_bin = ((start_f * fft_len / sample_rate as f64).floor() as usize).max(1);
-        let end_bin = ((end_f * fft_len / sample_rate as f64).ceil() as usize)
-            .min(mags.len().saturating_sub(1));
-        if end_bin < start_bin {
-            continue;
-        }
-        let mut weighted = 0.0f64;
-        let mut weight_total = 0.0f64;
-        for bin in start_bin..=end_bin {
-            let freq = bin as f64 * sample_rate as f64 / fft_len;
-            let weight = t.frequency_weight_base
-                + (freq.max(2.0) / min_f).log2() * t.frequency_weight_slope;
-            weighted += mags[bin] as f64 * weight.max(0.75);
-            weight_total += 1.0;
-        }
-        let magnitude = if weight_total > 0.0 {
-            (weighted / weight_total) as f32
-        } else {
-            0.0
+struct PlannedBand { bins: std::ops::Range<usize>, gain: f32 }
+
+#[derive(Default)]
+struct BackendWorkspace {
+    key: Option<BandPlanKey>,
+    bands: Vec<PlannedBand>,
+    weights: Vec<f64>,
+    output: [f32; 32],
+}
+
+impl BackendWorkspace {
+    fn prepare(&mut self, bins: usize, sample_rate: u32, t: &SpectrumTuningParams) {
+        let key = BandPlanKey {
+            bins, sample_rate, count: t.bar_count.clamp(8, 32) as usize,
+            min_frequency: t.min_frequency, max_frequency: t.max_frequency,
+            bias: t.frequency_distribution_bias, weight_base: t.frequency_weight_base,
+            weight_slope: t.frequency_weight_slope, low_gain: t.low_band_gain,
+            gain_step: t.band_gain_step,
         };
-        let gain = (t.low_band_gain + band as f64 * t.band_gain_step) as f32;
-        bands[band] = magnitude * gain;
-        peak = peak.max(bands[band]);
+        if self.key.as_ref() == Some(&key) { return; }
+        let nyquist = (sample_rate as f64 / 2.0).max(1000.0);
+        let max_available = 20_000.0f64.min(nyquist * 0.92);
+        let max_f = t.max_frequency.clamp(t.min_frequency + 1.0, max_available.max(t.min_frequency + 1.0));
+        let min_f = t.min_frequency.clamp(20.0, max_f - 1.0).min(max_f - 1.0);
+        let fft_len = (bins.saturating_sub(1) * 2).max(1) as f64;
+        self.weights.clear();
+        self.weights.extend((0..bins).map(|bin| {
+            let freq = bin as f64 * sample_rate as f64 / fft_len;
+            (t.frequency_weight_base + (freq.max(2.0) / min_f).log2() * t.frequency_weight_slope).max(0.75)
+        }));
+        self.bands.clear();
+        for (band, (start_f, end_f)) in band_edges(key.count, min_f, max_f, key.bias).into_iter().enumerate() {
+            let start = ((start_f * fft_len / sample_rate as f64).floor() as usize).max(1).min(bins);
+            let end = (((end_f * fft_len / sample_rate as f64).ceil() as usize)
+                .min(bins.saturating_sub(1)) + 1).min(bins).max(start);
+            self.bands.push(PlannedBand {
+                bins: start..end, gain: (t.low_band_gain + band as f64 * t.band_gain_step) as f32,
+            });
+        }
+        self.key = Some(key);
     }
 
-    // 自适应峰值：跟随瞬时峰值，按 peak_decay 缓慢回落，并受 floor/ceiling 约束。
-    let peak_f64 = peak as f64;
-    *adaptive_peak = peak_f64
-        .max(*adaptive_peak * t.peak_decay)
-        .clamp(t.peak_floor, t.peak_ceiling);
-    let denom = adaptive_peak.max(1e-6);
-    let noise_floor = t.noise_floor as f32;
-    for value in bands.iter_mut() {
-        let normalized = (*value / denom as f32).clamp(0.0, 1.35);
-        let gated = (normalized - noise_floor).max(0.0) / (1.0 - noise_floor).max(0.001);
-        *value = gated.powf(t.output_curve as f32).clamp(0.0, 1.0);
+    /// Retains mapping and buffers; peak/noise/curve parameters still apply every frame.
+    fn calculate(&mut self, mags: &[f32], sample_rate: u32, t: &SpectrumTuningParams,
+                 adaptive_peak: &mut f64) -> &[f32] {
+        self.prepare(mags.len(), sample_rate, t);
+        let count = self.bands.len();
+        let output = &mut self.output[..count];
+        output.fill(0.0);
+        let mut peak = 0.0f32;
+        for (value, band) in output.iter_mut().zip(&self.bands) {
+            if band.bins.is_empty() { continue; }
+            let mut weighted = 0.0f64;
+            for bin in band.bins.clone() { weighted += mags[bin] as f64 * self.weights[bin]; }
+            *value = (weighted / band.bins.len() as f64) as f32 * band.gain;
+            peak = peak.max(*value);
+        }
+        *adaptive_peak = (peak as f64).max(*adaptive_peak * t.peak_decay).clamp(t.peak_floor, t.peak_ceiling);
+        let denom = adaptive_peak.max(1e-6);
+        let noise_floor = t.noise_floor as f32;
+        for value in output.iter_mut() {
+            let normalized = (*value / denom as f32).clamp(0.0, 1.35);
+            let gated = (normalized - noise_floor).max(0.0) / (1.0 - noise_floor).max(0.001);
+            *value = gated.powf(t.output_curve as f32).clamp(0.0, 1.0);
+        }
+        output
     }
-    bands
+}
+thread_local! { static BACKEND_WORKSPACE: std::cell::RefCell<BackendWorkspace> = std::cell::RefCell::new(BackendWorkspace::default()); }
+
+#[cfg(test)]
+fn backend_bars(mags: &[f32], sample_rate: u32, t: &SpectrumTuningParams, adaptive_peak: &mut f64) -> Vec<f32> {
+    BackendWorkspace::default().calculate(mags, sample_rate, t, adaptive_peak).to_vec()
 }
 
 /// 前端 attack-release（原版 WebView 的 rise/fall，本实现直接作用于发布条值）。
@@ -420,20 +448,29 @@ fn process_frame(samples: &[f32], sample_rate: u32) {
     if !PLAYING.load(Ordering::SeqCst) && !DEBUG_DEMAND.load(Ordering::Relaxed) && !SETTINGS_DEMAND.load(Ordering::Relaxed) {
         // 暂停回落：清零原始值，条值按前端 fall 平滑归零，不跑 FFT。
         adaptive = t.peak_initial.max(t.peak_floor);
-        let zeros = vec![0.0f32; count];
-        *RAW_BARS.lock().unwrap() = zeros.clone();
+        let zero = [0.0f32; 32];
+        let zeros = &zero[..count];
+        let mut raw = RAW_BARS.lock().unwrap();
+        raw.resize(count, 0.0); raw.fill(0.0); drop(raw);
         let mut bars = BARS.lock().unwrap();
-        smooth_bars(&mut bars, &zeros, t.frontend_rise, t.frontend_fall);
+        smooth_bars(&mut bars, zeros, t.frontend_rise, t.frontend_fall);
         drop(bars);
         *ADAPTIVE_PEAK.lock().unwrap() = adaptive;
         return;
     }
 
-    let backend = FFT_WORKSPACE.with(|workspace| backend_bars(workspace.borrow_mut().calculate(samples), sample_rate, &t, &mut adaptive));
+    FFT_WORKSPACE.with(|fft| {
+        let mut fft = fft.borrow_mut();
+        let mags = fft.calculate(samples);
+        BACKEND_WORKSPACE.with(|backend| {
+            let mut backend = backend.borrow_mut();
+            let output = backend.calculate(mags, sample_rate, &t, &mut adaptive);
+            let mut raw = RAW_BARS.lock().unwrap();
+            raw.resize(output.len(), 0.0); raw.copy_from_slice(output); drop(raw);
+            smooth_bars(&mut BARS.lock().unwrap(), output, t.frontend_rise, t.frontend_fall);
+        });
+    });
     *ADAPTIVE_PEAK.lock().unwrap() = adaptive;
-    *RAW_BARS.lock().unwrap() = backend.clone();
-    let mut bars = BARS.lock().unwrap();
-    smooth_bars(&mut bars, &backend, t.frontend_rise, t.frontend_fall);
 }
 
 #[cfg(test)]
@@ -539,6 +576,7 @@ use crate::config::SpectrumParam;
 struct SpectrumDebug {
     /// 23 个参数滑杆，按原版分组渲染；全部直接写回 config 并推进 revision。
     sliders: Vec<(SpectrumParam, Entity<SliderState>)>,
+    _refresh_task: gpui::Task<()>,
 }
 
 impl Drop for SpectrumDebug {
@@ -579,17 +617,16 @@ impl SpectrumDebug {
         }
 
         // 调试窗口自刷新（渲染条形预览 + 数值行）
-        cx.spawn(async move |this, cx| {
+        let refresh_task = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(100))
                     .await;
-                let _ = this.update(cx, |_, cx| cx.notify());
+                if this.update(cx, |_, cx| cx.notify()).is_err() { break; }
             }
-        })
-        .detach();
+        });
 
-        Self { sliders }
+        Self { sliders, _refresh_task: refresh_task }
     }
 }
 

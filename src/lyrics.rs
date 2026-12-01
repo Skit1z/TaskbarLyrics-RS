@@ -27,15 +27,7 @@ pub struct Lyrics {
 impl Lyrics {
     /// 定位 pos 所在行：start <= pos < end；若处于行间隙取前一行。
     pub fn index_at(&self, pos_ms: u64) -> Option<usize> {
-        let mut found: Option<usize> = None;
-        for (i, line) in self.lines.iter().enumerate() {
-            if line.start_ms <= pos_ms {
-                found = Some(i);
-            } else {
-                break;
-            }
-        }
-        found
+        self.lines.partition_point(|line| line.start_ms <= pos_ms).checked_sub(1)
     }
 
     pub fn line_at(&self, pos_ms: u64) -> Option<&Line> {
@@ -49,13 +41,12 @@ impl Lyrics {
     /// 纯音乐判定（对齐主版本 LyricDocument.LooksLikePureMusic）：
     /// 去掉信息行（作词/作曲/lyrics…）后只剩一行含"纯音乐"的歌词。
     pub fn is_pure_music(&self) -> bool {
-        let content: Vec<String> = self
+        let mut content = self
             .lines
             .iter()
             .map(|line| plain(line))
-            .filter(|text| !text.is_empty() && !is_informational_line(text))
-            .collect();
-        content.len() == 1 && content[0].contains("纯音乐")
+            .filter(|text| !text.is_empty() && !is_informational_line(text));
+        content.next().is_some_and(|text| text.contains("纯音乐")) && content.next().is_none()
     }
 }
 

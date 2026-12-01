@@ -286,6 +286,16 @@ struct CachedLyrics {
     lyrics: Lyrics,
 }
 
+/// Same disk format, borrowing the shared document instead of cloning every word.
+#[derive(Serialize)]
+struct CachedLyricsRef<'a> {
+    parser: &'a str,
+    version: u32,
+    key: &'a str,
+    song_id: Option<u64>,
+    lyrics: &'a Lyrics,
+}
+
 struct MemoryEntry {
     lyrics: Arc<Lyrics>,
     song_id: Option<u64>,
@@ -320,12 +330,12 @@ fn store_cache(key: &str, lyrics: Arc<Lyrics>, song_id: Option<u64>) {
         CACHE_FILE_PREFIX,
         cache_file_hash(key)
     ));
-    let cached = CachedLyrics {
-        parser: CACHE_PARSER.to_string(),
+    let cached = CachedLyricsRef {
+        parser: CACHE_PARSER,
         version: CACHE_VERSION,
-        key: key.to_string(),
+        key,
         song_id,
-        lyrics: (*lyrics).clone(),
+        lyrics: &lyrics,
     };
     if let Ok(text) = serde_json::to_string(&cached) {
         if std::fs::write(&tmp, text).is_ok() {
@@ -1353,19 +1363,16 @@ pub fn fetch_lyrics_blocking(
     title: &str,
     artist: &str,
     song_id: Option<u64>,
-) -> Option<Lyrics> {
+) -> Option<Arc<Lyrics>> {
     let key = crate::config::Config::override_key(title, artist);
     let remembered = crate::config::peek(|c| c.override_for(title, artist).map(|o| o.song_id));
     if let Some(hit) = cache_get_checked(&key, remembered) {
-        return Some((*hit).clone());
+        return Some(hit);
     }
     let fetched = fetch_uncached(title, artist, song_id)?;
-    store_cache(
-        &key,
-        Arc::new(fetched.lyrics.clone()),
-        fetched.song_id,
-    );
-    Some(fetched.lyrics)
+    let lyrics = Arc::new(fetched.lyrics);
+    store_cache(&key, lyrics.clone(), fetched.song_id);
+    Some(lyrics)
 }
 
 fn fetch_uncached(title: &str, artist: &str, song_id: Option<u64>) -> Option<FetchOutcome> {

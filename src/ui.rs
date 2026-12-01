@@ -356,11 +356,11 @@ impl LyricOverlay {
         }
     }
 
-    pub fn start(&mut self, cx: &mut Context<Self>) {
+    pub fn start(&mut self, window: &Window, cx: &mut Context<Self>) {
         // Commands and geometry must never wait for SMTC or lyric network I/O.
         overlay::start_taskbar_observer();
         self.sync_visibility(cx);
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let mut previous = Instant::now();
             loop {
                 cx.background_executor().timer(Duration::from_millis(50)).await;
@@ -369,14 +369,17 @@ impl LyricOverlay {
                     crate::panel_trace::mark(format_args!("UI heartbeat gap_ms={}", now.duration_since(previous).as_millis()));
                 }
                 previous = now;
-                if this.update(cx, |state, cx| {
+                if this.update_in(cx, |state, window, cx| {
                     // 第二实例通过命名管道发来的激活请求：打开设置窗口。
                     if crate::single_instance::ACTIVATE_REQ
                         .swap(0, std::sync::atomic::Ordering::SeqCst) != 0
                     {
                         settings::toggle_window(cx);
                     }
-                    state.ui_tick(cx)
+                    state.ui_tick(cx);
+                    // Native-hidden windows do not paint. Reclaim their retired
+                    // covers here as well, without requesting a visible frame.
+                    state.release_retired_covers(window);
                 }).is_err() {
                     break;
                 }
@@ -905,16 +908,20 @@ impl LyricOverlay {
         None
     }
 
-    fn set_lyrics(&mut self, key: &str, lyrics: Option<Lyrics>, cx: &mut Context<Self>) {
+    fn set_lyrics(&mut self, key: &str, lyrics: Option<Arc<Lyrics>>, cx: &mut Context<Self>) {
         if self.lyrics_key == key && self.fetching {
             self.pure_music = lyrics
                 .as_ref()
                 .map(|l| l.is_pure_music())
                 .unwrap_or(false);
-            self.lyrics = lyrics.map(Arc::new);
+            self.lyrics = lyrics;
             self.fetching = false;
             self.notify_visible(cx);
         }
+    }
+
+    fn release_retired_covers(&mut self, window: &mut Window) {
+        for image in self.retired_covers.drain(..) { let _ = window.drop_image(image); }
     }
 
     /// Warm the HWND, compositor and GPU surface before the first cover click.
@@ -1049,6 +1056,7 @@ impl LyricOverlay {
 impl Render for LyricOverlay {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::performance::record_frame();
+        self.release_retired_covers(window);
         self.device_scale = window.scale_factor();
         let floating = FLOATING_MODE.load(Ordering::SeqCst);
         let locked = floating && config::peek(|c| c.floating_locked);
@@ -1114,7 +1122,7 @@ impl Render for LyricOverlay {
             if let Some(old) = self.previous_cover.take() { self.retired_covers.push(old); }
             self.cover_changed = None;
         }
-        for image in self.retired_covers.drain(..) { let _ = window.drop_image(image); }
+        self.release_retired_covers(window);
         let highlighted = self.cover_hovered || self.panel_open || (locked && crate::floating_lock::hovered());
         self.cover_mask.target(if highlighted { 1.0 } else { 0.0 },
             if highlighted { 200 } else { 180 }, Easing::Linear, now, cx.reduce_motion());
@@ -1195,19 +1203,21 @@ impl Render for LyricOverlay {
         let position = track.as_ref().map(|t| t.effective_position_ms()
             .saturating_add_signed(self.track_offset_ms)).unwrap_or(0);
         let mut frame = if let (Some(track), Some(lyrics)) = (track.as_ref(), lyrics.as_ref()) {
-            if lyrics.is_pure_music() {
+            if self.pure_music {
                 Frame::placeholder("纯音乐".into())
-            } else if let Some(line) = lyrics.line_at(position) {
+            } else if let Some(index) = lyrics.index_at(position) {
+                let line = &lyrics.lines[index];
+                let next = lyrics.lines.get(index + 1);
                 // 单行模式副行留空（行高占位不变，对齐原版 singleLineLyrics）
                 let secondary = if SHOW_TRANSLATION.load(Ordering::SeqCst) && !single_line {
                     line.translation.clone()
-                        .or_else(|| lyrics.next_line(position).map(|next| plain_text(&next.words)))
+                        .or_else(|| next.map(|next| plain_text(&next.words)))
                         .unwrap_or_default()
                 } else { String::new() };
                 Frame {
                     song: track.key(),
                     line: line.clone(),
-                    next_start: lyrics.next_line(position).map(|line| line.start_ms),
+                    next_start: next.map(|line| line.start_ms),
                     translated: line.translation.is_some() && SHOW_TRANSLATION.load(Ordering::SeqCst),
                     secondary,
                     scan: lyrics.word_level && WORD_SCAN_ON.load(Ordering::SeqCst),
@@ -1252,7 +1262,7 @@ impl Render for LyricOverlay {
         let spectrum_on = if policy.is_some() { fallback == 1 } else { match mode {
             3 => true,
             1 | 2 => {
-                let has_lyrics = lyrics.as_ref().is_some_and(|l| !l.is_pure_music());
+                let has_lyrics = lyrics.is_some() && !self.pure_music;
                 if mode == 1 {
                     self.pure_music
                 } else {
@@ -1355,8 +1365,8 @@ impl Render for LyricOverlay {
                     let w = config::peek(|c| c.floating_width.clamp(200, 2000));
                     let h = this.placement.map(|p| p.height).unwrap_or(48);
                     overlay::apply_window_rect(crate::OVERLAY_TITLE, nx, ny, w, h);
+                    cx.notify();
                 }
-                cx.notify();
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(
                 |this, _ev: &gpui::MouseUpEvent, _window, cx| {
@@ -1782,7 +1792,6 @@ impl Render for ControlPanel {
             .justify_center()
             .h_full()
             .w_full()
-            .on_mouse_move(cx.listener(|_, _, _, cx| cx.notify()))
             .bg(rgba(surface))
             .border_1()
             .border_color(rgba(0x3A3A3A88))

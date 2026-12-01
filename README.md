@@ -133,6 +133,7 @@ WASAPI loopback 采集 + FFT，提供四档显示策略与 23 个调参项；频
 
 ## 相关文档
 
+- [性能优化跟踪清单](docs/performance-optimization-checklist.md)：CPU、内存、显存优化候选及逐项完成状态。
 - [复刻核对清单](docs/replica-audit.md)：与原版的功能、视觉、窗口行为差距及验收状态。
 - [GPUI Windows 踩坑记录](docs/gpui-windows-pitfalls.md)：窗口、材质、字体与渲染问题的定位与修正。
 

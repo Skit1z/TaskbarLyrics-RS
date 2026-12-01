@@ -209,7 +209,7 @@ fn main() {
             return;
         };
 
-        let _ = handle.update(cx, |overlay, _window, cx| overlay.start(cx));
+        let _ = handle.update(cx, |overlay, window, cx| overlay.start(window, cx));
         if std::env::args().any(|a| a == "--smoke-panel" || a == "--probe-panel" || a == "--stress-panel") {
             let _ = handle.update(cx, |overlay, _, cx| overlay.smoke_panel(cx));
         }
