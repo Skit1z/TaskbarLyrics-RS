@@ -154,13 +154,13 @@ powershell -ExecutionPolicy Bypass -File scripts\publish-release.ps1 -Version 0.
 
 ### GitHub Actions
 
-- `.github/workflows/ci.yml`：**每次 push 自动**执行 `cargo check` / `cargo test` / `cargo build --release`，并上传构建产物供检查，不会发布 Release。
-- `.github/workflows/release.yml`：**仅手动触发**（Actions → Publish Release → Run workflow）。输入与 `Cargo.toml` 一致的版本号后，自动构建并发布三种资产：
+- `.github/workflows/ci.yml`：**每次 push 自动**执行 `cargo test --locked`（同时完成全代码类型检查与单元测试），不会发布 Release。同一分支连续 push 会取消旧的运行，并复用 Rust 编译缓存。
+- `.github/workflows/release.yml`：**仅手动触发**（Actions → Publish Release → Run workflow）。版本号**自动从 `Cargo.toml` 读取**，无需输入；唯一可选参数是是否标为预发布。工作流自动构建并发布三种资产：
   1. `taskbar-lyrics-rs-<版本>-Portable.exe`：单文件便携版，字体与图标内嵌，无需安装。
   2. `taskbar-lyrics-rs-<版本>-Setup.exe`：Inno Setup 安装器版。
   3. `taskbar-lyrics-rs-<版本>.zip`：ZIP 更新包（含 EXE、字体、OFL、README），附带 `.sha256` 与 `manifest.json`，供应用内更新器使用。
 
-发布前请先提交版本号变更，并确保对应 tag 尚不存在；重复 tag 会导致工作流失败。
+发版前只需提交 `Cargo.toml` 的版本号变更；若 tag `v<版本>` 已存在，工作流会直接失败以避免覆盖。
 
 ## 致谢
 

@@ -1,16 +1,12 @@
 name: Publish Release
 
 # 只允许手动点击 Actions → Publish Release → Run workflow 触发。
-# 常规 push 不会发布任何 Release；CI 检查见 ci.yml。
+# 版本号自动从 Cargo.toml 读取，无需手动输入；常规 push 不会发布 Release。
 # 每次发布固定产出三种形态：ZIP 更新包、单文件便携版 EXE、Inno Setup 安装器。
 
 on:
   workflow_dispatch:
     inputs:
-      version:
-        description: "发布版本号（x.y.z，需与 Cargo.toml 中的 version 一致）"
-        required: true
-        type: string
       prerelease:
         description: "标记为预发布（GitHub 会标为 Pre-release）"
         required: false
@@ -22,7 +18,7 @@ permissions:
 
 jobs:
   publish:
-    name: Build and publish v${{ inputs.version }}
+    name: Build and publish release
     runs-on: windows-latest
 
     steps:
@@ -36,41 +32,29 @@ jobs:
         with:
           targets: x86_64-pc-windows-msvc
 
-      - name: Cache cargo registry and target
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-
+      - name: Cache cargo build artifacts
+        uses: Swatinem/rust-cache@v2
 
-      - name: Validate version
+      - name: Read version from Cargo.toml
         shell: pwsh
         run: |
-          $version = '${{ inputs.version }}'.Trim()
-          if ($version -notmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$') {
-            throw "版本号必须是 x.y.z，收到：$version"
-          }
           $cargo = Get-Content Cargo.toml -Raw
           if ($cargo -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
             throw 'Cargo.toml 中没有找到 version 字段'
           }
-          $cargoVersion = $Matches[1]
-          if ($cargoVersion -ne $version) {
-            throw "Cargo.toml 版本 ($cargoVersion) 与输入版本 ($version) 不一致。请先提交版本更新再发布。"
+          $version = $Matches[1].Trim()
+          if ($version -notmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$') {
+            throw "Cargo.toml 版本号必须是 x.y.z，收到：$version"
           }
           "version=$version" >> $env:GITHUB_ENV
+          "tag=v$version" >> $env:GITHUB_ENV
+          Write-Host "发布版本：$version（来自 Cargo.toml）"
 
       - name: Ensure tag does not exist
         shell: pwsh
         run: |
-          $tag = "v$env:version"
-          git ls-remote --exit-code --tags origin "refs/tags/$tag" 2>$null
-          if ($LASTEXITCODE -eq 0) { throw "Tag $tag 已存在，不能重复发布。" }
-          "tag=$tag" >> $env:GITHUB_ENV
+          git ls-remote --exit-code --tags origin "refs/tags/$env:tag" 2>$null
+          if ($LASTEXITCODE -eq 0) { throw "Tag $env:tag 已存在，请先更新 Cargo.toml 版本号。" }
 
       - name: Install Inno Setup
         shell: pwsh
@@ -93,15 +77,15 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.tag }}
-          name: TaskbarLyrics RS v${{ inputs.version }}
+          name: TaskbarLyrics RS v${{ env.version }}
           body: |
-            TaskbarLyrics RS v${{ inputs.version }}
+            TaskbarLyrics RS v${{ env.version }}
 
             发布包说明：
 
-            - **便携版** `taskbar-lyrics-rs-${{ inputs.version }}-Portable.exe`：单个 EXE，字体与图标已内嵌，解压即用、无需安装，也不附带任何目录。
-            - **安装器版** `taskbar-lyrics-rs-${{ inputs.version }}-Setup.exe`：Inno Setup 每用户安装，默认目录 `%LOCALAPPDATA%\Programs\TaskbarLyrics RS`。
-            - **ZIP 版** `taskbar-lyrics-rs-${{ inputs.version }}.zip`：包含 EXE、字体与 OFL 许可、README；供应用内更新器使用，附带 `.sha256` 和 `manifest.json`。
+            - **便携版** `taskbar-lyrics-rs-${{ env.version }}-Portable.exe`：单个 EXE，字体与图标已内嵌，解压即用、无需安装。
+            - **安装器版** `taskbar-lyrics-rs-${{ env.version }}-Setup.exe`：Inno Setup 每用户安装，默认目录 `%LOCALAPPDATA%\Programs\TaskbarLyrics RS`。
+            - **ZIP 版** `taskbar-lyrics-rs-${{ env.version }}.zip`：包含 EXE、字体与 OFL 许可、README；供应用内更新器使用，附带 `.sha256` 和 `manifest.json`。
 
             常规启动完全离线；更新器仅在显式检查更新时访问 GitHub Releases，并以 SHA-256 校验 + 事务方式安装。
           generate_release_notes: true

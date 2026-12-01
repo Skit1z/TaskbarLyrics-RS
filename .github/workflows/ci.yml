@@ -1,18 +1,23 @@
 name: Build Check
 
-# 每次 push 自动运行：检查依赖、编译、测试并构建 release。
-# 发布 Release 不在这里：必须手动触发 release.yml 的 workflow_dispatch。
+# 每次 push 自动运行：只跑 cargo test（已覆盖全部代码的类型检查与单元测试）。
+# 单独的 cargo check 和 release 构建已移除，避免重复编译；release 构建仅在手动发布时执行。
 
 on:
   push:
   workflow_dispatch:
 
+# 同一分支上连续 push 时取消旧的未完成运行，避免排队堆积。
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
 jobs:
-  check:
-    name: cargo check / test / release build (windows)
+  test:
+    name: cargo test (windows)
     runs-on: windows-latest
 
     steps:
@@ -24,30 +29,8 @@ jobs:
         with:
           targets: x86_64-pc-windows-msvc
 
-      - name: Cache cargo registry and target
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-
-
-      - name: Check
-        run: cargo check --locked --all-targets
+      - name: Cache cargo build artifacts
+        uses: Swatinem/rust-cache@v2
 
       - name: Test
         run: cargo test --locked
-
-      - name: Release build
-        run: cargo build --release --locked
-
-      - name: Upload release executable
-        uses: actions/upload-artifact@v4
-        with:
-          name: taskbar-lyrics-rs-${{ github.sha }}
-          path: target/release/taskbar-lyrics-rs.exe
-          if-no-files-found: error
-          retention-days: 7
