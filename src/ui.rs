@@ -60,10 +60,10 @@ fn parse_hex_color(s: &str) -> Option<u32> {
 }
 
 fn palette(light: bool) -> Palette {
-    // 原版：当前/已唱部分为白色，未唱与副行为灰色；深浅主题只调灰阶。
+    // 深色任务栏用白色已唱 + 浅灰未唱；浅色任务栏用深色已唱 + 中灰未唱。
     Palette {
         unsung: if light { 0x6E6E6E } else { 0x9A9A9A },
-        sung: 0xFFFFFF,
+        sung: if light { 0x1A1A1A } else { 0xFFFFFF },
         dim: if light { 0x6E6E6E } else { 0x9A9A9A },
     }
 }
@@ -73,7 +73,7 @@ fn system_uses_light_theme() -> bool {
     use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 
     let subkey = HSTRING::from("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
-    let name = HSTRING::from("AppsUseLightTheme");
+    let name = HSTRING::from("SystemUsesLightTheme");
     let mut value: u32 = 0;
     let mut size = 4u32;
     let ok = unsafe {
@@ -871,13 +871,11 @@ impl LyricOverlay {
                         song_id: track.song_id,
                     }));
                 }
-                if !self.fetching {
-                    if let Some((thumb, key)) = self.pending_cover.take() {
-                        return Some(TickAction::FetchCover(thumb, key));
-                    }
-                    if let Some((path, key)) = self.pending_local_cover.take() {
-                        return Some(TickAction::FetchLocalCover(path, key));
-                    }
+                if let Some((thumb, key)) = self.pending_cover.take() {
+                    return Some(TickAction::FetchCover(thumb, key));
+                }
+                if let Some((path, key)) = self.pending_local_cover.take() {
+                    return Some(TickAction::FetchLocalCover(path, key));
                 }
             }
             None => {
@@ -1260,10 +1258,18 @@ impl Render for LyricOverlay {
         if let Some(img) = &self.cover {
             cover_cell = cover_cell.child(gpui::img(img.clone()).w(cover_px).h(cover_px).opacity(cover_progress));
         } else {
-            let fallback_asset = track
-                .as_ref()
-                .map(|t| crate::icons::player_icon_asset(&t.source))
-                .filter(|asset| asset.ends_with(".png"));
+            // 仅在曲目确实无封面时回退为播放器图标；封面加载中保持音符占位，避免闪现播放器图标。
+            let cover_loading = self.pending_cover.is_some()
+                || self.pending_local_cover.is_some()
+                || track.as_ref().is_some_and(|t| t.thumb.is_some());
+            let fallback_asset = if cover_loading {
+                None
+            } else {
+                track
+                    .as_ref()
+                    .map(|t| crate::icons::player_icon_asset(&t.source))
+                    .filter(|asset| asset.ends_with(".png"))
+            };
             if let Some(asset) = fallback_asset {
                 cover_cell = cover_cell.child(
                     gpui::img(asset)
