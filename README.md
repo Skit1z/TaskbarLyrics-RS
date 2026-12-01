@@ -25,7 +25,6 @@
 | --- | --- | --- |
 | 技术栈 | .NET + WPF + WebView2 | Rust + GPUI（原生渲染） |
 | 进程数 | 主进程 + 多个 WebView2 子进程 | **单进程** |
-| 分发方式 | 多文件目录，依赖 WebView2 Runtime | **单文件 EXE**（字体与图标内嵌，拷走即用） |
 | 歌词来源 | 在线匹配 + 本地歌词 | 网易云 / QQ 音乐 / 酷狗 / LRCLIB 四源并发 + 本地 `.lrc/.qrc/.krc` 与音频内嵌歌词 |
 | 离线行为 | 依赖多组件运行 | 常规启动完全离线，按需取词与手动检查更新 |
 
@@ -95,4 +94,4 @@ cargo build --release
 
 ## 许可证
 
-本项目基于 [MIT License](LICENSE) 开源。内置思源黑体（Source Han Sans SC）遵循 SIL Open Font License，详见 `assets/fonts/OFL.txt`。
+本项目基于 [MIT License](LICENSE) 开源。
