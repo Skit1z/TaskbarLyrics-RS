@@ -110,6 +110,16 @@ jobs:
             }
           }
 
+          # 若 CHANGELOG.md 的 [Unreleased] 为空，自动兜底读取上一个 tag 以来的提交记录
+          if (-not $notesBody) {
+            $lastTag = git describe --tags --abbrev=0 2>$null
+            $range = if ($lastTag) { "$lastTag..HEAD" } else { "HEAD" }
+            $commits = git log $range --no-merges --pretty=format:"- %s" | Where-Object { $_ -and ($_ -notmatch '^- chore\(release\):') }
+            if ($commits) {
+              $notesBody = "### 更新内容`n`n" + ($commits -join "`n")
+            }
+          }
+
           # 组装 Release 说明文件
           $releaseNotes = "## TaskbarLyrics RS $tag`n`n"
           if ($notesBody) {
