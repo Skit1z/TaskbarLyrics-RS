@@ -36,7 +36,8 @@ WizardStyle=modern
 
 [Languages]
 Name: "en"; MessagesFile: "compiler:Default.isl"
-Name: "zhcn"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
+; 语言文件随仓库提供，避免依赖 Inno Setup 安装目录里是否自带该翻译。
+Name: "zhcn"; MessagesFile: "Languages\ChineseSimplified.isl"
 
 [CustomMessages]
 en.CloseTaskbarLyricsRS=Quit TaskbarLyrics RS from the notification area before installing.
