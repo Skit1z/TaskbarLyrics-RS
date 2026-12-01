@@ -17,7 +17,7 @@ fn family_state() -> &'static RwLock<&'static str> {
 }
 
 /// 纯选择逻辑：空名或明确不可用时使用随包字体。
-fn choose_family<'a>(name: &'a str, available: bool) -> &'a str {
+fn choose_family(name: &str, available: bool) -> &str {
     let name = name.trim();
     if available && !name.is_empty() && !name.eq_ignore_ascii_case(FAMILY) {
         name
@@ -117,7 +117,7 @@ pub fn set_family(name: &str) {
     } else {
         static INTERNED: OnceLock<std::sync::Mutex<std::collections::HashMap<String, &'static str>>> = OnceLock::new();
         let mut names = INTERNED.get_or_init(Default::default).lock().unwrap();
-        *names.entry(chosen.to_string()).or_insert_with(|| Box::leak(chosen.to_string().into_boxed_str()))
+        names.entry(chosen.to_string()).or_insert_with(|| Box::leak(chosen.to_string().into_boxed_str()))
     };
     *family_state().write().unwrap() = leaked;
 }

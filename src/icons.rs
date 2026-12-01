@@ -53,17 +53,25 @@ impl PanelAssets {
     }
 }
 
-/// 播放器 key → 内嵌图标资源名（供设置页面的 img 元素使用）。
+/// 播放器 key → 内嵌图标资源名（供设置页面与封面回退使用）。
 pub fn player_icon_asset(key: &str) -> &'static str {
-    match key.to_ascii_lowercase().as_str() {
-        "netease" | "网易云音乐" => "player-netease.png",
-        "qqmusic" | "qq音乐" => "player-qq.png",
+    let lower = key.to_ascii_lowercase();
+    match lower.as_str() {
+        "netease" | "网易云音乐" | "cloudmusic" => "player-netease.png",
+        "qqmusic" | "qq音乐" | "qq 音乐" => "player-qq.png",
         "kugou" | "酷狗音乐" => "player-kugou.png",
         "spotify" => "player-spotify.png",
         "applemusic" | "apple music" => "player-apple.png",
         "sodamusic" | "汽水音乐" => "player-soda.png",
         "foobar2000" => "player-foobar.png",
         "browser" | "浏览器" => "player-browser.png",
+        _ if lower.contains("cloudmusic") || lower.contains("netease") => "player-netease.png",
+        _ if lower.contains("qqmusic") => "player-qq.png",
+        _ if lower.contains("kugou") => "player-kugou.png",
+        _ if lower.contains("spotify") => "player-spotify.png",
+        _ if lower.contains("apple") => "player-apple.png",
+        _ if lower.contains("soda") => "player-soda.png",
+        _ if lower.contains("foobar") => "player-foobar.png",
         _ => "player-other.svg",
     }
 }
@@ -102,7 +110,7 @@ pub fn apply_native_icon(title: &str) {
     if assigned.contains(&(hwnd.0 as isize)) { return; }
     let (small, big) = *ICONS.get_or_init(|| unsafe {
         let Ok(module) = GetModuleHandleW(None) else { return (0,0); };
-        let load = |size| LoadImageW(Some(module.into()), PCWSTR(1 as *const u16), IMAGE_ICON, size, size, LR_DEFAULTCOLOR)
+        let load = |size| LoadImageW(Some(module.into()), PCWSTR(std::ptr::dangling::<u16>()), IMAGE_ICON, size, size, LR_DEFAULTCOLOR)
             .map(|handle| handle.0 as isize).unwrap_or(0);
         (load(GetSystemMetrics(SM_CXSMICON)), load(GetSystemMetrics(SM_CXICON)))
     });

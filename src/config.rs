@@ -823,8 +823,6 @@ fn clamp_f(value: f64, lo: f64, hi: f64) -> f64 {
         value.clamp(lo, hi)
     } else if value > 0.0 {
         hi
-    } else if value < 0.0 {
-        lo
     } else {
         lo
     }
@@ -976,13 +974,13 @@ pub fn filter_track_offsets(
 /// 纯函数：排序（最近修改 / 标题 / 偏移）。
 pub fn sort_track_offsets(entries: &mut [TrackOffsetEntry], sort: TrackOffsetSort) {
     match sort {
-        TrackOffsetSort::Updated => entries.sort_by(|a, b| b.updated_at.cmp(&a.updated_at)),
+        TrackOffsetSort::Updated => entries.sort_by_key(|a| std::cmp::Reverse(a.updated_at)),
         TrackOffsetSort::Title => entries.sort_by(|a, b| {
             let ka = (a.title.to_lowercase(), a.artist.to_lowercase());
             let kb = (b.title.to_lowercase(), b.artist.to_lowercase());
             ka.cmp(&kb)
         }),
-        TrackOffsetSort::Offset => entries.sort_by(|a, b| a.offset_ms.cmp(&b.offset_ms)),
+        TrackOffsetSort::Offset => entries.sort_by_key(|a| a.offset_ms),
     }
 }
 

@@ -60,7 +60,7 @@ fn capture((x, y, width, height): (i32, i32, i32, i32)) -> Option<image::RgbaIma
         let _ = DeleteDC(memory);
         ReleaseDC(None, screen);
         if lines != height { return None; }
-        for pixel in data.chunks_exact_mut(4) { pixel.swap(0, 2); pixel[3] = 255; }
+        for pixel in data.as_chunks_mut::<4>().0 { pixel.swap(0, 2); pixel[3] = 255; }
         image::RgbaImage::from_raw(width as u32, height as u32, data)
     }
 }

@@ -7,6 +7,7 @@
 //!   2. 本地 .lrc（记忆的 ID 取词失败时才降级到这里）
 //!   3. SMTC 上报的歌曲 ID
 //!   4. 标题搜索（可关）；记忆存在时跳过 SMTC ID，避免覆盖用户显式选择
+//!
 //! 磁盘缓存位于 %APPDATA%\taskbar-lyrics-rs\lyric-cache，命中顺序：内存 > 磁盘 > 网络。
 
 use std::collections::{HashMap, HashSet};
@@ -155,7 +156,7 @@ pub(crate) struct SearchSong {
 }
 
 #[derive(Deserialize)]
-struct SearchArtist {
+pub(crate) struct SearchArtist {
     #[serde(default)]
     name: String,
 }
@@ -268,30 +269,28 @@ pub fn search_candidates_blocking(title: &str, artist: &str) -> Vec<Candidate> {
     })
 }
 
-// ===== 磁盘缓存（%APPDATA%\taskbar-lyrics-rs\lyric-cache，带 parser/version 标记） =====
+// ===== 磁盘缓存（委托 crate::lyric_cache：TTL 过期 + LRU 淘汰 + parser/version 校验） =====
 
 const CACHE_PARSER: &str = "taskbar-lyrics-rs/netease";
-const CACHE_VERSION: u32 = 1;
-const CACHE_FILE_PREFIX: &str = "tlr-v1-";
 const MEMORY_CACHE_LIMIT: usize = 32;
+const SWEEP_EVERY_WRITES: u64 = 16;
+
+static CACHE_WRITE_COUNT: AtomicU64 = AtomicU64::new(0);
+
+fn disk_cache_policy() -> crate::lyric_cache::CachePolicy {
+    crate::lyric_cache::CachePolicy::from_env(CACHE_PARSER, crate::lyric_cache::DEFAULT_VERSION)
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 struct CachedLyrics {
-    parser: String,
-    version: u32,
-    /// 写入时的 key（config::Config::override_key）。
-    key: String,
     /// 产生结果的歌曲 ID（本地歌词为 None）。
     song_id: Option<u64>,
     lyrics: Lyrics,
 }
 
-/// Same disk format, borrowing the shared document instead of cloning every word.
+/// Same disk payload, borrowing the shared document instead of cloning every word.
 #[derive(Serialize)]
 struct CachedLyricsRef<'a> {
-    parser: &'a str,
-    version: u32,
-    key: &'a str,
     song_id: Option<u64>,
     lyrics: &'a Lyrics,
 }
@@ -321,60 +320,37 @@ fn store_cache(key: &str, lyrics: Arc<Lyrics>, song_id: Option<u64>) {
     };
     {
         let mut cache = LYRICS_CACHE.lock().unwrap();
-        insert_memory(&mut *cache, key.to_string(), entry);
+        insert_memory(&mut cache, key.to_string(), entry);
     }
     let dir = disk_cache_dir();
-    let _ = std::fs::create_dir_all(&dir);
-    let tmp = dir.join(format!(
-        "{}{}.tmp",
-        CACHE_FILE_PREFIX,
-        cache_file_hash(key)
-    ));
-    let cached = CachedLyricsRef {
-        parser: CACHE_PARSER,
-        version: CACHE_VERSION,
-        key,
+    let policy = disk_cache_policy();
+    let now = crate::lyric_cache::now_secs();
+    let payload = CachedLyricsRef {
         song_id,
         lyrics: &lyrics,
     };
-    if let Ok(text) = serde_json::to_string(&cached) {
-        if std::fs::write(&tmp, text).is_ok() {
-            let target = dir.join(cache_file_name(key));
-            let _ = std::fs::remove_file(&target);
-            let _ = std::fs::rename(&tmp, &target);
-        }
+    if crate::lyric_cache::write_record(&dir, key, payload, &policy, now).is_ok()
+        && CACHE_WRITE_COUNT.fetch_add(1, Ordering::Relaxed).is_multiple_of(SWEEP_EVERY_WRITES)
+    {
+        let _ = crate::lyric_cache::sweep(&dir, &policy, now);
     }
 }
 
 fn read_disk_cache(dir: &Path, key: &str) -> Option<CachedLyrics> {
-    let text = std::fs::read_to_string(dir.join(cache_file_name(key))).ok()?;
-    let cached: CachedLyrics = serde_json::from_str(&text).ok()?;
-    if cached.parser != CACHE_PARSER || cached.version != CACHE_VERSION || cached.key != key {
-        return None;
-    }
-    Some(cached)
+    let policy = disk_cache_policy();
+    let now = crate::lyric_cache::now_secs();
+    let record = crate::lyric_cache::read_valid_record::<CachedLyrics>(dir, key, &policy, now)?;
+    let _ = crate::lyric_cache::touch_record(dir, key, now);
+    Some(record.payload)
 }
 
 /// 缓存目录：APPDATA\taskbar-lyrics-rs\lyric-cache（无 APPDATA 时退到临时目录）。
 pub fn disk_cache_dir() -> PathBuf {
-    let root = std::env::var("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| std::env::temp_dir());
-    root.join("taskbar-lyrics-rs").join("lyric-cache")
-}
-
-/// 用稳定的 FNV-1a 哈希把任意 song key 映射成安全的文件名。
-fn cache_file_hash(key: &str) -> String {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for byte in key.as_bytes() {
-        hash ^= *byte as u64;
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    format!("{hash:016x}")
+    crate::lyric_cache::disk_cache_dir()
 }
 
 fn cache_file_name(key: &str) -> String {
-    format!("{}{}.json", CACHE_FILE_PREFIX, cache_file_hash(key))
+    crate::lyric_cache::cache_file_name(key)
 }
 
 /// 内存缓存命中则直接返回；否则先读磁盘（启动时无需网络），读到后回填内存。
@@ -434,19 +410,7 @@ pub fn cache_put(key: String, lyrics: Arc<Lyrics>) {
 /// 高级页"清除缓存"：清空内存缓存及磁盘上的歌词缓存文件。
 pub fn clear_cache() {
     LYRICS_CACHE.lock().unwrap().clear();
-    let dir = disk_cache_dir();
-    if let Ok(entries) = std::fs::read_dir(&dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or_default();
-            if name.starts_with(CACHE_FILE_PREFIX) && name.ends_with(".json") {
-                let _ = std::fs::remove_file(path);
-            }
-        }
-    }
+    let _ = crate::lyric_cache::clear(&disk_cache_dir());
 }
 
 // ===== 匹配诊断（高级页"查找歌词"） =====
@@ -874,7 +838,7 @@ const NOISE_KEYWORDS: [&str; 11] = [
 ];
 
 fn contains_keyword(lower: &str, keyword: &str) -> bool {
-    if keyword.chars().all(|c| c.is_ascii()) {
+    if keyword.is_ascii() {
         let mut offset = 0;
         while let Some(index) = lower[offset..].find(keyword) {
             let start = offset + index;
@@ -1486,7 +1450,7 @@ mod tests {
         let cross_script = score_match("新宝島", "魚韻", 305_000, "新宝島", "sakanaction", 306_000);
         assert!(is_admitted(cross_script), "score = {cross_script}");
         assert!(cross_script < IMMEDIATE_ACCEPT_SCORE);
-        assert_eq!(cross_script <= CROSS_SCRIPT_MAX_SCORE, true);
+        assert!(cross_script <= CROSS_SCRIPT_MAX_SCORE);
     }
 
     #[test]
@@ -1539,7 +1503,7 @@ mod tests {
     #[test]
     fn cache_file_name_is_sanitized_and_stable() {
         let name = cache_file_name("歌曲|歌手/with:weird?chars");
-        assert!(name.starts_with(CACHE_FILE_PREFIX));
+        assert!(name.starts_with(crate::lyric_cache::CACHE_FILE_PREFIX));
         assert!(name.ends_with(".json"));
         assert!(name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.'));
         assert_eq!(name, cache_file_name("歌曲|歌手/with:weird?chars"));
@@ -1552,22 +1516,20 @@ mod tests {
             || disk_cache_dir().ends_with("taskbar-lyrics-rs/lyric-cache"));
         let lyrics = crate::lyrics::build("[00:01.00]line", "", "");
         let key = "unit-test-cache-key";
-        let cached = CachedLyrics {
-            parser: CACHE_PARSER.to_string(),
-            version: CACHE_VERSION,
-            key: key.to_string(),
+        let payload = CachedLyrics {
             song_id: Some(42),
             lyrics,
         };
-        let text = serde_json::to_string(&cached).unwrap();
         let dir = std::env::temp_dir().join("taskbar-lyrics-cache-test");
-        let _ = std::fs::create_dir_all(&dir);
-        std::fs::write(dir.join(cache_file_name(key)), &text).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let policy = disk_cache_policy();
+        let now = crate::lyric_cache::now_secs();
+        let written = crate::lyric_cache::write_record(&dir, key, payload, &policy, now).unwrap();
         let loaded = read_disk_cache(&dir, key).expect("cached lyrics must load");
         assert_eq!(loaded.song_id, Some(42));
         assert_eq!(loaded.lyrics.lines[0].words[0].text, "line");
         // parser/version/key 不匹配时视为未命中。
-        let mut broken = cached.clone();
+        let mut broken = written;
         broken.version += 1;
         std::fs::write(dir.join(cache_file_name(key)), serde_json::to_string(&broken).unwrap()).unwrap();
         assert!(read_disk_cache(&dir, key).is_none());

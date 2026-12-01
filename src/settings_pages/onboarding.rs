@@ -431,7 +431,7 @@ pub(crate) fn about_page(narrow: bool, cx: &mut Context<SettingsWindow>) -> gpui
     let mut col = gpui::div().flex().flex_col().gap_3().mt_4();
 
     // 版本卡片。
-    let hero = gpui::div()
+    let mut hero = gpui::div()
         .flex()
         .flex_col()
         .gap_3()
@@ -494,7 +494,42 @@ pub(crate) fn about_page(narrow: bool, cx: &mut Context<SettingsWindow>) -> gpui
                 .child(ghost_button("GitHub 仓库", cx, |_, cx| {
                     cx.open_url("https://github.com/Skit1z/TaskbarLyrics-RS");
                 })),
-        )
+        );
+    let update_state = crate::updater::latest_ui_state();
+    let (status_dot, status_text, release_url, is_checking) = match &update_state {
+        crate::updater::UpdateUiState::Idle => (
+            GREEN,
+            "更新器已就绪（点击右侧检查更新）".to_string(),
+            "https://github.com/Skit1z/TaskbarLyrics-RS/releases".to_string(),
+            false,
+        ),
+        crate::updater::UpdateUiState::Checking => (
+            ACCENT,
+            "正在检查 GitHub Releases 最新版本…".to_string(),
+            "https://github.com/Skit1z/TaskbarLyrics-RS/releases".to_string(),
+            true,
+        ),
+        crate::updater::UpdateUiState::UpToDate(ver) => (
+            GREEN,
+            format!("当前已是最新版本（v{ver}）"),
+            "https://github.com/Skit1z/TaskbarLyrics-RS/releases".to_string(),
+            false,
+        ),
+        crate::updater::UpdateUiState::Available(info) => (
+            ACCENT,
+            format!("发现新版本 {}（当前 v{}）", info.tag, info.current_version),
+            info.release_url.clone(),
+            false,
+        ),
+        crate::updater::UpdateUiState::Error(msg) => (
+            0xD97706,
+            format!("检查更新失败：{msg}"),
+            "https://github.com/Skit1z/TaskbarLyrics-RS/releases".to_string(),
+            false,
+        ),
+    };
+    let release_url_for_log = release_url.clone();
+    hero = hero
         .child(divider())
         .child(
             gpui::div()
@@ -514,21 +549,26 @@ pub(crate) fn about_page(narrow: bool, cx: &mut Context<SettingsWindow>) -> gpui
                         .w(px(8.0))
                         .h(px(8.0))
                         .rounded_full()
-                        .bg(rgb(GREEN)),
+                        .bg(rgb(status_dot)),
                 )
                 .child(
                     gpui::div()
                         .text_size(px(12.0))
                         .text_color(rgb(c.text_main))
-                        .child("更新器已就绪（检查更新需联网）"),
+                        .child(status_text),
                 )
                 .child(gpui::div().flex_1())
-                .child(ghost_button("查看更新日志", cx, |_, cx| {
-                    cx.open_url("https://github.com/Skit1z/TaskbarLyrics-RS/releases");
+                .child(ghost_button("查看发布页", cx, move |_, cx| {
+                    cx.open_url(&release_url_for_log);
                 }))
-                .child(primary_button("查看发布页", cx, |_, cx| {
-                    cx.open_url("https://github.com/Skit1z/TaskbarLyrics-RS/releases");
-                })),
+                .child(primary_button(
+                    if is_checking { "检查中…" } else { "检查更新" },
+                    cx,
+                    |_, cx| {
+                        crate::updater::trigger_check_async();
+                        cx.notify();
+                    },
+                )),
         );
     col = col.child(hero);
 

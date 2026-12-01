@@ -145,11 +145,10 @@ pub fn parse_binding(text: &str) -> Option<HotkeyBinding> {
                 let bytes = upper.as_bytes();
                 if bytes.len() == 1 && bytes[0].is_ascii_alphanumeric() {
                     key = Some(bytes[0] as u32);
-                } else if let Some(number) = upper.strip_prefix('F') {
+                } else {
+                    let number = upper.strip_prefix('F')?;
                     let n = number.parse::<u32>().ok()?;
                     if (1..=24).contains(&n) { key = Some(0x70 + n - 1) } else { return None }
-                } else {
-                    return None;
                 }
             }
         }

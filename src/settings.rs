@@ -545,11 +545,12 @@ impl Render for SettingsWindow {
                 .cursor_pointer()
                 .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, window, cx| {
                     crate::config::with(true, |cfg| {
-                        let mut defaults = crate::config::Config::default();
-                        defaults.track_offsets = cfg.track_offsets.clone();
-                        defaults.lyric_overrides = cfg.lyric_overrides.clone();
-                        defaults.local_lyrics_dir = cfg.local_lyrics_dir.clone();
-                        *cfg = defaults;
+                        *cfg = crate::config::Config {
+                            track_offsets: cfg.track_offsets.clone(),
+                            lyric_overrides: cfg.lyric_overrides.clone(),
+                            local_lyrics_dir: cfg.local_lyrics_dir.clone(),
+                            ..crate::config::Config::default()
+                        };
                     });
                     crate::fonts::set_family(crate::fonts::FAMILY);
                     sync_component_theme(cx);

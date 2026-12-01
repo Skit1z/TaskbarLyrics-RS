@@ -92,12 +92,22 @@ fn system_uses_light_theme() -> bool {
 
 fn source_display_name(source: &str) -> &'static str {
     let s = source.to_ascii_lowercase();
-    if s.contains("cloudmusic") {
+    if s.contains("cloudmusic") || s.contains("netease") {
         "网易云音乐"
     } else if s.contains("qqmusic") {
         "QQ 音乐"
     } else if s.contains("kugou") {
         "酷狗音乐"
+    } else if s.contains("spotify") {
+        "Spotify"
+    } else if s.contains("apple") {
+        "Apple Music"
+    } else if s.contains("soda") {
+        "汽水音乐"
+    } else if s.contains("foobar") {
+        "foobar2000"
+    } else if s.contains("edge") || s.contains("chrome") || s.contains("firefox") || s.contains("browser") {
+        "浏览器"
     } else {
         "系统媒体"
     }
@@ -110,6 +120,7 @@ struct FetchRequest {
     song_id: Option<u64>,
 }
 
+#[allow(clippy::enum_variant_names)]
 enum TickAction {
     FetchLyrics(FetchRequest),
     FetchCover(IRandomAccessStreamReference, String),
@@ -720,11 +731,11 @@ impl LyricOverlay {
         }
 
         // 菜单勾选态回写（muda Rc 句柄只在主线程可用，轮询正跑在主线程）
-        if self.tick % REPOSITION_EVERY_TICKS == 0 {
+        if self.tick.is_multiple_of(REPOSITION_EVERY_TICKS) {
             tray::sync_checks();
         }
 
-        if self.tick % 2 == 0 { self.sync_visibility(cx); }
+        if self.tick.is_multiple_of(2) { self.sync_visibility(cx); }
         crate::floating_lock::sync(self.overlay_shown, self.device_scale);
         if config::peek(|c| c.floating_locked) && self.floating_expanded {
             self.floating_expanded = false; self.placement = None;
@@ -744,7 +755,7 @@ impl LyricOverlay {
             }
             self.notify_visible(cx);
         }
-        if self.tick % 40 == 0 { self.light_ui = system_uses_light_theme(); crate::performance::trace_frames(self.track.as_ref().is_some_and(|t| t.playing), self.panel_open, self.fetching); }
+        if self.tick.is_multiple_of(40) { self.light_ui = system_uses_light_theme(); crate::performance::trace_frames(self.track.as_ref().is_some_and(|t| t.playing), self.panel_open, self.fetching); }
     }
 
     fn position_overlay(&mut self) {
@@ -1086,7 +1097,7 @@ impl LyricOverlay {
             .child(gpui::div().flex().items_center().justify_between().gap_2()
                 .child(gpui::div().flex_1().min_w_0().flex().items_center().gap_2()
                     .child(gpui::div().text_size(px(18.0)).cursor(gpui::CursorStyle::OpenHand).child("⠿")
-                        .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _ev: &gpui::MouseDownEvent, _, cx| {
                             if let Some((x,y,_,_)) = overlay::window_rect(crate::OVERLAY_TITLE) {
                                 this.drag = Some(DragState { grab_x: cursor_screen().0, grab_y: cursor_screen().1, win_x:x, win_y:y });
                                 cx.notify();
@@ -1243,13 +1254,27 @@ impl Render for LyricOverlay {
         if let Some(img) = &self.cover {
             cover_cell = cover_cell.child(gpui::img(img.clone()).w(cover_px).h(cover_px).opacity(cover_progress));
         } else {
-            cover_cell = cover_cell.child(
-                gpui::svg()
-                    .path("note.svg")
-                    .size(px(20.0 * scale))
-                    .opacity(cover_progress)
-                    .text_color(rgba(pal.dim << 8 | ALPHA_DIM)),
-            );
+            let fallback_asset = track
+                .as_ref()
+                .map(|t| crate::icons::player_icon_asset(&t.source))
+                .filter(|asset| asset.ends_with(".png"));
+            if let Some(asset) = fallback_asset {
+                cover_cell = cover_cell.child(
+                    gpui::img(asset)
+                        .w(cover_px)
+                        .h(cover_px)
+                        .rounded(px(radius_px))
+                        .opacity(cover_progress),
+                );
+            } else {
+                cover_cell = cover_cell.child(
+                    gpui::svg()
+                        .path("note.svg")
+                        .size(px(20.0 * scale))
+                        .opacity(cover_progress)
+                        .text_color(rgba(pal.dim << 8 | ALPHA_DIM)),
+                );
+            }
         }
         if let Some(img) = &self.previous_cover {
             cover_cell = cover_cell.child(gpui::img(img.clone()).absolute().inset_0()
@@ -1396,7 +1421,7 @@ impl Render for LyricOverlay {
             lyrics_col = lyrics_col
                 .cursor(gpui::CursorStyle::ClosedHand)
                 .on_mouse_down(MouseButton::Left, cx.listener(
-                    |this, ev: &gpui::MouseDownEvent, _window, cx| {
+                    |this, _ev: &gpui::MouseDownEvent, _window, cx| {
                         let Some((x, y, _, _)) = overlay::window_rect(crate::OVERLAY_TITLE)
                         else { return };
                         this.drag = Some(DragState {
@@ -1420,7 +1445,7 @@ impl Render for LyricOverlay {
             .overflow_hidden()
             .h(px(lyric_height))
             .w_full()
-            .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _window, cx| {
+            .on_mouse_move(cx.listener(|this, _ev: &gpui::MouseMoveEvent, _window, cx| {
                 if let Some(drag) = this.drag {
                     let (cursor_x, cursor_y) = cursor_screen();
                     let dx = (cursor_x - drag.grab_x) / this.device_scale;
@@ -1554,7 +1579,7 @@ fn decode_cover(bytes: &[u8], spec: CoverSpec) -> Option<Arc<gpui::RenderImage>>
     let rgba = dyn_img.to_rgba8();
     let (w, h) = rgba.dimensions();
     let mut bgra = rgba.into_raw();
-    for px in bgra.chunks_exact_mut(4) {
+    for px in bgra.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
     }
     // 圆角烤进位图：gpui 的 rounded+overflow_hidden 不裁剪 img 子元素（实测方角）。
@@ -1909,19 +1934,28 @@ impl Render for ControlPanel {
                 .truncate()
                 .child(artist),
         );
-        // 来源行：红色音符 + 来源名
+        // 来源行：优先播放器图标，无匹配时回退红色音符
+        let source_icon = crate::icons::player_icon_asset(source_name);
+        let source_badge = if source_icon.ends_with(".png") {
+            gpui::img(source_icon)
+                .w(px(12.0))
+                .h(px(12.0))
+                .rounded(px(3.0))
+                .into_any_element()
+        } else {
+            gpui::svg()
+                .path("note.svg")
+                .size(px(11.0))
+                .text_color(rgb(0xEC4141))
+                .into_any_element()
+        };
         info_col = info_col.child(
             gpui::div()
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap_1()
-                .child(
-                    gpui::svg()
-                        .path("note.svg")
-                        .size(px(11.0))
-                        .text_color(rgb(0xEC4141)),
-                )
+                .child(source_badge)
                 .child(
                     gpui::div()
                         .text_size(px(11.0))
@@ -1985,18 +2019,28 @@ impl Render for ControlPanel {
                         Some(img) => {
                             gpui::img(img.clone()).w(px(64.0)).h(px(64.0)).into_any_element()
                         }
-                        None => gpui::div()
-                            .size_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                gpui::svg()
-                                    .path("note.svg")
-                                    .size(px(22.0))
-                                    .text_color(rgba(0x9A9A9ACC)),
-                            )
-                            .into_any_element(),
+                        None => {
+                            if source_icon.ends_with(".png") {
+                                gpui::img(source_icon)
+                                    .w(px(64.0))
+                                    .h(px(64.0))
+                                    .rounded(px(8.0))
+                                    .into_any_element()
+                            } else {
+                                gpui::div()
+                                    .size_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        gpui::svg()
+                                            .path("note.svg")
+                                            .size(px(22.0))
+                                            .text_color(rgba(0x9A9A9ACC)),
+                                    )
+                                    .into_any_element()
+                            }
+                        }
                     }),
             )
             .child(info_col)
@@ -2005,6 +2049,7 @@ impl Render for ControlPanel {
         // Capture only this track's bounds; using the panel's width makes the
         // fill overrun the duration label and also gives wrong seek positions.
         let seek_bounds = std::rc::Rc::clone(&self.seek_bounds);
+        let seek_bounds_move = std::rc::Rc::clone(&self.seek_bounds);
         let sink = std::rc::Rc::clone(&self.seek_bounds);
         let track_bar = gpui::div()
             .id("seek-track")
@@ -2012,6 +2057,17 @@ impl Render for ControlPanel {
             .on_mouse_down(MouseButton::Left, move |ev: &gpui::MouseDownEvent, _, _| {
                 if !interactive { return; }
                 if let Some(bounds) = seek_bounds.get() {
+                    if let Some(target) = seek_position(
+                        f32::from(ev.position.x - bounds.origin.x),
+                        f32::from(bounds.size.width), duration,
+                    ) {
+                        SEEK_MS.store(target as i64, Ordering::SeqCst);
+                    }
+                }
+            })
+            .on_mouse_move(move |ev: &gpui::MouseMoveEvent, _, _| {
+                if !interactive || ev.pressed_button != Some(MouseButton::Left) { return; }
+                if let Some(bounds) = seek_bounds_move.get() {
                     if let Some(target) = seek_position(
                         f32::from(ev.position.x - bounds.origin.x),
                         f32::from(bounds.size.width), duration,
@@ -2029,7 +2085,7 @@ impl Render for ControlPanel {
                     let fill = Bounds::new(bar.origin, size(px(width * fraction), px(3.0)));
                     window.paint_quad(gpui::fill(bar, rgba(line_color)).corner_radii(px(1.5)));
                     window.paint_quad(gpui::fill(fill, rgb(fill_color)).corner_radii(px(1.5)));
-                    let diameter = width.min(9.0).max(0.0);
+                    let diameter = width.clamp(0.0, 9.0);
                     let x = (width * fraction - diameter / 2.0).clamp(0.0, (width - diameter).max(0.0));
                     let thumb = Bounds::new(
                         point(bounds.origin.x + px(x), bounds.origin.y + (bounds.size.height - px(diameter)) / 2.0),

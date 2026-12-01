@@ -124,11 +124,13 @@ pub fn show_balloon(title: &str, message: &str) -> bool {
             Shell_NotifyIconW, NIF_GUID, NIF_INFO, NIIF_INFO, NIM_MODIFY, NOTIFYICONDATAW,
             NOTIFYICONDATAW_0,
         };
-        let mut data = NOTIFYICONDATAW::default();
-        data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-        // GUID 指定图标身份；能找到 tray-icon 的隐藏窗口时把 hWnd 也填上，
-        // 找不到时保留空句柄（NIF_GUID 下 Shell 以 guidItem 为准）。
-        data.uFlags = NIF_INFO | NIF_GUID;
+        let mut data = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            // GUID 指定图标身份；能找到 tray-icon 的隐藏窗口时把 hWnd 也填上，
+            // 找不到时保留空句柄（NIF_GUID 下 Shell 以 guidItem 为准）。
+            uFlags: NIF_INFO | NIF_GUID,
+            ..Default::default()
+        };
         if let Some(hwnd) = tray_window_handle() {
             data.hWnd = hwnd;
         }
@@ -236,17 +238,17 @@ pub fn sync_checks() {
     ITEMS.with(|cell| {
         if let Some(items) = &*cell.borrow() {
             let floating = ui::FLOATING_MODE.load(Ordering::SeqCst);
-            let _ = items.mode_taskbar.set_checked(!floating);
-            let _ = items.mode_floating.set_checked(floating);
-            let _ = items
+            items.mode_taskbar.set_checked(!floating);
+            items.mode_floating.set_checked(floating);
+            items
                 .translation
                 .set_checked(ui::SHOW_TRANSLATION.load(Ordering::SeqCst));
-            let _ = items
+            items
                 .word_scan
                 .set_checked(ui::WORD_SCAN_ON.load(Ordering::SeqCst));
             let mode = ui::SPECTRUM_MODE.load(Ordering::SeqCst);
             for (i, item) in items.spectrum.iter().enumerate() {
-                let _ = item.set_checked(i as u8 == mode);
+                item.set_checked(i as u8 == mode);
             }
         }
     });
@@ -265,8 +267,8 @@ fn icon_rgba() -> Vec<u8> {
                 (y as f32 - r).max(0.0).max(y as f32 - (31.0 - r)),
             );
             let inside_corner = (cx * cx + cy * cy).sqrt() <= r;
-            let inside_rect = x >= 1 && x < 31 && y >= 1 && y < 31;
-            let inside = inside_rect && (inside_corner || (x >= 7 && x < 25) || (y >= 7 && y < 25));
+            let inside_rect = (1..31).contains(&x) && (1..31).contains(&y);
+            let inside = inside_rect && (inside_corner || (7..25).contains(&x) || (7..25).contains(&y));
             let px = img.get_pixel_mut(x, y);
             if inside {
                 // 深底圆角方块
@@ -446,8 +448,8 @@ mod tests {
     #[test]
     fn icon_has_visible_pixels() {
         let rgba = icon_rgba();
-        let opaque = rgba.chunks_exact(4).filter(|p| p[3] > 200).count();
-        let white = rgba.chunks_exact(4).filter(|p| p[3] > 200 && p[0] > 200).count();
+        let opaque = rgba.as_chunks::<4>().0.iter().filter(|p| p[3] > 200).count();
+        let white = rgba.as_chunks::<4>().0.iter().filter(|p| p[3] > 200 && p[0] > 200).count();
         println!("opaque px: {opaque}, white px: {white}");
         assert!(opaque > 500, "图标几乎全透明: {opaque}");
         assert!(white > 50, "白色歌词线缺失: {white}");

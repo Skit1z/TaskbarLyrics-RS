@@ -314,7 +314,8 @@ fn prepare_window(hwnd: HWND) -> (i32, i32, i32, i32) {
     use std::sync::Mutex;
     static CHROME_DONE: Mutex<Option<HashSet<isize>>> = Mutex::new(None);
     // (left, top, right, bottom)：非客户区在窗口矩形内占用的物理像素
-    static FRAME_COMP: Mutex<Option<HashMap<isize, (i32, i32, i32, i32)>>> = Mutex::new(None);
+    type FrameInsetsMap = HashMap<isize, (i32, i32, i32, i32)>;
+    static FRAME_COMP: Mutex<Option<FrameInsetsMap>> = Mutex::new(None);
 
     unsafe {
         let key = hwnd.0 as isize;
@@ -401,7 +402,7 @@ unsafe extern "system" fn nonactivating_proc(
     } else if message == WM_MOUSEACTIVATE {
         windows::Win32::Foundation::LRESULT(MA_NOACTIVATE as isize)
     } else {
-        if message == WM_NCDESTROY { unsafe { RemoveWindowSubclass(hwnd, Some(nonactivating_proc), id) }; }
+        if message == WM_NCDESTROY { let _ = unsafe { RemoveWindowSubclass(hwnd, Some(nonactivating_proc), id) }; }
         // Client-area double clicks must toggle again just like a second press.
         // GPUI currently handles only WM_LBUTTONDOWN for its MouseDown callback.
         unsafe { DefSubclassProc(hwnd, if message == WM_LBUTTONDBLCLK { WM_LBUTTONDOWN } else { message }, w, l) }

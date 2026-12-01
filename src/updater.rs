@@ -1,7 +1,7 @@
 //! 更新器：GitHub Releases 版本检查、SHA-256 校验、Zip 暂存与事务式安装/回滚。
 //!
 //! 公开入口：
-//! - `check_update` / `check_latest`：查询配置仓库的最新稳定版（默认 `ANYNC/TaskbarLyrics`，
+//! - `check_update` / `check_latest`：查询配置仓库的最新稳定版（默认 `Skit1z/TaskbarLyrics-RS`，
 //!   可用 `TASKBAR_LYRICS_UPDATE_REPO=owner/repo` 覆盖）。
 //! - `download_update`：把命中资产下载到临时更新目录并校验 SHA-256，写出 `.sha256` 伴随文件。
 //! - `install_update`：校验包 → 解压到 staging → 写 journal → 逐文件备份/替换 → 提交；
@@ -22,7 +22,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-const DEFAULT_REPOSITORY: &str = "ANYNC/TaskbarLyrics";
+const DEFAULT_REPOSITORY: &str = "Skit1z/TaskbarLyrics-RS";
 const REPOSITORY_ENV: &str = "TASKBAR_LYRICS_UPDATE_REPO";
 const CURRENT_VERSION_ENV: &str = "TASKBAR_LYRICS_CURRENT_VERSION";
 const DIGEST_ENV: &str = "TASKBAR_LYRICS_EXPECT_SHA256";
@@ -34,6 +34,44 @@ const MAX_EXPANDED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_FILES: usize = 10_000;
 const MAX_RELATIVE_LEN: usize = 240;
 const PHASES: [&str; 5] = ["Prepared", "BackedUp", "Installed", "Committed", "Recovered"];
+
+/// 设置页展示用的异步更新检查状态。
+#[derive(Debug, Clone)]
+pub enum UpdateUiState {
+    Idle,
+    Checking,
+    UpToDate(String),
+    Available(UpdateInfo),
+    Error(String),
+}
+
+static UPDATE_UI_STATE: std::sync::LazyLock<std::sync::Mutex<UpdateUiState>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(UpdateUiState::Idle));
+
+/// 读取最近一次界面更新检查的状态。
+pub fn latest_ui_state() -> UpdateUiState {
+    UPDATE_UI_STATE.lock().unwrap().clone()
+}
+
+/// 在后台线程发起一次 GitHub Releases 检查；若已在检查中则忽略重复请求。
+pub fn trigger_check_async() {
+    {
+        let mut state = UPDATE_UI_STATE.lock().unwrap();
+        if matches!(*state, UpdateUiState::Checking) {
+            return;
+        }
+        *state = UpdateUiState::Checking;
+    }
+    std::thread::spawn(|| {
+        let next = match check_latest() {
+            Ok(Some(info)) if info.has_update => UpdateUiState::Available(info),
+            Ok(Some(info)) => UpdateUiState::UpToDate(info.current_version),
+            Ok(None) => UpdateUiState::UpToDate(current_version()),
+            Err(err) => UpdateUiState::Error(err.to_string()),
+        };
+        *UPDATE_UI_STATE.lock().unwrap() = next;
+    });
+}
 
 /// 一次版本检查的结果。`check_update` 只在存在更新时返回 `Some`。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1013,8 +1051,8 @@ fn extract_package(package: &Path, version: &str, staging: &Path) -> Result<Vec<
     let prefixes = [
         format!("taskbar-lyrics-rs-{version}/"),
         format!("TaskbarLyrics-{version}/"),
-        format!("taskbar-lyrics-rs/"),
-        format!("TaskbarLyrics/"),
+        "taskbar-lyrics-rs/".to_string(),
+        "TaskbarLyrics/".to_string(),
     ];
     let file_entries: Vec<&EntryMeta> = meta.iter().filter(|e| !e.is_dir).collect();
     let prefix = prefixes.iter().find(|prefix| {

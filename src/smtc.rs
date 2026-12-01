@@ -585,12 +585,13 @@ pub fn strategy_for(source: &str, raw_ms: u64, age_ms: u64, duration: Option<u64
     if AppleMusicTimelinePositionStrategy::can_apply_source(source) {
         TimelineStrategy::AppleMusic(AppleMusicTimelinePositionStrategy::default())
     } else if CommonExtrapolatedTimelinePositionStrategy::can_apply_source(source) {
-        TimelineStrategy::Common(CommonExtrapolatedTimelinePositionStrategy::default())
+        TimelineStrategy::Common(CommonExtrapolatedTimelinePositionStrategy)
     } else {
         TimelineStrategy::default()
     }
 }
 
+#[derive(Default)]
 struct RegistryState {
     strategy: TimelineStrategy,
     last_identity: String,
@@ -599,17 +600,6 @@ struct RegistryState {
     was_playing: bool,
 }
 
-impl Default for RegistryState {
-    fn default() -> Self {
-        Self {
-            strategy: TimelineStrategy::default(),
-            last_identity: String::new(),
-            last_position: None,
-            last_age_ms: 0,
-            was_playing: false,
-        }
-    }
-}
 
 /// 有状态选择器：跨轮询保持同一策略实例（Apple 的速率校正依赖历史样本）。
 #[derive(Default)]

@@ -380,7 +380,7 @@ fn find_ascii_ignore_case(haystack: &[u8], needle: &[u8]) -> Option<usize> {
             window
                 .iter()
                 .zip(needle)
-                .all(|(&left, &right)| left.to_ascii_uppercase() == right.to_ascii_uppercase())
+                .all(|(&left, &right)| left.eq_ignore_ascii_case(&right))
         })
 }
 

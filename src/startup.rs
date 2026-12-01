@@ -83,11 +83,11 @@ pub fn registered_value() -> Option<String> {
         )
     };
     let _ = unsafe { RegCloseKey(hkey) };
-    if res != ERROR_SUCCESS || value_type != REG_SZ || size as usize > buf.len() || size % 2 != 0 {
+    if res != ERROR_SUCCESS || value_type != REG_SZ || size as usize > buf.len() || !size.is_multiple_of(2) {
         return None;
     }
     let words: Vec<u16> = buf[..size as usize]
-        .chunks_exact(2)
+        .as_chunks::<2>().0.iter()
         .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
         .collect();
     let text = OsString::from_wide(&words).to_string_lossy().trim_end_matches('\0').to_string();

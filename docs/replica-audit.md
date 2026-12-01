@@ -1,24 +1,28 @@
-# GPUI 复刻核对（2026-11-30）
+# GPUI 复刻核对（2026-12-01 更新）
 
-结论：尚未达到功能与视觉的一比一复刻。当前是已有完整播放主链路和部分系统功能的原生重写版；“页面存在”和“设置项可用”不等于行为、视觉、边界条件均与原版一致。不用没有验收基准的百分比表示完成度。
+结论：任务栏嵌入主链路与核心系统功能已基本完成原生重写并通过 147 项单元测试验收；浮窗模式当前仍显式标记为暂不可用（见 README）。以下核对基于本地 `TaskbarLyrics` 原项目与本项目最新源码，仅反映代码实现与自动化测试状态，实机视觉与全播放器回归仍以现场验收为准。
 
-核对基于本地 `TaskbarLyrics` 原项目与本项目当前源码；原项目的文档也可能落后，以对应 C#/XAML/JS/CSS 的实现为准。下面“已有”仅指代码实现，不能替代所有播放器、显示器和动画的实机验收。
-
-| 范围 | 当前 GPUI 版 | 仍需对齐原版的内容 | 主要依据 |
+| 范围 | 当前 GPUI 版（2026-12-01） | 仍需对齐原版的内容 | 主要依据 |
 | --- | --- | --- | --- |
-| 播放器识别与播放控制 | 已有 SMTC、来源排序、外推、上一首/暂停/下一首/点击定位 | 每播放器启用禁用、完整来源管理、不同播放器时间轴策略、可用性状态 | `src/smtc.rs`；原版 `SmtcMusicSessionProvider.cs`、时间轴策略 |
-| 在线歌词 | 网易云 ID 精确取词、搜索兜底、手工匹配记忆 | QQ/酷狗/LRCLIB、多源并发、80/90 分录用规则、超时与取消 | `src/netease.rs`；原版 `LyricProviderRegistry`、`LyricMatchingPolicy` |
-| 本地歌词与封面 | 单目录 `.lrc` 文件名匹配、SMTC 封面 | QRC/KRC、内嵌歌词、递归媒体索引、本地内嵌/旁置封面、播放器图标回退 | `src/netease.rs::local_lyrics`、`src/ui.rs::read_cover_bytes`、`decode_cover` |
-| 缓存与匹配 | 32 条内存缓存、JSON 匹配记忆 | 磁盘缓存、丰富的歌曲身份、一次性使用与长期记忆分离、来源/纯音乐映射 | `src/netease.rs`、`src/config.rs`；原版缓存、映射服务 |
-| 歌词时间校准 | 一个持久化 `offset_ms` | 当前字段是全局偏移，并非按歌曲保存；缺播放器偏移、歌曲+来源偏移库、查询筛选分页 | `src/config.rs::Config`、`src/settings.rs::offset_page`；原版 `TrackLyricOffsetStore` |
-| 歌词呈现 | 连续扫描、长句跟随、前后行过渡、翻译/下一行 | 搜索场景最短展示及队列、快速帧排队、单行模式垂直居中、动态高度、扫描羽化和边缘渐隐 | `src/lyric_view.rs`；原版 `Web/Lyrics/presentation.js`、`app.js`、`style.css` |
-| 字体与颜色 | 已内置原版思源黑体 Regular/Bold；歌词按当前原版配置使用 Bold；已唱红色、未唱灰色，文字分区绘制并对齐物理像素基线 | 字体/字重选择、自定义颜色、独立界面主题、文字阴影 | `src/lyric_view.rs::FONT`、`src/ui.rs::palette`；原版字体资产与外观设置 |
-| 封面与控制面板 | 360×124 面板、主题色、原版背景模糊与染色、封面点击、控制按钮、单行截断、进度条及过渡 | 来源图标、悬停提示、键盘/拖动进度、面板自动收起及触发区域设置仍不齐 | `src/main.rs` 的面板尺寸、`src/ui.rs::ControlPanel`；原版 `LyricsControlPanelWindow.xaml`、`.xaml.cs` |
-| 窗口与任务栏 | 主屏任务栏 WS_CHILD 嵌入、系统右键菜单转交、可拖动浮窗、位置保存、任务栏可见性门控 | 多显示器、边缘任务栏、百分比锚点、应用按钮避让、浮窗锁定/穿透、按内容动态高度及全部 DPI 组合 | `src/overlay.rs`、`src/ui.rs::Placement`；原版窗口定位及浮窗控制器 |
-| 频谱 | WASAPI loopback、FFT、四档显示策略、调试窗口 | 原版完整参数与预设、自适应柱数、暂停回落、歌词/检索/频谱转场；当前绘制在歌词背景上，不是完整的场景替换 | `src/spectrum.rs`、`src/ui.rs`；原版 `SystemAudioSpectrumService`、`SpectrumTuningSettings` |
-| 设置、托盘、诊断 | 所有导航页已有内容、常用开关、基础诊断、JSON 保存 | 仍有静态播放器说明；缺完整字段、控件反馈、主题、数值输入、交互状态和可访问性；原生托盘菜单也不是原版自绘菜单 | `src/settings.rs`、`src/tray.rs`、`src/monitor.rs` |
-| 生命周期与分发 | 托盘、固定快捷键、开机启动 | 单实例及第二实例激活、更新检查/下载校验/回滚、正式打包安装器、日志轮转、原版数据迁移 | `src/main.rs`、`src/startup.rs`；原版 `SingleInstanceService`、更新器、日志服务 |
-| 内存目标 | 单个原生 UI 进程，无 WebView2 | 尚无同场景 release 版稳定工作集、私有提交、显存、长时间切歌数据；不能宣称已验收 `<120 MB` | `Cargo.toml`；需要独立性能验收 |
+| 播放器识别与播放控制 | SMTC 会话识别、来源排序、Apple Music/通用外推时间轴策略、上一首/暂停/下一首/点击及拖拽定位、多播放器名称与图标映射 | WASAPI 进程/AppsFolder AUMID 深度解析 | `src/smtc.rs`、`src/icons.rs` |
+| 在线歌词 | 网易云 / QQ 音乐 / 酷狗 / LRCLIB 四源并发取词、80/95 分录用策略、搜索变体与超时取消、手工匹配记忆 | 原版 SQLite 映射库（当前使用 JSON 配置） | `src/online_sources.rs`、`src/lyric_resolution.rs`、`src/netease.rs` |
+| 本地歌词与封面 | 递归扫描 `.lrc`/`.qrc`/`.krc`、ID3/FLAC/MP4 内嵌歌词、SMTC 封面 + 本地旁置封面 + 无封面时播放器图标回退 | 本地音频内嵌封面（ID3 `APIC`/FLAC Picture） | `src/local_lyrics.rs`、`src/ui.rs`、`src/icons.rs` |
+| 缓存与匹配 | 内存缓存 + `lyric_cache` 磁盘缓存（TTL 过期、LRU 淘汰、parser/version 校验、自动清理）、JSON 匹配记忆 | 原版 SQLite 持久化 | `src/lyric_cache.rs`、`src/netease.rs`、`src/config.rs` |
+| 歌词时间校准 | 全局偏移、按播放器偏移、按单曲偏移管理页（搜索/排序/编辑） | 与原版 SQLite 偏移表结构保持扁平 JSON 替代 | `src/config.rs`、`src/settings_pages/general.rs` |
+| 歌词呈现 | 逐词卡拉 OK 羽化扫描、边缘渐隐、单/双行、翻译/下一行、文字阴影、物理像素基线对齐、多字体与字重选择、自定义色板与深浅主题 | 搜索态最短展示时长与帧队列 | `src/lyric_view.rs`、`src/fonts.rs`、`src/motion.rs` |
+| 封面与控制面板 | 360×124 面板、WinRT 高斯模糊材质与 250ms 回退、封面 440ms 交叉淡入、悬停遮罩、来源图标、点击及按住拖拽进度定位 | 键盘精细定位与完整触发区域/自动收起细分选项 | `src/ui.rs`、`src/material.rs` |
+| 窗口与任务栏 | 多显示器任务栏 `WS_CHILD` 嵌入、四边任务栏检测、应用按钮区避让、全屏隐藏、系统右键菜单转交、防抢焦点 | 浮窗模式（暂标记不可用，待后续专项修复） | `src/overlay.rs`、`src/floating_lock.rs` |
+| 频谱 | WASAPI loopback、原地 FFT、四档显示策略、空闲采集门控、完整参数调优页与调试窗口 | 歌词/搜索/频谱独立场景替换过渡（当前叠加于背景层） | `src/spectrum.rs`、`src/settings_pages/spectrum.rs` |
+| 设置、托盘、诊断 | 15 页完整响应式深/浅色设置界面、GIF 演示、实时诊断窗口、原生托盘菜单 | 原生 Win32 托盘菜单（非原版自绘 WPF 菜单）、UIA 无障碍 | `src/settings.rs`、`src/settings_pages/*.rs`、`src/tray.rs`、`src/monitor.rs` |
+| 生命周期与分发 | 命名管道单实例、全局自定义快捷键、开机启动、按日日志轮转、原版配置迁移、设置页/CLI GitHub Releases 更新检查与 SHA-256 事务安装/回滚、Inno Setup 简体中文安装器与 CI 发布流水线 | 后台定时自动检查更新调度器 | `src/single_instance.rs`、`src/hotkeys.rs`、`src/updater.rs`、`installer/` |
+| 内存与性能 | 单进程原生 GPUI，无 WebView2；空闲采集/渲染/显存回收已落地 | 持续关注不同 GPU 与多屏 DPI 下的长期运行稳定性 | `src/performance.rs`、`docs/performance-optimization-*.md` |
+
+## 2026-12-01 验收与对齐更新
+
+- **磁盘缓存接线**：`src/netease.rs` 已切换至 `src/lyric_cache.rs`，具备 7 天 TTL、512 条 / 64 MB LRU 淘汰、parser/version 校验与定期自动清理。
+- **更新器接线**：`src/updater.rs` 默认仓库对齐为 `Skit1z/TaskbarLyrics-RS`，并在设置“关于”页接入异步「检查更新」与实时状态展示。
+- **封面与面板体验**：无曲目封面时任务栏与控制面板均回退为对应播放器图标；控制面板来源行显示播放器图标，进度条支持左键按住拖拽定位。
+- **代码质量与清理**：清理 5 个已合并的旧 git worktree（释放约 3.39 GB），修复一批 `cargo clippy` 告警；`cargo test` 147 项全部通过。
 
 ## 本轮落地
 

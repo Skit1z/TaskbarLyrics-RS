@@ -145,10 +145,10 @@ fn run_capture_session() -> anyhow::Result<()> {
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
         let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
-        let active_device_id = device.GetId().ok().and_then(|id| {
+        let active_device_id = device.GetId().ok().map(|id| {
             let text = id.to_string().unwrap_or_default();
             windows::Win32::System::Com::CoTaskMemFree(Some(id.0 as *const std::ffi::c_void));
-            Some(text)
+            text
         });
         let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
 

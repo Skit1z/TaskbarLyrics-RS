@@ -44,7 +44,7 @@ impl Lyrics {
         let mut content = self
             .lines
             .iter()
-            .map(|line| plain(line))
+            .map(plain)
             .filter(|text| !text.is_empty() && !is_informational_line(text));
         content.next().is_some_and(|text| text.contains("纯音乐")) && content.next().is_none()
     }
@@ -263,9 +263,9 @@ fn parse_enhanced_words(content: &str, offset_ms: i64) -> Option<Vec<Word>> {
             continue;
         }
         let start_ms = shift_ms(*ms, offset_ms);
-        let end_ms = match boundaries.get(index + 1) {
-            Some(boundary) => shift_ms(boundary.2, offset_ms),
-            None => return None,
+        let end_ms = {
+            let boundary = boundaries.get(index + 1)?;
+            shift_ms(boundary.2, offset_ms)
         };
         if end_ms <= start_ms {
             return None;

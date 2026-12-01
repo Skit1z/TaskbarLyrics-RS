@@ -710,7 +710,7 @@ impl LrclibRecord {
         self.synced_lyrics
             .as_deref()
             .filter(|s| !s.trim().is_empty())
-            .or_else(|| self.plain_lyrics.as_deref())
+            .or(self.plain_lyrics.as_deref())
             .unwrap_or_default()
             .to_string()
     }
