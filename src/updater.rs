@@ -73,6 +73,54 @@ pub fn trigger_check_async() {
     });
 }
 
+/// 启动后台定时自动检查更新调度器（延迟 `initial_delay_secs` 秒后首次检查，之后每 `interval_secs` 秒检查一次）。
+/// 发现新版本时更新共享状态并发送一次托盘气泡通知；设置环境变量 `TASKBAR_LYRICS_DISABLE_AUTO_UPDATE=1` 可关闭。
+pub fn start_auto_check_scheduler(initial_delay_secs: u64, interval_secs: u64) {
+    if std::env::var("TASKBAR_LYRICS_DISABLE_AUTO_UPDATE")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        return;
+    }
+    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    std::thread::Builder::new()
+        .name("update-scheduler".into())
+        .spawn(move || {
+            let mut last_notified_tag = String::new();
+            std::thread::sleep(Duration::from_secs(initial_delay_secs));
+            loop {
+                match check_latest() {
+                    Ok(Some(info)) if info.has_update => {
+                        let tag = info.tag.clone();
+                        *UPDATE_UI_STATE.lock().unwrap() = UpdateUiState::Available(info);
+                        if last_notified_tag != tag {
+                            last_notified_tag = tag.clone();
+                            crate::tray::notify_info(
+                                "发现新版本",
+                                &format!("TaskbarLyrics RS {tag} 已发布，可在设置「关于」页查看更新。"),
+                            );
+                        }
+                    }
+                    Ok(Some(info)) => {
+                        *UPDATE_UI_STATE.lock().unwrap() =
+                            UpdateUiState::UpToDate(info.current_version);
+                    }
+                    Ok(None) => {
+                        *UPDATE_UI_STATE.lock().unwrap() =
+                            UpdateUiState::UpToDate(current_version());
+                    }
+                    Err(err) => {
+                        crate::log_warn!("auto update check failed: {err}");
+                    }
+                }
+                std::thread::sleep(Duration::from_secs(interval_secs.max(3600)));
+            }
+        })
+        .ok();
+}
+
 /// 一次版本检查的结果。`check_update` 只在存在更新时返回 `Some`。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateInfo {

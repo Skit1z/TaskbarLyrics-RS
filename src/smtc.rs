@@ -164,6 +164,60 @@ pub fn player_display_name(app_id: &str) -> String {
     if name.is_empty() { id.to_string() } else { name.chars().take(80).collect() }
 }
 
+/// 进程/AppsFolder AUMID 友好展示名解析：
+/// - 常见内置播放器返回中文/标准名称
+/// - UWP/AppsFolder AUMID（如 `49752B00.LXMusic_xyz!App`、`Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic`）
+///   自动提取可读应用名，去掉 `_publisherId` 与通用 `!App` 尾缀
+/// - 桌面进程（如 `MusicBee.exe`）去掉路径与 `.exe` 后缀
+pub fn friendly_player_name(app_id: &str) -> String {
+    let id = app_id.trim();
+    if id.is_empty() {
+        return "系统媒体".to_string();
+    }
+    let lower = id.to_ascii_lowercase();
+    if lower.contains("cloudmusic") || lower.contains("netease") {
+        return "网易云音乐".to_string();
+    } else if lower.contains("qqmusic") {
+        return "QQ 音乐".to_string();
+    } else if lower.contains("kugou") {
+        return "酷狗音乐".to_string();
+    } else if lower.contains("spotify") {
+        return "Spotify".to_string();
+    } else if lower.contains("apple") {
+        return "Apple Music".to_string();
+    } else if lower.contains("soda") {
+        return "汽水音乐".to_string();
+    } else if lower.contains("foobar") {
+        return "foobar2000".to_string();
+    } else if lower.contains("edge") || lower.contains("chrome") || lower.contains("firefox") || lower.contains("browser") {
+        return "浏览器".to_string();
+    } else if lower.contains("zunemusic") {
+        return "Windows 媒体播放器".to_string();
+    }
+
+    let raw = if let Some((pkg, tail)) = id.rsplit_once('!') {
+        let tail_lower = tail.trim().to_ascii_lowercase();
+        if tail_lower.is_empty() || tail_lower == "app" || tail_lower == "application" || tail_lower == "player" {
+            let family = pkg.split('_').next().unwrap_or(pkg);
+            family.rsplit_once('.').map(|(_, rhs)| rhs).unwrap_or(family)
+        } else {
+            tail.rsplit_once('.').map(|(_, rhs)| rhs).unwrap_or(tail)
+        }
+    } else {
+        id
+    };
+    let name = Path::new(raw)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(raw)
+        .trim();
+    if name.is_empty() {
+        "系统媒体".to_string()
+    } else {
+        name.chars().take(80).collect()
+    }
+}
+
 /// 选择会话用的最小输入（纯数据，便于单测与 ui 侧复用）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionCandidate {

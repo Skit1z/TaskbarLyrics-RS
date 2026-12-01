@@ -90,27 +90,8 @@ fn system_uses_light_theme() -> bool {
     ok.is_ok() && value == 1
 }
 
-fn source_display_name(source: &str) -> &'static str {
-    let s = source.to_ascii_lowercase();
-    if s.contains("cloudmusic") || s.contains("netease") {
-        "网易云音乐"
-    } else if s.contains("qqmusic") {
-        "QQ 音乐"
-    } else if s.contains("kugou") {
-        "酷狗音乐"
-    } else if s.contains("spotify") {
-        "Spotify"
-    } else if s.contains("apple") {
-        "Apple Music"
-    } else if s.contains("soda") {
-        "汽水音乐"
-    } else if s.contains("foobar") {
-        "foobar2000"
-    } else if s.contains("edge") || s.contains("chrome") || s.contains("firefox") || s.contains("browser") {
-        "浏览器"
-    } else {
-        "系统媒体"
-    }
+fn source_display_name(source: &str) -> String {
+    crate::smtc::friendly_player_name(source)
 }
 
 struct FetchRequest {
@@ -137,8 +118,9 @@ pub struct PanelShared {
     pub cover: Option<Arc<gpui::RenderImage>>,
     pub position_ms: u64,
     pub duration_ms: Option<u64>,
-    pub source_name: &'static str,
+    pub source_name: String,
     pub light_ui: bool,
+    pub hovered: bool,
 }
 
 pub struct LyricOverlay {
@@ -152,6 +134,7 @@ pub struct LyricOverlay {
     cover_key: String,
     cover_spec: Option<CoverSpec>,
     fetching: bool,
+    fetching_since: Option<Instant>,
     pure_music: bool,
     pending_cover: Option<(IRandomAccessStreamReference, String)>,
     /// SMTC 无封面时的本地旁置封面回退队列。
@@ -171,6 +154,8 @@ pub struct LyricOverlay {
     /// 任务栏/显示器变化代数；变化时强制重新定位。
     taskbar_gen: u64,
     cover_hovered: bool,
+    lyrics_hovered: bool,
+    hover_leave_since: Option<Instant>,
     floating_expanded: bool,
     floating_seek_bounds: std::rc::Rc<std::cell::Cell<Option<Bounds<gpui::Pixels>>>>,
     cover_pressed: bool,
@@ -342,6 +327,7 @@ impl LyricOverlay {
             cover_key: String::new(),
             cover_spec: None,
             fetching: false,
+            fetching_since: None,
             pure_music: false,
             pending_cover: None,
             pending_local_cover: None,
@@ -358,6 +344,8 @@ impl LyricOverlay {
             config_revision: config::revision(),
             taskbar_gen: overlay::taskbar_generation(),
             cover_hovered: false,
+            lyrics_hovered: false,
+            hover_leave_since: None,
             floating_expanded: false,
             floating_seek_bounds: Default::default(),
             cover_pressed: false,
@@ -542,7 +530,12 @@ impl LyricOverlay {
                     Some(TickAction::FetchLocalCover(path, key)) => {
                         let Ok(Some(spec)) = this.update(cx, |state, _| state.cover_spec) else { continue; };
                         let img = cx.background_executor().spawn(async move {
-                            std::fs::read(path).ok().and_then(|bytes| decode_cover(&bytes, spec))
+                            let bytes = if crate::local_lyrics::is_audio_file(&path) {
+                                crate::local_lyrics::read_audio_embedded_cover(&path)
+                            } else {
+                                std::fs::read(&path).ok()
+                            };
+                            bytes.and_then(|bytes| decode_cover(&bytes, spec))
                         }).await;
                         let _ = this.update(cx, |state, cx| {
                             if state.lyrics_key != key || state.cover_spec != Some(spec) { return; }
@@ -610,6 +603,21 @@ impl LyricOverlay {
         let outside_click = overlay::outside_click(crate::PANEL_TITLE, crate::OVERLAY_TITLE);
         if self.panel_open && outside_click {
             self.close_panel(cx);
+        }
+        // 悬停触发模式下，光标离开封面、歌词与控制面板超过 450ms 后自动收起
+        if self.panel_open && config::peek(|c| c.control_panel_trigger_method == "Hover") {
+            let panel_hovered = self.panel_state.lock().map(|s| s.hovered).unwrap_or(false);
+            if !self.cover_hovered && !self.lyrics_hovered && !panel_hovered {
+                let since = *self.hover_leave_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= Duration::from_millis(450) {
+                    self.hover_leave_since = None;
+                    self.close_panel(cx);
+                }
+            } else {
+                self.hover_leave_since = None;
+            }
+        } else {
+            self.hover_leave_since = None;
         }
 
         // 任务栏/显示器变化：失效位置缓存，下一行强制重新定位。
@@ -853,6 +861,7 @@ impl LyricOverlay {
                     self.cover_spec = None;
                     self.lyrics_key = key.clone();
                     self.fetching = true;
+                    self.fetching_since = Some(Instant::now());
                     self.sync_cover_demand();
                     let track = self.track.as_ref().expect("just set").clone();
                     // 按曲偏移优先于全局值（原版 TrackLyricOffsetStore 语义）。
@@ -923,15 +932,36 @@ impl LyricOverlay {
     }
 
     fn set_lyrics(&mut self, key: &str, lyrics: Option<Arc<Lyrics>>, cx: &mut Context<Self>) {
-        if self.lyrics_key == key && self.fetching {
-            self.pure_music = lyrics
-                .as_ref()
-                .map(|l| l.is_pure_music())
-                .unwrap_or(false);
-            self.lyrics = lyrics;
-            self.fetching = false;
-            self.notify_visible(cx);
+        if self.lyrics_key != key || !self.fetching {
+            return;
         }
+        // 搜索中状态最短展示 320ms，避免网络极快时“正在检索歌词…”一闪而过
+        const MIN_SEARCHING_MS: u64 = 320;
+        if let Some(started) = self.fetching_since {
+            let elapsed = started.elapsed();
+            let min = Duration::from_millis(MIN_SEARCHING_MS);
+            if elapsed < min {
+                let wait = min - elapsed;
+                let key = key.to_string();
+                self.fetching_since = None;
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(wait).await;
+                    let _ = this.update(cx, |state, cx| {
+                        state.set_lyrics(&key, lyrics, cx);
+                    });
+                })
+                .detach();
+                return;
+            }
+        }
+        self.pure_music = lyrics
+            .as_ref()
+            .map(|l| l.is_pure_music())
+            .unwrap_or(false);
+        self.lyrics = lyrics;
+        self.fetching = false;
+        self.fetching_since = None;
+        self.notify_visible(cx);
     }
 
     fn release_retired_covers(&mut self, window: &mut Window) {
@@ -975,7 +1005,9 @@ impl LyricOverlay {
         self.pending_cover = track.thumb.clone().map(|thumb| (thumb, key.clone()));
         if self.pending_cover.is_none() {
             self.pending_local_cover = smtc::local_cover_candidates(&track.title, &track.artist, None)
-                .into_iter().next().map(|path| (path, key));
+                .into_iter().next()
+                .or_else(|| crate::local_lyrics::find_local_audio_for_cover(&track.title, &track.artist))
+                .map(|path| (path, key));
         }
     }
 
@@ -1421,6 +1453,7 @@ impl Render for LyricOverlay {
         if !floating && config::peek(|c| c.control_panel_trigger_lyrics) {
             lyrics_col = lyrics_col
                 .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                    this.lyrics_hovered = *hovered;
                     if *hovered && config::peek(|c| c.control_panel_trigger_method == "Hover") && !this.panel_open { this.toggle_panel(cx); }
                 }))
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -1659,6 +1692,24 @@ pub struct ControlPanel {
     presented_frames: u32,
     /// 进度条点击跳转的 bounds（canvas prepaint 捕获，手册 3.4）
     seek_bounds: std::rc::Rc<std::cell::Cell<Option<Bounds<gpui::Pixels>>>>,
+    focus_handle: gpui::FocusHandle,
+}
+
+struct TextTooltip(String);
+
+impl gpui::Render for TextTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        gpui::div()
+            .px_2()
+            .py_1()
+            .rounded(px(6.0))
+            .bg(rgba(0x1E1F22EE))
+            .border_1()
+            .border_color(rgba(0xFFFFFF22))
+            .text_size(px(11.5))
+            .text_color(rgb(0xF6F7F8))
+            .child(self.0.clone())
+    }
 }
 
 impl ControlPanel {
@@ -1666,8 +1717,9 @@ impl ControlPanel {
         let mut panel = Self::new(Arc::new(Mutex::new(PanelShared {
             title: "Dance The Night (From Barbie The Album)".into(),
             artist: "Dua Lipa".into(), playing: true, cover: None,
-            position_ms: 168_000, duration_ms: Some(175_000), source_name: "网易云音乐",
+            position_ms: 168_000, duration_ms: Some(175_000), source_name: "网易云音乐".into(),
             light_ui: system_uses_light_theme(),
+            hovered: false,
         })), cx);
         panel.set_open(true, cx);
         panel
@@ -1720,6 +1772,7 @@ impl ControlPanel {
             material: crate::material::Material::new(system_uses_light_theme(), false, 1.0)
                 .map_err(|error| eprintln!("panel material: {error}")).ok(),
             seek_bounds: std::rc::Rc::new(std::cell::Cell::new(None)),
+            focus_handle: cx.focus_handle(),
         }
     }
 
@@ -1836,7 +1889,7 @@ impl Render for ControlPanel {
         if !self.open_requested && !self.fade.active(now) {
             self.hide_immediately();
             if let Some(old) = self.displayed_cover.take() { let _ = window.drop_image(old); }
-            return gpui::div();
+            return gpui::div().into_any_element();
         }
         if self.open_requested { self.last_paint.get_or_insert(now); }
         let (title, artist, playing, cover, pos_ms, dur_ms, source_name, light) = {
@@ -1848,7 +1901,7 @@ impl Render for ControlPanel {
                 s.cover.clone(),
                 s.position_ms,
                 s.duration_ms,
-                s.source_name,
+                s.source_name.clone(),
                 s.light_ui,
             )
         };
@@ -1907,6 +1960,29 @@ impl Render for ControlPanel {
             if opacity >= 0.99 && self.open_requested { self.full_paint.get_or_insert(Instant::now()); }
         }
         let panel = gpui::div()
+            .id("control-panel-root")
+            .track_focus(&self.focus_handle)
+            .on_hover(cx.listener(|this, hovered: &bool, _, _| {
+                if let Ok(mut s) = this.state.lock() {
+                    s.hovered = *hovered;
+                }
+            }))
+            .on_key_down(cx.listener(move |this, ev: &gpui::KeyDownEvent, _, cx| {
+                if !this.open_requested { return; }
+                match ev.keystroke.key.as_str() {
+                    "escape" => this.set_open(false, cx),
+                    "space" => MEDIA_CMD.store(1, Ordering::SeqCst),
+                    "left" => {
+                        let target = pos_ms.saturating_sub(5000);
+                        SEEK_MS.store(target as i64, Ordering::SeqCst);
+                    }
+                    "right" => {
+                        let target = if duration > 0 { (pos_ms + 5000).min(duration) } else { pos_ms + 5000 };
+                        SEEK_MS.store(target as i64, Ordering::SeqCst);
+                    }
+                    _ => {}
+                }
+            }))
             .opacity(opacity)
             .relative()
             .overflow_hidden()
@@ -1933,8 +2009,11 @@ impl Render for ControlPanel {
             .flex_1()
             .min_w_0()
             .h(px(64.0));
+        let title_tip = title.clone();
+        let artist_tip = artist.clone();
         info_col = info_col.child(
             gpui::div()
+                .id("panel-track-title")
                 .text_size(px(14.0))
                 .line_height(px(18.0))
                 .h(px(18.0))
@@ -1942,20 +2021,29 @@ impl Render for ControlPanel {
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(rgb(text))
                 .truncate()
+                .tooltip(move |_, cx| {
+                    let t = title_tip.clone();
+                    cx.new(move |_| TextTooltip(t)).into()
+                })
                 .child(title),
         );
         info_col = info_col.child(
             gpui::div()
+                .id("panel-track-artist")
                 .text_size(px(11.5))
                 .line_height(px(15.0))
                 .h(px(15.0))
                 .flex_none()
                 .text_color(rgb(subtle))
                 .truncate()
+                .tooltip(move |_, cx| {
+                    let a = artist_tip.clone();
+                    cx.new(move |_| TextTooltip(a)).into()
+                })
                 .child(artist),
         );
         // 来源行：优先播放器图标，无匹配时回退红色音符
-        let source_icon = crate::icons::player_icon_asset(source_name);
+        let source_icon = crate::icons::player_icon_asset(&source_name);
         let source_badge = if source_icon.ends_with(".png") {
             gpui::img(source_icon)
                 .w(px(12.0))
@@ -2121,7 +2209,7 @@ impl Render for ControlPanel {
                 .text_size(px(11.0)).text_color(rgb(subtle))
                 .child(fmt_time(pos_ms)).child(fmt_time(duration)));
 
-        panel.child(top_row).child(bottom_row)
+        panel.child(top_row).child(bottom_row).into_any_element()
     }
 }
 

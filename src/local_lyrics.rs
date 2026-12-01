@@ -461,6 +461,166 @@ pub fn extract_mp4_lyrics(bytes: &[u8]) -> Option<String> {
     None
 }
 
+// ===== 本地音频内嵌封面提取（ID3v2 APIC / FLAC PICTURE / MP4 covr） =====
+
+/// 限制单次音频元数据头读取上限为 2 MiB，避免把整首无损音频读进内存。
+const MAX_COVER_HEADER_BYTES: usize = 2 * 1024 * 1024;
+
+/// 从音频文件头部字节中提取内嵌封面（支持 ID3v2 APIC、FLAC PICTURE、MP4 covr）。
+pub fn extract_embedded_cover(bytes: &[u8]) -> Option<Vec<u8>> {
+    extract_id3_cover(bytes)
+        .or_else(|| extract_flac_cover(bytes))
+        .or_else(|| extract_mp4_cover(bytes))
+}
+
+/// 从磁盘音频文件读取内嵌封面（最多读取前 2 MiB）。
+pub fn read_audio_embedded_cover(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.by_ref()
+        .take(MAX_COVER_HEADER_BYTES as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    extract_embedded_cover(&buf)
+}
+
+/// 判断路径是否为支持的音频文件扩展名。
+pub fn is_audio_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| AUDIO_EXTENSIONS.iter().any(|a| a.eq_ignore_ascii_case(ext)))
+}
+
+/// 在本地歌词/音乐目录中查找与当前曲目匹配的音频文件，用于提取内嵌封面。
+pub fn find_local_audio_for_cover(title: &str, artist: &str) -> Option<PathBuf> {
+    let files = scan_local_lyrics();
+    let audio_only: Vec<LocalLyricFile> = files
+        .into_iter()
+        .filter(|f| is_audio_file(&f.path))
+        .collect();
+    find_best_match(&audio_only, title, artist).map(|f| f.path.clone())
+}
+
+/// ID3v2 `APIC` 帧解析：跳过编码、MIME、图片类型、描述终止符，返回原始图片字节。
+pub fn extract_id3_cover(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() < 10 || &bytes[0..3] != b"ID3" {
+        return None;
+    }
+    let major = bytes[3];
+    if major != 3 && major != 4 {
+        return None;
+    }
+    let tag_size = id3_synchsafe(&bytes[6..10]);
+    let tag_end = (10 + tag_size).min(bytes.len());
+    let mut offset = 10usize;
+    while offset + 10 <= tag_end {
+        let id = &bytes[offset..offset + 4];
+        if id == [0, 0, 0, 0] {
+            break;
+        }
+        let size = if major == 4 {
+            id3_synchsafe(&bytes[offset + 4..offset + 8])
+        } else {
+            u32::from_be_bytes([
+                bytes[offset + 4],
+                bytes[offset + 5],
+                bytes[offset + 6],
+                bytes[offset + 7],
+            ]) as usize
+        };
+        if size == 0 || offset + 10 + size > tag_end {
+            break;
+        }
+        let body = &bytes[offset + 10..offset + 10 + size];
+        if id == b"APIC" && body.len() > 4 {
+            let encoding = body[0];
+            let mime_end = body[1..].iter().position(|&b| b == 0)?;
+            let after_mime = 1 + mime_end + 1;
+            if after_mime >= body.len() {
+                return None;
+            }
+            // body[after_mime] is picture type (1 byte)
+            let desc_start = after_mime + 1;
+            if desc_start >= body.len() {
+                return None;
+            }
+            let desc_end = id3_terminator(&body[desc_start..], encoding)?;
+            let img_start = desc_start + desc_end + if encoding == 1 || encoding == 2 { 2 } else { 1 };
+            if img_start < body.len() {
+                return Some(body[img_start..].to_vec());
+            }
+        }
+        offset += 10 + size;
+    }
+    None
+}
+
+/// FLAC `PICTURE` 元数据块（block type 6）解析。
+pub fn extract_flac_cover(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() < 4 || &bytes[0..4] != b"fLaC" {
+        return None;
+    }
+    let mut offset = 4usize;
+    while offset + 4 <= bytes.len() {
+        let header = bytes[offset];
+        let is_last = (header & 0x80) != 0;
+        let block_type = header & 0x7F;
+        let len = ((bytes[offset + 1] as usize) << 16)
+            | ((bytes[offset + 2] as usize) << 8)
+            | (bytes[offset + 3] as usize);
+        offset += 4;
+        if offset + len > bytes.len() {
+            break;
+        }
+        if block_type == 6 && len >= 32 {
+            let b = &bytes[offset..offset + len];
+            let mut p = 4usize; // skip picture type
+            let mime_len = u32::from_be_bytes([b[p], b[p + 1], b[p + 2], b[p + 3]]) as usize;
+            p += 4 + mime_len;
+            if p + 4 > b.len() {
+                return None;
+            }
+            let desc_len = u32::from_be_bytes([b[p], b[p + 1], b[p + 2], b[p + 3]]) as usize;
+            p += 4 + desc_len + 16; // skip width, height, depth, colors (4 * u32)
+            if p + 4 > b.len() {
+                return None;
+            }
+            let data_len = u32::from_be_bytes([b[p], b[p + 1], b[p + 2], b[p + 3]]) as usize;
+            p += 4;
+            if data_len > 0 && p + data_len <= b.len() {
+                return Some(b[p..p + data_len].to_vec());
+            }
+        }
+        offset += len;
+        if is_last {
+            break;
+        }
+    }
+    None
+}
+
+/// MP4 `covr` atom 粗略解析：定位 `covr` 后紧跟的 `data` box 并提取图片载荷。
+pub fn extract_mp4_cover(bytes: &[u8]) -> Option<Vec<u8>> {
+    let pos = find_ascii_ignore_case(bytes, b"covr")?;
+    let tail = bytes.get(pos + 4..)?;
+    let data_pos = find_ascii_ignore_case(tail, b"data")?;
+    if data_pos < 4 {
+        return None;
+    }
+    let box_size = u32::from_be_bytes([
+        tail[data_pos - 4],
+        tail[data_pos - 3],
+        tail[data_pos - 2],
+        tail[data_pos - 1],
+    ]) as usize;
+    // data box: [size 4][type 'data' 4][version/flags 4][locale 4][payload...]
+    if box_size <= 16 || data_pos - 4 + box_size > tail.len() {
+        return None;
+    }
+    Some(tail[data_pos + 12..data_pos - 4 + box_size].to_vec())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

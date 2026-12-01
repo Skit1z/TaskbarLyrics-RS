@@ -139,6 +139,8 @@ fn main() {
         settings::sync_component_theme(cx);
         // 频谱采集线程（渲染按 SPECTRUM_MODE 门控；空条值自然隐藏）
         spectrum::start();
+        // 后台定时自动检查更新（启动 30 秒后首次检查，之后每 12 小时检查一次）
+        updater::start_auto_check_scheduler(30, 12 * 3600);
         if std::env::args().any(|arg| arg == "--preview-panel") {
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
