@@ -94,7 +94,7 @@ pub fn set_match_state(title: &str, artist: &str, candidates: Vec<Candidate>) {
     st.candidates = candidates;
 }
 
-fn runtime() -> &'static tokio::runtime::Runtime {
+pub(crate) fn runtime() -> &'static tokio::runtime::Runtime {
     RUNTIME.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -340,7 +340,9 @@ fn read_disk_cache(dir: &Path, key: &str) -> Option<CachedLyrics> {
     let policy = disk_cache_policy();
     let now = crate::lyric_cache::now_secs();
     let record = crate::lyric_cache::read_valid_record::<CachedLyrics>(dir, key, &policy, now)?;
-    let _ = crate::lyric_cache::touch_record(dir, key, now);
+    if now.saturating_sub(record.accessed_at) >= 3600 {
+        let _ = crate::lyric_cache::touch_record(dir, key, now);
+    }
     Some(record.payload)
 }
 

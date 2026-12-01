@@ -174,8 +174,10 @@ fn run_capture_session() -> anyhow::Result<()> {
         let capture: IAudioCaptureClient = client.GetService()?;
         client.Start()?;
 
-        let mut ring: Vec<f32> = Vec::with_capacity(FFT_MAX * 2);
-        let mut frame_buf: Vec<f32> = Vec::new();
+        let mut ring = [0.0f32; FFT_MAX];
+        let mut ring_pos: usize = 0;
+        let mut ring_len: usize = 0;
+        let mut fft_input = [0.0f32; FFT_MAX];
         let mut last_process = Instant::now();
         let mut next_device_check = Instant::now()
             + std::time::Duration::from_millis(DEFAULT_DEVICE_CHECK_MS);
@@ -220,22 +222,27 @@ fn run_capture_session() -> anyhow::Result<()> {
             let n = frames[0] as usize;
             if n > 0 && is_float && flags[0] & 2 == 0 && !data.is_null() {
                 let samples = std::slice::from_raw_parts(data as *const f32, n * channels as usize);
-                frame_buf.clear();
-                // 多声道下混单声道
+                // 多声道下混单声道并直接写入固定容量环形缓冲，避免 Vec::drain 搬移
+                let inv_ch = 1.0 / channels as f32;
                 for chunk in samples.chunks_exact(channels as usize) {
                     let sum: f32 = chunk.iter().sum();
-                    frame_buf.push(sum / channels as f32);
-                }
-                ring.extend_from_slice(&frame_buf);
-                if ring.len() > FFT_MAX * 2 {
-                    let excess = ring.len() - FFT_MAX;
-                    ring.drain(0..excess);
+                    ring[ring_pos] = sum * inv_ch;
+                    ring_pos = (ring_pos + 1) % FFT_MAX;
+                    if ring_len < FFT_MAX {
+                        ring_len += 1;
+                    }
                 }
                 let params = tuning();
                 let interval = std::time::Duration::from_millis(params.update_interval_ms.max(16) as u64);
-                if last_process.elapsed() >= interval && ring.len() >= params.sample_window.max(512) as usize {
-                    let window = params.sample_window.max(512) as usize;
-                    process_frame(&ring[ring.len() - window..], sample_rate);
+                let window = (params.sample_window.max(512) as usize).min(FFT_MAX);
+                if last_process.elapsed() >= interval && ring_len >= window {
+                    let start = (ring_pos + FFT_MAX - window) % FFT_MAX;
+                    let first = (FFT_MAX - start).min(window);
+                    fft_input[..first].copy_from_slice(&ring[start..start + first]);
+                    if first < window {
+                        fft_input[first..window].copy_from_slice(&ring[..window - first]);
+                    }
+                    process_frame(&fft_input[..window], sample_rate);
                     last_process = Instant::now();
                 }
             }

@@ -339,14 +339,7 @@ pub async fn resolve_online(query: SearchQuery, sources: &[LyricSource]) -> Reso
 }
 
 fn runtime() -> &'static tokio::runtime::Runtime {
-    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-    RUNTIME.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .expect("build lyric resolution runtime")
-    })
+    crate::netease::runtime()
 }
 
 /// 同步门面，供 UI 后台线程调用。若已在 tokio runtime 中，则用独立线程避免嵌套 block_on 恐慌。

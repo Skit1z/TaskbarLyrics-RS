@@ -138,6 +138,7 @@ pub struct PanelShared {
     pub position_ms: u64,
     pub duration_ms: Option<u64>,
     pub source_name: &'static str,
+    pub light_ui: bool,
 }
 
 pub struct LyricOverlay {
@@ -380,14 +381,16 @@ impl LyricOverlay {
         self.sync_visibility(cx);
         cx.spawn_in(window, async move |this, cx| {
             let mut previous = Instant::now();
+            let mut idle_backoff = false;
             loop {
-                cx.background_executor().timer(Duration::from_millis(50)).await;
+                let interval = if idle_backoff { 200 } else { 50 };
+                cx.background_executor().timer(Duration::from_millis(interval)).await;
                 let now = Instant::now();
-                if now.duration_since(previous) > Duration::from_millis(150) {
+                if !idle_backoff && now.duration_since(previous) > Duration::from_millis(150) {
                     crate::panel_trace::mark(format_args!("UI heartbeat gap_ms={}", now.duration_since(previous).as_millis()));
                 }
                 previous = now;
-                if this.update_in(cx, |state, window, cx| {
+                let Ok(can_backoff) = this.update_in(cx, |state, window, cx| {
                     // 第二实例通过命名管道发来的激活请求：打开设置窗口。
                     if crate::single_instance::ACTIVATE_REQ
                         .swap(0, std::sync::atomic::Ordering::SeqCst) != 0
@@ -398,9 +401,11 @@ impl LyricOverlay {
                     // Native-hidden windows do not paint. Reclaim their retired
                     // covers here as well, without requesting a visible frame.
                     state.release_retired_covers(window);
-                }).is_err() {
+                    !state.overlay_shown && !state.panel_open && state.track.as_ref().is_none_or(|t| !t.playing)
+                }) else {
                     break;
-                }
+                };
+                idle_backoff = can_backoff;
             }
         }).detach();
 
@@ -409,8 +414,9 @@ impl LyricOverlay {
             // 已发布的快照：弱元数据抖动期间保持上一帧，避免歌词闪回/切歌。
             let mut published: Option<smtc::TrackSnapshot> = None;
             loop {
+                let poll_ms = if published.is_none() { POLL_MS * 3 } else { POLL_MS };
                 cx.background_executor()
-                    .timer(Duration::from_millis(POLL_MS))
+                    .timer(Duration::from_millis(poll_ms))
                     .await;
 
                 // 面板按钮的播放命令
@@ -503,20 +509,13 @@ impl LyricOverlay {
                     Some(TickAction::FetchLyrics(req)) => {
                         let key = req.key.clone();
                         let (t, a) = (req.title.clone(), req.artist.clone());
-                        // 候选搜索与取词并行（匹配页展示用，与是否取到词无关）
-                        let search = cx.background_executor().spawn({
-                            let (t, a) = (t.clone(), a.clone());
-                            async move { netease::search_candidates_blocking(&t, &a) }
-                        });
                         let lyrics = cx
                             .background_executor()
                             .spawn(async move {
                                 netease::fetch_lyrics_blocking(&req.title, &req.artist, req.song_id)
                             })
                             .await;
-                        let candidates = search.await;
                         let _ = this.update(cx, |state, cx| {
-                            netease::set_match_state(&t, &a, candidates);
                             state.set_lyrics(&key, lyrics, cx);
                         });
                     }
@@ -755,7 +754,13 @@ impl LyricOverlay {
             }
             self.notify_visible(cx);
         }
-        if self.tick.is_multiple_of(40) { self.light_ui = system_uses_light_theme(); crate::performance::trace_frames(self.track.as_ref().is_some_and(|t| t.playing), self.panel_open, self.fetching); }
+        if self.tick.is_multiple_of(40) {
+            self.light_ui = system_uses_light_theme();
+            if let Ok(mut shared) = self.panel_state.lock() {
+                shared.light_ui = self.light_ui;
+            }
+            crate::performance::trace_frames(self.track.as_ref().is_some_and(|t| t.playing), self.panel_open, self.fetching);
+        }
     }
 
     fn position_overlay(&mut self) {
@@ -829,6 +834,7 @@ impl LyricOverlay {
                     shared.position_ms = track.effective_position_ms();
                     shared.duration_ms = track.duration_ms;
                     shared.source_name = source_display_name(&track.source);
+                    shared.light_ui = self.light_ui;
                 }
                 // 时长用于歌词身份评分；播放状态驱动频谱暂停回落。
                 netease::set_track_duration_ms(track.duration_ms.unwrap_or(0));
@@ -1655,6 +1661,7 @@ impl ControlPanel {
             title: "Dance The Night (From Barbie The Album)".into(),
             artist: "Dua Lipa".into(), playing: true, cover: None,
             position_ms: 168_000, duration_ms: Some(175_000), source_name: "网易云音乐",
+            light_ui: system_uses_light_theme(),
         })), cx);
         panel.set_open(true, cx);
         panel
@@ -1662,20 +1669,27 @@ impl ControlPanel {
 
     fn new(state: Arc<Mutex<PanelShared>>, cx: &mut Context<Self>) -> Self {
         let _ = crate::fonts::ensure_weight(cx, FontWeight::Regular);
-        // 面板重绘：进度条 100ms 一帧足够平滑
+        // 面板重绘：可见且播放/动画时 100ms 刷新，隐藏时降频至 500ms 减少唤醒。
         cx.spawn(async move |this, cx| {
+            let mut visible = false;
             loop {
+                let delay = if visible { 100 } else { 500 };
                 cx.background_executor()
-                    .timer(Duration::from_millis(100))
+                    .timer(Duration::from_millis(delay))
                     .await;
-                if this.update(cx, |panel, cx| {
-                    if panel.native_visible {
+                let Ok(still_visible) = this.update(cx, |panel, cx| {
+                    let now = Instant::now();
+                    let playing = panel.state.lock().map(|s| s.playing).unwrap_or(false);
+                    let animating = panel.fade.active(now) || panel.material_mix.active(now);
+                    if panel.native_visible && (playing || animating) {
                         cx.notify();
                         overlay::request_panel_frame();
                     }
-                }).is_err() {
+                    panel.native_visible
+                }) else {
                     break;
-                }
+                };
+                visible = still_visible;
             }
         })
         .detach();
@@ -1819,12 +1833,7 @@ impl Render for ControlPanel {
             return gpui::div();
         }
         if self.open_requested { self.last_paint.get_or_insert(now); }
-        if let (true, MaterialPhase::Ready, Some(material), Some(owner)) = (self.native_visible, self.material_phase, &self.material,
-            overlay::own_window(crate::PANEL_TITLE).or_else(|| overlay::own_window("TaskbarLyrics 控制面板预览"))) {
-            let _ = material.configure(system_uses_light_theme(), false);
-            let _ = material.update(owner, self.fade.value(now), window.scale_factor());
-        }
-        let (title, artist, playing, cover, pos_ms, dur_ms, source_name) = {
+        let (title, artist, playing, cover, pos_ms, dur_ms, source_name, light) = {
             let s = self.state.lock().unwrap();
             (
                 s.title.clone(),
@@ -1834,8 +1843,14 @@ impl Render for ControlPanel {
                 s.position_ms,
                 s.duration_ms,
                 s.source_name,
+                s.light_ui,
             )
         };
+        if let (true, MaterialPhase::Ready, Some(material), Some(owner)) = (self.native_visible, self.material_phase, &self.material,
+            overlay::own_window(crate::PANEL_TITLE).or_else(|| overlay::own_window("TaskbarLyrics 控制面板预览"))) {
+            let _ = material.configure(light, false);
+            let _ = material.update(owner, self.fade.value(now), window.scale_factor());
+        }
         let same_cover = match (&self.displayed_cover, &cover) {
             (Some(old), Some(new)) => Arc::ptr_eq(old, new),
             (None, None) => true,
@@ -1845,7 +1860,6 @@ impl Render for ControlPanel {
             if let Some(old) = self.displayed_cover.take() { let _ = window.drop_image(old); }
             self.displayed_cover = cover.clone();
         }
-        let light = system_uses_light_theme();
         let text = if light { 0x1C1D20 } else { 0xF6F7F8 };
         let subtle = if light { 0x626771 } else { 0xA9ADB5 };
         let button = if light { 0x292D34 } else { 0xEEF1F5 };

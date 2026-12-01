@@ -200,18 +200,21 @@ impl Material {
         let mut rect = windows::Win32::Foundation::RECT::default();
         unsafe { GetWindowRect(owner, &mut rect) }?;
         let size = Vector2 { X: (rect.right - rect.left) as f32, Y: (rect.bottom - rect.top) as f32 };
+        let prev = self.last_bounds.get();
         let bounds = (rect.left, rect.top, size.X as i32, size.Y as i32);
-        let changed = self.last_bounds.get() != Some(bounds);
-        if changed {
-            self.root.SetSize(size)?;
-            self.blur.SetSize(size)?;
-            self.tint.SetSize(size)?;
-            self.geometry.SetSize(size)?;
-            self.geometry.SetCornerRadius(Vector2 { X: 12.0 * scale, Y: 12.0 * scale })?;
-            unsafe {
-                let region = CreateRoundRectRgn(0, 0, size.X as i32 + 1, size.Y as i32 + 1,
-                    (24.0 * scale) as i32, (24.0 * scale) as i32);
-                if SetWindowRgn(self.window.0, Some(region), false) == 0 { let _ = DeleteObject(region.into()); }
+        if prev != Some(bounds) {
+            let size_changed = prev.is_none_or(|(_, _, w, h)| w != bounds.2 || h != bounds.3);
+            if size_changed {
+                self.root.SetSize(size)?;
+                self.blur.SetSize(size)?;
+                self.tint.SetSize(size)?;
+                self.geometry.SetSize(size)?;
+                self.geometry.SetCornerRadius(Vector2 { X: 12.0 * scale, Y: 12.0 * scale })?;
+                unsafe {
+                    let region = CreateRoundRectRgn(0, 0, size.X as i32 + 1, size.Y as i32 + 1,
+                        (24.0 * scale) as i32, (24.0 * scale) as i32);
+                    if SetWindowRgn(self.window.0, Some(region), false) == 0 { let _ = DeleteObject(region.into()); }
+                }
             }
             self.last_bounds.set(Some(bounds));
             unsafe { SetWindowPos(self.window.0, Some(owner), rect.left, rect.top,

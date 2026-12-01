@@ -208,18 +208,16 @@ where
     F: std::future::Future<Output = T> + Send + 'static,
     T: Send + 'static,
 {
-    std::thread::scope(|scope| {
-        scope
-            .spawn(|| {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .expect("build tokio runtime for updater");
-                runtime.block_on(future)
-            })
-            .join()
-            .expect("updater worker thread panicked")
-    })
+    if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| crate::netease::runtime().block_on(future))
+                .join()
+                .expect("updater worker thread panicked")
+        })
+    } else {
+        crate::netease::runtime().block_on(future)
+    }
 }
 
 /// 同步版本检查入口。网络或解析失败时返回 `None` 并写日志。

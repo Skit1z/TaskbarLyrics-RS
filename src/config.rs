@@ -1173,21 +1173,53 @@ pub fn peek<R>(f: impl FnOnce(&Config) -> R) -> R {
     f(&cfg)
 }
 
-/// 改访问：改完自动落盘；`sync_atomics=true` 时同步推进原子量
+/// 改访问：改完异步合并落盘（不持全局锁做磁盘 I/O）；`sync_atomics=true` 时同步推进原子量
 /// （改运行开关的场景用 true，纯数据如匹配记忆用 false）。
 pub fn with<R>(sync_atomics: bool, f: impl FnOnce(&mut Config) -> R) -> R {
-    let mut cfg = slot().lock().unwrap();
-    let old_mode = cfg.spectrum_mode;
-    let old_policy = cfg.lyric_policy;
-    let r = f(&mut cfg);
-    // A legacy tray command explicitly changes the mode; allow it to replace the page policy.
-    if cfg.spectrum_mode != old_mode && cfg.lyric_policy == old_policy { cfg.lyric_policy = None; }
-    save(&cfg);
-    if sync_atomics {
-        apply_atomics(&cfg);
-    }
-    REVISION.fetch_add(1, Ordering::SeqCst);
+    let (r, snapshot) = {
+        let mut cfg = slot().lock().unwrap();
+        let old_mode = cfg.spectrum_mode;
+        let old_policy = cfg.lyric_policy;
+        let r = f(&mut cfg);
+        // A legacy tray command explicitly changes the mode; allow it to replace the page policy.
+        if cfg.spectrum_mode != old_mode && cfg.lyric_policy == old_policy { cfg.lyric_policy = None; }
+        if sync_atomics {
+            apply_atomics(&cfg);
+        }
+        REVISION.fetch_add(1, Ordering::SeqCst);
+        (r, cfg.clone())
+    };
+    schedule_save(snapshot);
     r
+}
+
+fn schedule_save(cfg: Config) {
+    use std::sync::{Condvar, OnceLock};
+    static WRITER: OnceLock<(Mutex<Option<Config>>, Condvar)> = OnceLock::new();
+    let pair = WRITER.get_or_init(|| {
+        let pair = (Mutex::new(None::<Config>), Condvar::new());
+        std::thread::Builder::new()
+            .name("config-writer".into())
+            .spawn(|| {
+                let Some((lock, cvar)) = WRITER.get() else { return; };
+                loop {
+                    let mut pending = lock.lock().unwrap();
+                    while pending.is_none() {
+                        pending = cvar.wait(pending).unwrap();
+                    }
+                    drop(pending);
+                    // 合并 150ms 内的连续滑杆/开关改动为一次落盘
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                    if let Some(latest) = lock.lock().unwrap().take() {
+                        save(&latest);
+                    }
+                }
+            })
+            .ok();
+        pair
+    });
+    *pair.0.lock().unwrap() = Some(cfg);
+    pair.1.notify_one();
 }
 
 fn save(cfg: &Config) {
