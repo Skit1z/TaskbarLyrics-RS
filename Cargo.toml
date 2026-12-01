@@ -2,6 +2,7 @@
 name = "taskbar-lyrics-rs"
 version = "0.2.1"
 edition = "2021"
+license = "MIT"
 description = "任务栏歌词（GPUI 原生重写版）"
 
 [dependencies]
