@@ -53,8 +53,10 @@ jobs:
       - name: Ensure tag does not exist
         shell: pwsh
         run: |
-          git ls-remote --exit-code --tags origin "refs/tags/$env:tag" 2>$null
-          if ($LASTEXITCODE -eq 0) { throw "Tag $env:tag 已存在，请先更新 Cargo.toml 版本号。" }
+          # 不加 --exit-code：tag 不存在时 git 返回 1，会被 pwsh 当作步骤失败。
+          $existing = git ls-remote --tags origin "refs/tags/$env:tag" 2>$null
+          if ($existing) { throw "Tag $env:tag 已存在，请先更新 Cargo.toml 版本号。" }
+          Write-Host "Tag $env:tag 尚不存在，可以继续发布。"
 
       - name: Install Inno Setup
         shell: pwsh
