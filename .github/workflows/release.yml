@@ -1,12 +1,22 @@
 name: Publish Release
 
 # 只允许手动点击 Actions → Publish Release → Run workflow 触发。
-# 版本号自动从 Cargo.toml 读取，无需手动输入；常规 push 不会发布 Release。
+# 支持选择递增 major / minor / patch（或 none 沿用当前版本），自动从 CHANGELOG.md 提取更新日志并归档。
 # 每次发布固定产出三种形态：ZIP 更新包、单文件便携版 EXE、Inno Setup 安装器。
 
 on:
   workflow_dispatch:
     inputs:
+      bump:
+        description: "版本号递增方式（MAJOR.MINOR.PATCH）"
+        required: true
+        default: "patch"
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+          - none
       prerelease:
         description: "标记为预发布（GitHub 会标为 Pre-release）"
         required: false
@@ -35,28 +45,95 @@ jobs:
       - name: Cache cargo build artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Read version from Cargo.toml
+      - name: Compute version, update Cargo.toml and archive CHANGELOG
         shell: pwsh
         run: |
-          $cargo = Get-Content Cargo.toml -Raw
+          $cargoPath = "Cargo.toml"
+          $cargo = Get-Content $cargoPath -Raw
           if ($cargo -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
             throw 'Cargo.toml 中没有找到 version 字段'
           }
-          $version = $Matches[1].Trim()
-          if ($version -notmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$') {
-            throw "Cargo.toml 版本号必须是 x.y.z，收到：$version"
+          $current = $Matches[1].Trim()
+          if ($current -notmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$') {
+            throw "Cargo.toml 版本号必须是 x.y.z，收到：$current"
           }
-          "version=$version" >> $env:GITHUB_ENV
-          "tag=v$version" >> $env:GITHUB_ENV
-          Write-Host "发布版本：$version（来自 Cargo.toml）"
+          $major = [int]$Matches[1]
+          $minor = [int]$Matches[2]
+          $patch = [int]$Matches[3]
 
-      - name: Ensure tag does not exist
-        shell: pwsh
-        run: |
-          # 不加 --exit-code：tag 不存在时 git 返回 1，会被 pwsh 当作步骤失败。
-          $existing = git ls-remote --tags origin "refs/tags/$env:tag" 2>$null
-          if ($existing) { throw "Tag $env:tag 已存在，请先更新 Cargo.toml 版本号。" }
-          Write-Host "Tag $env:tag 尚不存在，可以继续发布。"
+          $bump = "${{ inputs.bump }}"
+          switch ($bump) {
+            "major" { $major += 1; $minor = 0; $patch = 0 }
+            "minor" { $minor += 1; $patch = 0 }
+            "patch" { $patch += 1 }
+            "none"  { }
+            default { throw "未知的 bump 选项：$bump" }
+          }
+          $version = "$major.$minor.$patch"
+          $tag = "v$version"
+
+          # 检查 tag 是否已存在
+          $existing = git ls-remote --tags origin "refs/tags/$tag" 2>$null
+          if ($existing) { throw "Tag $tag 已存在，请检查版本号递增选项。" }
+
+          # 若递增了版本号，则更新 Cargo.toml 顶部的包版本号与 Cargo.lock
+          if ($version -ne $current) {
+            $updatedCargo = [regex]::Replace($cargo, '(?m)^version\s*=\s*"[^"]+"', "version = `"$version`"", 1)
+            [System.IO.File]::WriteAllText((Resolve-Path $cargoPath), $updatedCargo, [System.Text.UTF8Encoding]::new($false))
+            cargo metadata --format-version 1 | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "同步 Cargo.lock 失败" }
+          }
+
+          # 从 CHANGELOG.md 提取 ## [Unreleased] 内容并归档
+          $notesBody = ""
+          if (Test-Path "CHANGELOG.md") {
+            $changelog = Get-Content "CHANGELOG.md" -Raw
+            $pattern = '(?s)(## \[Unreleased\]\r?\n)(.*?)(?=\r?\n## \[|\z)'
+            if ($changelog -match $pattern) {
+              $rawUnreleased = $Matches[2].Trim()
+              # 去掉空分类标题（只保留有实际条目 "- " 的分类）
+              $keptSections = @()
+              foreach ($sec in ($rawUnreleased -split '(?m)(?=^### )')) {
+                $s = $sec.Trim()
+                if ($s -match '(?m)^-\s+') {
+                  $keptSections += $s
+                }
+              }
+              $notesBody = ($keptSections -join "`n`n").Trim()
+
+              if ($notesBody) {
+                $today = (Get-Date).ToString("yyyy-MM-dd")
+                $emptyTemplate = "## [Unreleased]`n`n### 新增`n`n### 修复`n`n### 优化`n`n## [$tag] - $today`n`n$notesBody"
+                $newChangelog = [regex]::Replace($changelog, $pattern, $emptyTemplate, 1)
+                [System.IO.File]::WriteAllText((Resolve-Path "CHANGELOG.md"), $newChangelog, [System.Text.UTF8Encoding]::new($false))
+              }
+            }
+          }
+
+          # 组装 Release 说明文件
+          $releaseNotes = "## TaskbarLyrics RS $tag`n`n"
+          if ($notesBody) {
+            $releaseNotes += "$notesBody`n`n---`n`n"
+          }
+          $releaseNotes += "### 发布包说明`n`n"
+          $releaseNotes += "- **安装器版** ``taskbar-lyrics-rs-$version-Setup.exe``：Inno Setup 每用户安装，默认目录 ``%LOCALAPPDATA%\Programs\TaskbarLyrics RS``。`n"
+          $releaseNotes += "- **便携版** ``taskbar-lyrics-rs-$version-Portable.exe``：单个 EXE，字体与图标已内嵌，无需安装。`n"
+          $releaseNotes += "- **ZIP 版** ``taskbar-lyrics-rs-$version.zip``：供应用内更新器使用，附带 ``.sha256`` 和 ``manifest.json``。`n"
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) "release-notes.md"), $releaseNotes, [System.Text.UTF8Encoding]::new($false))
+
+          # 若 Cargo.toml / Cargo.lock / CHANGELOG.md 有变化，提交并推送回当前分支
+          $status = git status --porcelain Cargo.toml Cargo.lock CHANGELOG.md
+          if ($status) {
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add Cargo.toml Cargo.lock CHANGELOG.md
+            git commit -m "chore(release): $tag"
+            git push origin HEAD
+          }
+
+          "version=$version" >> $env:GITHUB_ENV
+          "tag=$tag" >> $env:GITHUB_ENV
+          Write-Host "发布版本：$current -> $version（bump=$bump）"
 
       - name: Install Inno Setup
         shell: pwsh
@@ -80,16 +157,7 @@ jobs:
         with:
           tag_name: ${{ env.tag }}
           name: TaskbarLyrics RS v${{ env.version }}
-          body: |
-            TaskbarLyrics RS v${{ env.version }}
-
-            发布包说明：
-
-            - **便携版** `taskbar-lyrics-rs-${{ env.version }}-Portable.exe`：单个 EXE，字体与图标已内嵌，解压即用、无需安装。
-            - **安装器版** `taskbar-lyrics-rs-${{ env.version }}-Setup.exe`：Inno Setup 每用户安装，默认目录 `%LOCALAPPDATA%\Programs\TaskbarLyrics RS`。
-            - **ZIP 版** `taskbar-lyrics-rs-${{ env.version }}.zip`：包含 EXE、字体与 OFL 许可、README；供应用内更新器使用，附带 `.sha256` 和 `manifest.json`。
-
-            常规启动完全离线；更新器仅在显式检查更新时访问 GitHub Releases，并以 SHA-256 校验 + 事务方式安装。
+          body_path: release-notes.md
           generate_release_notes: true
           draft: false
           prerelease: ${{ inputs.prerelease }}
