@@ -61,7 +61,7 @@ jobs:
       - name: Install Inno Setup
         shell: pwsh
         run: |
-          choco install inno-setup -y --no-progress
+          choco install innosetup -y --no-progress
           $iscc = Get-ChildItem 'C:\Program Files*' -Filter ISCC.exe -Recurse -ErrorAction SilentlyContinue |
             Select-Object -First 1 -ExpandProperty FullName
           if (-not $iscc) { throw '未找到 ISCC.exe，安装器构建失败。' }
