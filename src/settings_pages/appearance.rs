@@ -635,7 +635,7 @@ pub(crate) fn appearance_page(
                                 .w(px(7.0))
                                 .h(px(7.0))
                                 .rounded_full()
-                                .bg(rgb(0xFFFFFF)),
+                                .bg(rgb(c.text_main)),
                         )
                     }),
             )

@@ -121,6 +121,7 @@ pub struct PanelShared {
     pub source_name: String,
     pub light_ui: bool,
     pub hovered: bool,
+    pub dismiss_requested: bool,
 }
 
 pub struct LyricOverlay {
@@ -141,6 +142,8 @@ pub struct LyricOverlay {
     pending_local_cover: Option<(std::path::PathBuf, String)>,
     panel: Option<WindowHandle<ControlPanel>>,
     panel_last_used: Instant,
+    /// 最近一次打开控制面板的时间，用于防止打开瞬间的同一次点击触发外部关闭。
+    panel_opened_at: Option<Instant>,
     /// SMTC 瞬断宽限起点（切歌间隙不清内容）
     gap_since: Option<std::time::Instant>,
     panel_state: Arc<Mutex<PanelShared>>,
@@ -172,6 +175,8 @@ pub struct LyricOverlay {
     resize: Option<(f32, i32)>,
     /// 当前生效的时间偏移：优先按曲偏移存储，否则全局 TRACK_OFFSET_MS。
     track_offset_ms: i64,
+    /// 已交接给重建后的新窗口，旧窗口后台任务应立即退出。
+    replaced: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -303,13 +308,13 @@ impl LyricOverlay {
     pub fn floating_preview(cx: &mut Context<Self>) -> Self {
         let mut view = Self::preview();
         view.device_scale = 1.0;
-        view.position_overlay();
+        let _ = view.position_overlay_native();
         cx.spawn(async move |entity, cx| loop {
             cx.background_executor().timer(Duration::from_millis(100)).await;
             if entity.update(cx, |view, cx| {
                 crate::floating_lock::sync(true, view.device_scale);
                 if config::peek(|c| c.floating_locked) && view.floating_expanded { view.floating_expanded = false; }
-                view.position_overlay(); cx.notify();
+                let _ = view.position_overlay_native(); cx.notify();
             }).is_err() { break; }
         }).detach();
         view
@@ -333,6 +338,7 @@ impl LyricOverlay {
             pending_local_cover: None,
             panel: None,
             panel_last_used: Instant::now(),
+            panel_opened_at: None,
             gap_since: None,
             panel_state: Arc::new(Mutex::new(PanelShared::default())),
             tick: 0,
@@ -360,13 +366,84 @@ impl LyricOverlay {
             drag: None,
             resize: None,
             track_offset_ms: 0,
+            replaced: false,
         }
+    }
+
+    /// 打开歌词覆盖层窗口（启动时与离开任务栏嵌入重建窗口时共用）。
+    pub fn open_window(
+        cx: &mut gpui::App,
+        state: Self,
+        initial_bounds: Bounds<gpui::Pixels>,
+    ) -> Option<WindowHandle<Self>> {
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(initial_bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some(crate::OVERLAY_TITLE.into()),
+                appears_transparent: true,
+                ..Default::default()
+            }),
+            focus: false,
+            kind: WindowKind::PopUp,
+            is_movable: false,
+            is_resizable: false,
+            window_background: WindowBackgroundAppearance::Transparent,
+            ..Default::default()
+        };
+        let handle = cx.open_window(options, |_window, cx| cx.new(|_| state)).ok()?;
+        let _ = handle.update(cx, |overlay, window, cx| overlay.start(window, cx));
+        Some(handle)
+    }
+
+    /// 退出跨进程任务栏嵌入（切浮窗或换目标任务栏）时重建一个全新的顶层 GPUI 窗口，
+    /// 避免 Windows 永久失效原 HWND 的 DWM DirectComposition 合成表面。
+    fn recreate_overlay(&mut self, desired: Placement, window: &mut Window, cx: &mut Context<Self>) {
+        if self.replaced {
+            return;
+        }
+        self.replaced = true;
+        self.close_panel(cx);
+        if let Some(material) = self.floating_material.take() {
+            material.hide();
+        }
+        crate::floating_lock::sync(false, self.device_scale);
+
+        let mut next = Self::new();
+        next.track = self.track.clone();
+        next.lyrics = self.lyrics.clone();
+        next.pure_music = self.pure_music;
+        next.lyrics_key = self.lyrics_key.clone();
+        next.track_offset_ms = self.track_offset_ms;
+        next.light_ui = self.light_ui;
+        next.device_scale = self.device_scale;
+        if let (Ok(old_s), Ok(mut new_s)) = (self.panel_state.lock(), next.panel_state.lock()) {
+            new_s.title = old_s.title.clone();
+            new_s.artist = old_s.artist.clone();
+            new_s.playing = old_s.playing;
+            new_s.position_ms = old_s.position_ms;
+            new_s.duration_ms = old_s.duration_ms;
+            new_s.source_name = old_s.source_name.clone();
+            new_s.light_ui = old_s.light_ui;
+        }
+        next.sync_cover_demand();
+
+        overlay::retire_window(crate::OVERLAY_TITLE);
+        let scale = self.device_scale.max(1.0);
+        let bounds = Bounds {
+            origin: point(px(desired.x as f32 / scale), px(desired.y as f32 / scale)),
+            size: size(
+                px((desired.width as f32 / scale).max(100.0)),
+                px((desired.height as f32 / scale).max(36.0)),
+            ),
+        };
+        let _ = Self::open_window(cx, next, bounds);
+        window.remove_window();
     }
 
     pub fn start(&mut self, window: &Window, cx: &mut Context<Self>) {
         // Commands and geometry must never wait for SMTC or lyric network I/O.
         overlay::start_taskbar_observer();
-        self.sync_visibility(cx);
+        self.sync_visibility(window, cx);
         cx.spawn_in(window, async move |this, cx| {
             let mut previous = Instant::now();
             let mut idle_backoff = false;
@@ -379,13 +456,14 @@ impl LyricOverlay {
                 }
                 previous = now;
                 let Ok(can_backoff) = this.update_in(cx, |state, window, cx| {
+                    if state.replaced { return true; }
                     // 第二实例通过命名管道发来的激活请求：打开设置窗口。
                     if crate::single_instance::ACTIVATE_REQ
                         .swap(0, std::sync::atomic::Ordering::SeqCst) != 0
                     {
                         settings::toggle_window(cx);
                     }
-                    state.ui_tick(cx);
+                    state.ui_tick(window, cx);
                     // Native-hidden windows do not paint. Reclaim their retired
                     // covers here as well, without requesting a visible frame.
                     state.release_retired_covers(window);
@@ -406,6 +484,9 @@ impl LyricOverlay {
                 cx.background_executor()
                     .timer(Duration::from_millis(poll_ms))
                     .await;
+                if !matches!(this.update(cx, |state, _| !state.replaced), Ok(true)) {
+                    break;
+                }
 
                 // 面板按钮的播放命令
                 let cmd = MEDIA_CMD.swap(0, Ordering::SeqCst);
@@ -569,9 +650,15 @@ impl LyricOverlay {
         if self.overlay_shown { cx.notify(); }
     }
 
-    fn sync_visibility(&mut self, cx: &mut Context<Self>) {
-        // 显隐总判定含全屏/外壳弹层豁免；外壳弹层不应把歌词闪掉。
-        TASKBAR_HIDDEN.store(!overlay::lyrics_region_visible(), Ordering::SeqCst);
+    fn sync_visibility(&mut self, window: &Window, cx: &mut Context<Self>) {
+        // 显隐总判定：任务栏模式含全屏/外壳弹层豁免；浮窗模式不受自动隐藏任务栏影响。
+        let floating = FLOATING_MODE.load(Ordering::SeqCst);
+        let hidden = if floating {
+            !config::peek(|c| c.force_always_on_top) && overlay::fullscreen_app_active()
+        } else {
+            !overlay::lyrics_region_visible()
+        };
+        TASKBAR_HIDDEN.store(hidden, Ordering::SeqCst);
         let show = LYRICS_VISIBLE.load(Ordering::SeqCst)
             && !TASKBAR_HIDDEN.load(Ordering::SeqCst)
             && !(config::peek(|c| c.hide_when_idle) && self.track.is_none());
@@ -579,7 +666,8 @@ impl LyricOverlay {
             self.overlay_shown = show;
             self.overlay_pinned = false;
             if show {
-                self.position_overlay();
+                self.device_scale = window.scale_factor();
+                let _ = self.position_overlay_native();
                 overlay::set_visible(crate::OVERLAY_TITLE, true);
                 cx.notify(); // Restart frame demand after restoring the taskbar.
             } else {
@@ -596,18 +684,31 @@ impl LyricOverlay {
         }
     }
 
-    fn ui_tick(&mut self, cx: &mut Context<Self>) {
+    fn ui_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.replaced { return; }
         self.tick = self.tick.wrapping_add(1);
+        self.device_scale = window.scale_factor();
+
+        // 同步控制面板自身触发的关闭（如 Esc 键）
+        if let Ok(mut shared) = self.panel_state.lock() {
+            if shared.dismiss_requested {
+                shared.dismiss_requested = false;
+                self.panel_open = false;
+                self.panel_opened_at = None;
+            }
+        }
 
         // 面板打开时点击外部关闭；无论面板是否打开都要轮询按键沿，避免状态滞后。
+        // 打开后的 250ms 宽限期内忽略外部点击，防止打开面板的同一次点击在下一 tick 误关。
         let outside_click = overlay::outside_click(crate::PANEL_TITLE, crate::OVERLAY_TITLE);
-        if self.panel_open && outside_click {
+        let past_open_grace = self.panel_opened_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(250));
+        if self.panel_open && outside_click && past_open_grace {
             self.close_panel(cx);
         }
         // 悬停触发模式下，光标离开封面、歌词与控制面板超过 450ms 后自动收起
         if self.panel_open && config::peek(|c| c.control_panel_trigger_method == "Hover") {
             let panel_hovered = self.panel_state.lock().map(|s| s.hovered).unwrap_or(false);
-            if !self.cover_hovered && !self.lyrics_hovered && !panel_hovered {
+            if !self.cover_hovered && !self.lyrics_hovered && !panel_hovered && past_open_grace {
                 let since = *self.hover_leave_since.get_or_insert_with(Instant::now);
                 if since.elapsed() >= Duration::from_millis(450) {
                     self.hover_leave_since = None;
@@ -641,7 +742,7 @@ impl LyricOverlay {
             tray::CMD_TOGGLE_VISIBLE => {
                 let now = LYRICS_VISIBLE.load(Ordering::SeqCst);
                 config::with(true, |c| c.lyrics_visible = now);
-                self.sync_visibility(cx);
+                self.sync_visibility(window, cx);
             }
             // 开关已在事件源头（托盘/热键处理器）翻转，这里只落盘 + 重绘
             tray::CMD_TOGGLE_TRANSLATION => {
@@ -737,12 +838,15 @@ impl LyricOverlay {
             crate::log_info!("tray notify: {} - {}", notification.title, notification.message);
         }
 
-        // 菜单勾选态回写（muda Rc 句柄只在主线程可用，轮询正跑在主线程）
+        // 菜单勾选态回写 + Win11 任务栏子窗口 Z 序自愈
         if self.tick.is_multiple_of(REPOSITION_EVERY_TICKS) {
             tray::sync_checks();
+            if self.overlay_shown && !FLOATING_MODE.load(Ordering::SeqCst) {
+                overlay::restore_taskbar_child_order_for_overlay();
+            }
         }
 
-        if self.tick.is_multiple_of(2) { self.sync_visibility(cx); }
+        if self.tick.is_multiple_of(2) { self.sync_visibility(window, cx); }
         crate::floating_lock::sync(self.overlay_shown, self.device_scale);
         if config::peek(|c| c.floating_locked) && self.floating_expanded {
             self.floating_expanded = false; self.placement = None;
@@ -751,7 +855,10 @@ impl LyricOverlay {
             self.drag = None;
             self.close_panel(cx);
         }
-        self.position_overlay();
+        if let Some(recreate_target) = self.position_overlay_native() {
+            self.recreate_overlay(recreate_target, window, cx);
+            return;
+        }
         self.sync_cover_demand();
         self.release_idle_panel(cx);
         let revision = config::revision();
@@ -771,34 +878,44 @@ impl LyricOverlay {
         }
     }
 
-    fn position_overlay(&mut self) {
-        if !self.overlay_shown || self.drag.is_some() { return; }
+    /// 定位歌词窗口；若需要退出跨进程嵌入或跨任务栏换宿主，返回目标 `Placement` 请求重建窗口。
+    fn position_overlay_native(&mut self) -> Option<Placement> {
+        if !self.overlay_shown || self.drag.is_some() { return None; }
         let revision = config::revision();
         let target_gen = overlay::taskbar_target_generation();
-        if self.overlay_pinned && self.placement.is_some() && self.placement_revision == revision && self.placement_target_gen == target_gen { return; }
+        if self.overlay_pinned && self.placement.is_some() && self.placement_revision == revision && self.placement_target_gen == target_gen { return None; }
         // 多显示器：选目标任务栏（主/副）；geometry 失败时退回旧接口。
         let info = overlay::taskbar_target_info().or_else(overlay::taskbar_rect_ex);
         let fallback = if info.is_none() { overlay::taskbar_rect() } else { None };
         let rect = match info {
             Some(i) => i.rect,
-            None => match fallback { Some(r) => r, None => return },
+            None => match fallback { Some(r) => r, None => return None },
         };
         let mut desired = config::peek(|c| Placement::from_config(c, rect));
+        let scale = self.device_scale.max(1.0);
         let expanded = config::peek(|c| self.floating_expanded && !c.floating_locked && c.enable_floating_control_panel);
-        if desired.floating { desired.height = (desired.height as f32 * self.device_scale).round() as i32; }
-        if desired.floating && expanded {
-            desired.height += (SCALE_PERCENT.load(Ordering::SeqCst) as f32 * self.device_scale).round() as i32;
-        }
-
-        if !desired.floating {
+        if desired.floating {
+            desired.width = (desired.width as f32 * scale).round() as i32;
+            desired.height = (desired.height as f32 * scale).round() as i32;
+            if expanded {
+                desired.height += (SCALE_PERCENT.load(Ordering::SeqCst) as f32 * scale).round() as i32;
+            }
+            let (cx_pos, cy_pos) = overlay::clamp_to_work_area(desired.x, desired.y, desired.width, desired.height);
+            desired.x = cx_pos;
+            desired.y = cy_pos;
+        } else {
+            let scaled_w = (desired.width as f32 * scale).round() as i32;
             if let Some(i) = info {
                 let (x, y, w, h) = overlay::anchored_position(
-                    i.rect, desired.width, desired.height, config::peek(|c| c.appearance.x_anchor as f32), i.edge,
+                    i.rect, scaled_w, desired.height, config::peek(|c| c.appearance.x_anchor as f32), i.edge,
                 );
                 desired.x = x;
                 desired.y = y;
                 desired.width = w;
                 desired.height = h;
+            } else {
+                let bar_w = (rect.right - rect.left).max(1);
+                desired.width = scaled_w.min(bar_w).max(1);
             }
         }
         if self.placement != Some(desired) || !self.overlay_pinned {
@@ -809,9 +926,23 @@ impl LyricOverlay {
             if !desired.floating {
                 if let Some(material) = &self.floating_material { material.hide(); }
             }
-            self.overlay_pinned = overlay::place_lyrics(desired.x, desired.y, desired.width, desired.height, desired.floating);
-            if self.overlay_pinned { self.placement = Some(desired); self.placement_revision = revision; self.placement_target_gen = target_gen; }
+            match overlay::place_lyrics(desired.x, desired.y, desired.width, desired.height, desired.floating) {
+                overlay::PlaceResult::Placed => {
+                    self.overlay_pinned = true;
+                    self.placement = Some(desired);
+                    self.placement_revision = revision;
+                    self.placement_target_gen = target_gen;
+                }
+                overlay::PlaceResult::NeedsRecreation => {
+                    self.overlay_pinned = false;
+                    return Some(desired);
+                }
+                overlay::PlaceResult::Failed => {
+                    self.overlay_pinned = false;
+                }
+            }
         }
+        None
     }
 
     /// 一次轮询：托盘命令、窗口维护、吸收快照、安排取词/取封面。
@@ -1030,23 +1161,44 @@ impl LyricOverlay {
         if !matches!(released, Ok(false)) { self.panel = None; }
     }
 
+    /// 计算控制面板在当前显示器与任务栏贴边下的物理坐标 `(x, y, w, h)`，并夹到工作区内。
+    fn compute_panel_rect(&self) -> Option<(i32, i32, i32, i32)> {
+        let scale = self.device_scale.max(1.0);
+        let w = (crate::PANEL_W_PX as f32 * scale).round() as i32;
+        let h = (crate::PANEL_H_PX as f32 * scale).round() as i32;
+        let gap = (4.0 * scale).round() as i32;
+        let info = overlay::taskbar_target_info().or_else(overlay::taskbar_rect_ex);
+        let edge = info.map(|i| i.edge).unwrap_or(overlay::Edge::Bottom);
+        let (raw_x, raw_y) = match overlay::window_rect(crate::OVERLAY_TITLE) {
+            Some((ox, oy, ow, oh)) => match edge {
+                overlay::Edge::Top => (ox, oy + oh + gap),
+                overlay::Edge::Left => (ox + ow + gap, oy),
+                overlay::Edge::Right => (ox - w - gap, oy),
+                overlay::Edge::Bottom => (ox, oy - h - gap),
+            },
+            None => {
+                let i = info?;
+                match i.edge {
+                    overlay::Edge::Top => (i.rect.left, i.rect.bottom + gap),
+                    overlay::Edge::Left => (i.rect.right + gap, i.rect.top),
+                    overlay::Edge::Right => (i.rect.left - w - gap, i.rect.top),
+                    overlay::Edge::Bottom => (i.rect.left, i.rect.top - h - gap),
+                }
+            }
+        };
+        let (x, y) = overlay::clamp_to_work_area(raw_x, raw_y, w, h);
+        Some((x, y, w, h))
+    }
+
     /// Warm the HWND, compositor and GPU surface before the first cover click.
     fn prepare_panel(&mut self, cx: &mut Context<Self>) {
         self.panel_last_used = Instant::now();
         if self.panel.is_some() { return; }
-        let (w, h) = (crate::PANEL_W_PX, crate::PANEL_H_PX);
-        // 面板跟随歌词窗口所在显示器；歌词窗口未就绪时回退到目标任务栏。
-        let (x, y) = match overlay::window_rect(crate::OVERLAY_TITLE) {
-            Some((ox, oy, _, _)) => (ox, oy - h - 4),
-            None => match overlay::taskbar_rect_ex() {
-                Some(info) => (info.rect.left, info.rect.top - h - 4),
-                None => return,
-            },
-        };
-
+        let Some((x, y, w, h)) = self.compute_panel_rect() else { return };
+        let scale = self.device_scale.max(1.0);
         let bounds = Bounds {
-            origin: point(px(x as f32), px(y as f32)),
-            size: size(px(w as f32), px(h as f32)),
+            origin: point(px(x as f32 / scale), px(y as f32 / scale)),
+            size: size(px(crate::PANEL_W_PX as f32), px(crate::PANEL_H_PX as f32)),
         };
         let opts = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -1084,10 +1236,22 @@ impl LyricOverlay {
         }
         self.prepare_panel(cx);
         let wanted = !self.panel_open;
+        if wanted {
+            overlay::consume_left_click();
+            self.panel_opened_at = Some(Instant::now());
+            if let Ok(mut shared) = self.panel_state.lock() {
+                shared.dismiss_requested = false;
+            }
+            if let Some((x, y, w, h)) = self.compute_panel_rect() {
+                overlay::apply_window_rect(crate::PANEL_TITLE, x, y, w, h);
+            }
+        } else {
+            self.panel_opened_at = None;
+        }
         if let Some(handle) = self.panel {
             match handle.update(cx, |panel, _, cx| panel.set_open(wanted, cx)) {
                 Ok(()) => self.panel_open = wanted,
-                Err(_) => { self.panel = None; self.panel_open = false; }
+                Err(_) => { self.panel = None; self.panel_open = false; self.panel_opened_at = None; }
             }
         }
         self.notify_visible(cx);
@@ -1153,6 +1317,10 @@ impl LyricOverlay {
     fn close_panel(&mut self, cx: &mut Context<Self>) {
         if self.panel_open { self.panel_last_used = Instant::now(); }
         self.panel_open = false;
+        self.panel_opened_at = None;
+        if let Ok(mut shared) = self.panel_state.lock() {
+            shared.dismiss_requested = false;
+        }
         if let Some(handle) = self.panel {
             let _ = handle.update(cx, |panel, window, _| {
                 panel.hide_immediately();
@@ -1407,7 +1575,8 @@ impl Render for LyricOverlay {
         }};
         crate::spectrum::set_display_demand(spectrum_on && self.overlay_shown);
         let playing = track.as_ref().is_some_and(|t| t.playing);
-        let cadence = if spectrum_on && playing && !moving && !scanning { Some(Duration::from_millis(33)) }
+        let scrolling = self.presentation.is_scrolling();
+        let cadence = if (spectrum_on || scrolling) && playing && !moving && !scanning { Some(Duration::from_millis(33)) }
             else if !moving && !scanning && playing && !floating_controls {
                 // Timed LRC needs a frame at the next line, metadata needs none.
                 next_line_ms.map(|ms| Duration::from_millis(ms.clamp(1, 1000)))
@@ -1489,33 +1658,7 @@ impl Render for LyricOverlay {
             .flex_row()
             .overflow_hidden()
             .h(px(lyric_height))
-            .w_full()
-            .on_mouse_move(cx.listener(|this, _ev: &gpui::MouseMoveEvent, _window, cx| {
-                if let Some(drag) = this.drag {
-                    let (cursor_x, cursor_y) = cursor_screen();
-                    let dx = (cursor_x - drag.grab_x) / this.device_scale;
-                    let dy = (cursor_y - drag.grab_y) / this.device_scale;
-                    let nx = drag.win_x + (dx * this.device_scale).round() as i32;
-                    let ny = drag.win_y + (dy * this.device_scale).round() as i32;
-                    let w = config::peek(|c| c.floating_width.clamp(200, 2000));
-                    let h = this.placement.map(|p| p.height).unwrap_or(48);
-                    overlay::apply_window_rect(crate::OVERLAY_TITLE, nx, ny, w, h);
-                    cx.notify();
-                }
-            }))
-            .on_mouse_up(MouseButton::Left, cx.listener(
-                |this, _ev: &gpui::MouseUpEvent, _window, cx| {
-                    if let Some(drag) = this.drag.take() {
-                        // 松开落盘：从窗口现矩形取最终位置（越界拖动时的真实落点）
-                        if let Some((x, y, _, _)) = overlay::window_rect(crate::OVERLAY_TITLE) {
-                            let _ = (drag.win_x, drag.win_y);
-                            config::with(true, |c| c.floating_pos = Some((x, y)));
-                            this.placement = None;
-                        }
-                        this.notify_visible(cx);
-                    }
-                },
-            ));
+            .w_full();
 
         // 歌词窗口背景与边框（设置页"歌词背景与边框"，对齐原版 showBackground/showBorder）
         let (bg_on, bg_opacity, border_on) = config::peek(|c| {
@@ -1542,21 +1685,28 @@ impl Render for LyricOverlay {
         let mut card = gpui::div().id("floating-card").relative().flex().flex_col().size_full().overflow_hidden()
             .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
                 if let Some((grab, width)) = this.resize {
-                    let width = (width + ((f32::from(ev.position.x) - grab) * this.device_scale).round() as i32).clamp(200,2000);
+                    let width = (width + (f32::from(ev.position.x) - grab).round() as i32).clamp(200, 2000);
                     config::with(true, |c| c.floating_width = width);
-                    this.placement = None; this.position_overlay(); cx.notify();
+                    this.placement = None;
+                    let _ = this.position_overlay_native();
+                    cx.notify();
                 } else if let Some(drag) = this.drag {
                     let (cx_screen, cy_screen) = cursor_screen();
                     let x = drag.win_x + (cx_screen - drag.grab_x).round() as i32;
                     let y = drag.win_y + (cy_screen - drag.grab_y).round() as i32;
-                    if let Some(p) = this.placement { overlay::apply_window_rect(crate::OVERLAY_TITLE, x, y, p.width, p.height); }
+                    if let Some(p) = this.placement {
+                        overlay::apply_window_rect(crate::OVERLAY_TITLE, x, y, p.width, p.height);
+                    }
                 }
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
                 this.resize = None;
                 if this.drag.take().is_some() {
-                    if let Some((x,y,_,_)) = overlay::window_rect(crate::OVERLAY_TITLE) { config::with(true, |c| c.floating_pos=Some((x,y))); }
-                    this.placement=None;
+                    if let Some((x, y, _, _)) = overlay::window_rect(crate::OVERLAY_TITLE) {
+                        config::with(true, |c| c.floating_pos = Some((x, y)));
+                    }
+                    this.placement = None;
+                    this.overlay_pinned = false;
                 }
                 cx.notify();
             }))
@@ -1564,7 +1714,7 @@ impl Render for LyricOverlay {
                 if FLOATING_MODE.load(Ordering::SeqCst) && !config::peek(|c| c.floating_locked) {
                     this.floating_expanded = *hovered;
                     this.placement = None;
-                    this.position_overlay();
+                    let _ = this.position_overlay_native();
                     cx.notify();
                 }
             }))
@@ -1720,6 +1870,7 @@ impl ControlPanel {
             position_ms: 168_000, duration_ms: Some(175_000), source_name: "网易云音乐".into(),
             light_ui: system_uses_light_theme(),
             hovered: false,
+            dismiss_requested: false,
         })), cx);
         panel.set_open(true, cx);
         panel
@@ -1794,7 +1945,7 @@ impl ControlPanel {
             if self.material_phase == MaterialPhase::Fallback {
                 self.material_phase = MaterialPhase::Unprepared;
             }
-            overlay::set_visible(crate::PANEL_TITLE, true);
+            overlay::show_topmost(crate::PANEL_TITLE);
         }
         self.fade.target(if open { 1.0 } else { 0.0 }, 180, Easing::EaseOut,
             Instant::now(), cx.reduce_motion());
@@ -1970,7 +2121,12 @@ impl Render for ControlPanel {
             .on_key_down(cx.listener(move |this, ev: &gpui::KeyDownEvent, _, cx| {
                 if !this.open_requested { return; }
                 match ev.keystroke.key.as_str() {
-                    "escape" => this.set_open(false, cx),
+                    "escape" => {
+                        if let Ok(mut s) = this.state.lock() {
+                            s.dismiss_requested = true;
+                        }
+                        this.set_open(false, cx);
+                    }
                     "space" => MEDIA_CMD.store(1, Ordering::SeqCst),
                     "left" => {
                         let target = pos_ms.saturating_sub(5000);

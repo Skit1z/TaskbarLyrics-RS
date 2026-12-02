@@ -8,25 +8,34 @@ use std::sync::{Mutex, Once};
 
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, ScreenToClient, GetMonitorInfoW, MonitorFromWindow, HMONITOR, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
+    ClientToScreen, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, ScreenToClient, HMONITOR,
+    MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, EnumWindows, EnumChildWindows, FindWindowExW, FindWindowW,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, EnumChildWindows, EnumWindows, FindWindowExW, FindWindowW,
     GetAncestor, GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindow,
     GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
     KillTimer, LoadCursorW, PostMessageW, RegisterClassExW, RegisterWindowMessageW, SetParent, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage, WNDCLASSEXW, GA_ROOTOWNER,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW, TranslateMessage, WNDCLASSEXW, GA_PARENT, GA_ROOTOWNER,
     GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, MSG,
-    PBT_APMRESUMEAUTOMATIC, SM_CYSCREEN, SM_CXSCREEN, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_FRAMECHANGED, SWP_NOMOVE,
+    PBT_APMRESUMEAUTOMATIC, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
     WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_TIMER, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_DLGFRAME, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME, GA_PARENT,
+    WS_DLGFRAME, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME, WS_VISIBLE,
 };
+
+/// `place_lyrics` 的执行结果：跨进程嵌入退出或切换任务栏宿主时，DWM 会永久失效原 HWND 的
+/// DirectComposition 合成表面，必须由上层重建窗口而非原地 `SetParent`。
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum PlaceResult {
+    Placed,
+    NeedsRecreation,
+    Failed,
+}
 
 /// 显示/隐藏标题为 `title` 的窗口（托盘"显示/隐藏歌词"）。
 pub fn set_visible(title: &str, visible: bool) {
@@ -37,6 +46,58 @@ pub fn set_visible(title: &str, visible: bool) {
     }
 }
 
+/// 显示弹出窗口并重申 `HWND_TOPMOST` Z 序（避免点击任务栏后控制面板被压在后面）。
+pub fn show_topmost(title: &str) {
+    let _span = crate::panel_trace::Span::new("native show topmost");
+    let Some(hwnd) = valid_own_window(title) else { return };
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+    }
+}
+
+/// 退役即将重建的窗口：先隐藏、清空标题避免与新窗口撞名、再脱离任务栏父级并清缓存。
+pub fn retire_window(title: &str) {
+    if let Some(hwnd) = find_own_window(title) {
+        let key = hwnd.0 as isize;
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            let _ = SetWindowTextW(hwnd, windows::core::w!(""));
+            if GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_CHILD.0 as isize != 0 {
+                let _ = SetParent(hwnd, None);
+            }
+        }
+        clear_window_chrome_cache(key);
+    }
+    invalidate_cache(title);
+}
+
+/// 将指定尺寸的顶层窗口坐标夹到所在显示器的工作区内，防止浮窗或控制面板落到屏外。
+pub fn clamp_to_work_area(x: i32, y: i32, w: i32, h: i32) -> (i32, i32) {
+    let center = POINT { x: x + w / 2, y: y + h / 2 };
+    let monitor = unsafe { MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST) };
+    let work = monitor_info(monitor).map(|info| info.rcWork).unwrap_or_else(|| RECT {
+        left: 0,
+        top: 0,
+        right: unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(1),
+        bottom: unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(1),
+    });
+    clamp_rect_origin(x, y, w, h, work)
+}
+
+pub(crate) fn clamp_rect_origin(x: i32, y: i32, w: i32, h: i32, bounds: RECT) -> (i32, i32) {
+    let max_x = (bounds.right - w.max(1)).max(bounds.left);
+    let max_y = (bounds.bottom - h.max(1)).max(bounds.top);
+    (x.clamp(bounds.left, max_x), y.clamp(bounds.top, max_y))
+}
+
 /// Read-only diagnostic used by --check-taskbar, including from another process.
 pub fn overlay_is_visible() -> bool {
     diagnostic_window().is_some_and(|hwnd| unsafe { IsWindowVisible(hwnd) }.as_bool())
@@ -45,8 +106,14 @@ pub fn overlay_is_visible() -> bool {
 fn diagnostic_window() -> Option<HWND> {
     let title = windows::core::HSTRING::from(crate::OVERLAY_TITLE);
     unsafe { FindWindowW(None, &title) }.ok().or_else(|| {
-        let bar = unsafe { FindWindowW(windows::core::w!("Shell_TrayWnd"), None) }.ok()?;
-        unsafe { windows::Win32::UI::WindowsAndMessaging::FindWindowExW(Some(bar), None, None, &title) }.ok()
+        for (bar, _) in enumerate_taskbars() {
+            if let Ok(found) = unsafe { FindWindowExW(Some(bar), None, None, &title) } {
+                if !found.0.is_null() {
+                    return Some(found);
+                }
+            }
+        }
+        None
     })
 }
 
@@ -197,21 +264,53 @@ pub(crate) fn post_cover_click_for_smoke(x: i32, y: i32, double: bool) -> bool {
     }
 }
 
-/// Embed the real HWND in Explorer; floating mode restores the desktop parent.
-pub fn place_lyrics(x: i32, y: i32, w: i32, h: i32, floating: bool) -> bool {
-    let Some(hwnd) = valid_own_window(crate::OVERLAY_TITLE) else { return false };
-    let bar = unsafe { FindWindowW(windows::core::w!("Shell_TrayWnd"), None) }.ok();
-    if !floating && bar.is_none() { return false; }
+/// Embed the real HWND in Explorer; floating mode uses a fresh top-level window.
+/// Returns `NeedsRecreation` when leaving an established cross-process embedding
+/// (to floating mode or to a different taskbar HWND), because Windows permanently
+/// invalidates the HWND's DWM composition surface on reparent out of Explorer.
+pub fn place_lyrics(x: i32, y: i32, w: i32, h: i32, floating: bool) -> PlaceResult {
+    let Some(hwnd) = valid_own_window(crate::OVERLAY_TITLE) else { return PlaceResult::Failed };
+    let target_info = if floating { None } else { taskbar_target_info().or_else(taskbar_rect_ex) };
+    let target_bar = if floating {
+        None
+    } else {
+        target_info
+            .map(|info| HWND(info.hwnd as *mut core::ffi::c_void))
+            .filter(|bar| !bar.0.is_null() && unsafe { IsWindow(Some(*bar)) }.as_bool())
+            .or_else(|| unsafe { FindWindowW(windows::core::w!("Shell_TrayWnd"), None) }.ok())
+    };
+    if !floating && target_bar.is_none() {
+        return PlaceResult::Failed;
+    }
+
+    let style_before = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) };
+    let is_child = style_before & WS_CHILD.0 as isize != 0;
+    let parent = unsafe { GetAncestor(hwnd, GA_PARENT) };
+
+    // 已经嵌入 Explorer 的窗口不能原地脱离回顶层或跨任务栏换父，否则 DWM 合成表面永久黑屏/不可见。
+    if floating && is_child {
+        return PlaceResult::NeedsRecreation;
+    }
+    if let Some(bar) = target_bar {
+        if is_child && parent != bar {
+            return PlaceResult::NeedsRecreation;
+        }
+    }
+
     // Strip GPUI's initial non-client chrome before changing the parent.
     let comp = prepare_window(hwnd);
-    let parent = unsafe { GetAncestor(hwnd, GA_PARENT) };
     let mut point = POINT { x, y };
-    // 占用空间避让：优先按观察器缓存的目标任务栏（可能是副任务栏）查询，
-    // 找不到可用空隙时保持传入坐标不变。横条调 X，竖条调 Y。
-    if !floating {
-        let adjusted = match taskbar_target_info().or_else(taskbar_rect_ex) {
-            Some(info) => Some((HWND(info.hwnd as *mut core::ffi::c_void), info.rect, info.edge)),
-            None => bar.and_then(|b| {
+    let mut final_w = w.max(1);
+    let mut final_h = h.max(1);
+
+    // 占用空间避让：仅在开启 taskbar_avoidance_enabled 时生效；优先用后台 UIA 快照（Win11 精确），
+    // 避让区间均已归一化为任务栏相对坐标 [0, axis_len]，兼容负坐标/副屏。
+    if !floating && crate::config::peek(|c| c.taskbar_avoidance_enabled) {
+        let adjusted = match target_info {
+            Some(info) if HWND(info.hwnd as *mut core::ffi::c_void) == target_bar.unwrap_or_default() => {
+                Some((HWND(info.hwnd as *mut core::ffi::c_void), info.rect, info.edge))
+            }
+            _ => target_bar.and_then(|b| {
                 let mut rect = RECT::default();
                 unsafe { GetWindowRect(b, &mut rect) }.ok()?;
                 Some((b, rect, taskbar_edge(rect)))
@@ -219,43 +318,219 @@ pub fn place_lyrics(x: i32, y: i32, w: i32, h: i32, floating: bool) -> bool {
         };
         if let Some((query_bar, rect, edge)) = adjusted {
             let (axis_start, axis_end, anchor, needed) = if edge.is_vertical() {
-                (rect.top, rect.bottom, y - rect.top, h)
+                (rect.top, rect.bottom, y - rect.top, final_h)
             } else {
-                (rect.left, rect.right, x - rect.left, w)
+                (rect.left, rect.right, x - rect.left, final_w)
             };
-            if axis_end > axis_start && needed > 0 {
-                let occupied = taskbar_occupied_intervals(query_bar, edge);
-                if let Some((start, _)) =
-                    first_free_interval(&occupied, needed, axis_end - axis_start, anchor)
-                {
-                    if edge.is_vertical() {
-                        point.y = rect.top + start;
-                    } else {
-                        point.x = rect.left + start;
+            let axis_len = axis_end - axis_start;
+            if axis_len > 0 && needed > 0 {
+                if let Some(occupied) = effective_occupied_intervals(query_bar, rect, edge) {
+                    if let Some((start, end)) = first_free_interval_fitting(
+                        &occupied,
+                        needed,
+                        axis_len,
+                        anchor,
+                        MIN_TASKBAR_DISPLAY_LEN.min(needed),
+                    ) {
+                        if edge.is_vertical() {
+                            point.y = rect.top + start;
+                            final_h = (end - start).max(1);
+                        } else {
+                            point.x = rect.left + start;
+                            final_w = (end - start).max(1);
+                        }
                     }
                 }
             }
         }
     }
+
     unsafe {
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        let mut flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
         if floating {
-            if style & WS_CHILD.0 as isize != 0 {
-                if SetParent(hwnd, None).is_err() { return false; }
-                SetWindowLongPtrW(hwnd, GWL_STYLE, (style & !(WS_CHILD.0 as isize)) | WS_POPUP.0 as isize);
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let want_ex = ex | WS_EX_NOACTIVATE.0 as isize | WS_EX_TOOLWINDOW.0 as isize;
+            if ex != want_ex {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, want_ex);
+                flags |= SWP_FRAMECHANGED;
             }
-        } else if let Some(bar) = bar {
-            if parent != bar || style & WS_CHILD.0 as isize == 0 {
-                SetWindowLongPtrW(hwnd, GWL_STYLE, (style & !(WS_POPUP.0 as isize)) | WS_CHILD.0 as isize);
-                if SetParent(hwnd, Some(bar)).is_err() { return false; }
+            let want_style = (style & !(WS_CHILD.0 as isize)) | WS_POPUP.0 as isize;
+            if style != want_style {
+                SetWindowLongPtrW(hwnd, GWL_STYLE, want_style);
+                flags |= SWP_FRAMECHANGED;
             }
-            if !ScreenToClient(bar, &mut point).as_bool() { return false; }
+            let ok = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                point.x - comp.0,
+                point.y - comp.1,
+                final_w + comp.0 + comp.2,
+                final_h + comp.1 + comp.3,
+                flags,
+            )
+            .is_ok();
+            return if ok { PlaceResult::Placed } else { PlaceResult::Failed };
         }
-        let insert_after = if floating { HWND_TOPMOST } else { windows::Win32::UI::WindowsAndMessaging::HWND_TOP };
-        SetWindowPos(hwnd, Some(insert_after), point.x - comp.0, point.y - comp.1,
-            w + comp.0 + comp.2, h + comp.1 + comp.3,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW).is_ok()
+
+        let Some(bar) = target_bar else { return PlaceResult::Failed };
+        let need_attach = parent != bar || (style & WS_CHILD.0 as isize) == 0;
+        if need_attach {
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let child_ex = (ex & !(WS_EX_TOOLWINDOW.0 as isize | WS_EX_TOPMOST.0 as isize))
+                | WS_EX_NOACTIVATE.0 as isize;
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, child_ex);
+            let child_style = (style & !(WS_POPUP.0 as isize)) | WS_CHILD.0 as isize | WS_VISIBLE.0 as isize;
+            SetWindowLongPtrW(hwnd, GWL_STYLE, child_style);
+            if SetParent(hwnd, Some(bar)).is_err() {
+                return PlaceResult::Failed;
+            }
+            if GetAncestor(hwnd, GA_PARENT) != bar {
+                return PlaceResult::Failed;
+            }
+            flags |= SWP_FRAMECHANGED;
+        }
+        if !ScreenToClient(bar, &mut point).as_bool() {
+            return PlaceResult::Failed;
+        }
+        // 子窗口无非客户区边框补偿，且坐标必须夹在父任务栏客户区内避免越界裁切。
+        let mut bar_client = RECT::default();
+        if GetClientRect(bar, &mut bar_client).is_ok() {
+            let bar_w = (bar_client.right - bar_client.left).max(1);
+            let bar_h = (bar_client.bottom - bar_client.top).max(1);
+            final_w = final_w.min(bar_w);
+            final_h = final_h.min(bar_h);
+            point.x = point.x.clamp(0, (bar_w - final_w).max(0));
+            point.y = point.y.clamp(0, (bar_h - final_h).max(0));
+        }
+        let ok = SetWindowPos(
+            hwnd,
+            Some(windows::Win32::UI::WindowsAndMessaging::HWND_TOP),
+            point.x,
+            point.y,
+            final_w,
+            final_h,
+            flags,
+        )
+        .is_ok();
+        if ok {
+            restore_taskbar_child_order(hwnd, bar);
+            PlaceResult::Placed
+        } else {
+            PlaceResult::Failed
+        }
     }
+}
+
+/// Windows 11 上 Explorer 可能把 `DesktopWindowContentBridge` 提到已嵌入的子窗口之上；
+/// 在几何未变时定期调用此函数即可将歌词子窗口重新放回遮挡宿主之前。
+pub fn restore_taskbar_child_order_for_overlay() {
+    let Some(hwnd) = find_own_window(crate::OVERLAY_TITLE) else { return };
+    unsafe {
+        if GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_CHILD.0 as isize == 0 {
+            return;
+        }
+        let parent = GetAncestor(hwnd, GA_PARENT);
+        if !parent.0.is_null() {
+            restore_taskbar_child_order(hwnd, parent);
+        }
+    }
+}
+
+fn restore_taskbar_child_order(hwnd: HWND, parent: HWND) {
+    if !is_windows_11() {
+        return;
+    }
+    unsafe {
+        if GetAncestor(hwnd, GA_PARENT) != parent || !IsWindowVisible(hwnd).as_bool() {
+            return;
+        }
+        let mut window_rect = RECT::default();
+        if GetWindowRect(hwnd, &mut window_rect).is_err() {
+            return;
+        }
+        let mut parent_pid = 0u32;
+        GetWindowThreadProcessId(parent, Some(&mut parent_pid));
+        if parent_pid == 0 {
+            return;
+        }
+        let mut sibling = GetWindow(hwnd, GW_HWNDPREV).ok();
+        for _ in 0..64 {
+            let Some(curr) = sibling else { break };
+            if curr.0.is_null() {
+                break;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(curr, Some(&mut pid));
+            if pid == parent_pid && IsWindowVisible(curr).as_bool() {
+                if window_class(curr) == "Windows.UI.Composition.DesktopWindowContentBridge" {
+                    let mut sib_rect = RECT::default();
+                    if GetWindowRect(curr, &mut sib_rect).is_ok()
+                        && intersection_area(window_rect, sib_rect) > 0
+                    {
+                        let insert_after = GetWindow(curr, GW_HWNDPREV)
+                            .ok()
+                            .filter(|h| !h.0.is_null())
+                            .unwrap_or(windows::Win32::UI::WindowsAndMessaging::HWND_TOP);
+                        let _ = SetWindowPos(
+                            hwnd,
+                            Some(insert_after),
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
+                        return;
+                    }
+                }
+            }
+            sibling = GetWindow(curr, GW_HWNDPREV).ok();
+        }
+    }
+}
+
+/// 缓存判断当前系统是否为 Windows 11（Build >= 22000）。
+fn is_windows_11() -> bool {
+    static IS_WIN11: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *IS_WIN11.get_or_init(|| {
+        // 检查系统注册表 CurrentBuildNumber，避免 GetVersionEx 依赖清单。
+        use windows::Win32::System::Registry::{
+            RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
+        };
+        let mut key = HKEY::default();
+        let opened = unsafe {
+            RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                windows::core::w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"),
+                Some(0),
+                KEY_READ,
+                &mut key,
+            )
+        };
+        if opened.is_err() {
+            return true;
+        }
+        let mut buf = [0u16; 32];
+        let mut size = (buf.len() * 2) as u32;
+        let ok = unsafe {
+            RegQueryValueExW(
+                key,
+                windows::core::w!("CurrentBuildNumber"),
+                None,
+                None,
+                Some(buf.as_mut_ptr() as *mut u8),
+                Some(&mut size),
+            )
+        };
+        unsafe { let _ = RegCloseKey(key); }
+        if ok.is_err() {
+            return true;
+        }
+        let len = (size as usize / 2).min(buf.len());
+        let text = String::from_utf16_lossy(&buf[..len]);
+        text.trim_matches('\0').trim().parse::<u32>().unwrap_or(22000) >= 22000
+    })
 }
 
 /// Ask Explorer for its actual taskbar context menu at the cursor position.
@@ -334,6 +609,14 @@ pub fn window_rect(title: &str) -> Option<(i32, i32, i32, i32)> {
 /// 不需要全局低级鼠标钩子；覆盖封面与面板自身，避免打开/操作面板时误关。
 static LAST_LBUTTON: AtomicBool = AtomicBool::new(false);
 
+/// 消费当前已按下的鼠标左键沿：点击封面打开面板时调用，避免同一次点击在下一 tick 被误判为外部点击而瞬间关闭。
+pub fn consume_left_click() {
+    let down = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0;
+    if down {
+        LAST_LBUTTON.store(true, Ordering::SeqCst);
+    }
+}
+
 pub fn outside_click(panel_title: &str, overlay_title: &str) -> bool {
     let down = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0;
     let previous = LAST_LBUTTON.swap(down, Ordering::SeqCst);
@@ -344,12 +627,32 @@ pub fn outside_click(panel_title: &str, overlay_title: &str) -> bool {
     if unsafe { GetCursorPos(&mut cursor) }.is_err() {
         return false;
     }
-    let inside = |title: &str| {
+    let inside = |title: &str, pad: i32| {
         window_rect(title).is_some_and(|(x, y, w, h)| {
-            cursor.x >= x && cursor.x < x + w && cursor.y >= y && cursor.y < y + h
+            cursor.x >= x - pad
+                && cursor.x < x + w + pad
+                && cursor.y >= y - pad
+                && cursor.y < y + h + pad
         })
     };
-    !inside(panel_title) && !inside(overlay_title)
+    !inside(panel_title, 4) && !inside(overlay_title, 6)
+}
+
+type FrameInsetsMap = std::collections::HashMap<isize, (i32, i32, i32, i32)>;
+static CHROME_DONE: Mutex<Option<std::collections::HashSet<isize>>> = Mutex::new(None);
+static FRAME_COMP: Mutex<Option<FrameInsetsMap>> = Mutex::new(None);
+
+fn clear_window_chrome_cache(key: isize) {
+    if let Ok(mut done) = CHROME_DONE.lock() {
+        if let Some(set) = done.as_mut() {
+            set.remove(&key);
+        }
+    }
+    if let Ok(mut comp) = FRAME_COMP.lock() {
+        if let Some(map) = comp.as_mut() {
+            map.remove(&key);
+        }
+    }
 }
 
 /// 关闭（隐藏）窗口样式：去 DWM 边框/圆角 + 不抢焦点 + 剥离非客户区。
@@ -363,11 +666,6 @@ pub fn outside_click(panel_title: &str, overlay_title: &str) -> bool {
 /// 每次摆放按 (左,上,右,下) 补偿——客户区与目标矩形精确重合。
 fn prepare_window(hwnd: HWND) -> (i32, i32, i32, i32) {
     use std::collections::{HashMap, HashSet};
-    use std::sync::Mutex;
-    static CHROME_DONE: Mutex<Option<HashSet<isize>>> = Mutex::new(None);
-    // (left, top, right, bottom)：非客户区在窗口矩形内占用的物理像素
-    type FrameInsetsMap = HashMap<isize, (i32, i32, i32, i32)>;
-    static FRAME_COMP: Mutex<Option<FrameInsetsMap>> = Mutex::new(None);
 
     unsafe {
         let key = hwnd.0 as isize;
@@ -450,10 +748,16 @@ unsafe extern "system" fn nonactivating_proc(
         let mut rect = RECT::default();
         if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok() {
             let x = (l.0 & 0xffff) as i16 as i32;
-            let h = (rect.bottom - rect.top).max(0);
-            let cover_interactive = crate::config::peek(|c| c.enable_control_panel && c.control_panel_trigger_cover);
-            let cover_hit_right = if cover_interactive { rect.left + h + 12 } else { rect.left };
-            if x > cover_hit_right {
+            let (cover_interactive, cover_right, cover_band) = crate::config::peek(|c| {
+                let interactive = c.enable_control_panel && c.control_panel_trigger_cover && c.show_cover;
+                let right = c.appearance.cover_position == "Right";
+                let h = (rect.bottom - rect.top).max(0);
+                let dpi_scale = (h as f32 / 48.0).max(1.0);
+                let scale = c.scale_percent as f32 / 100.0;
+                let cover_px = ((c.cover_size.clamp(12.0, 200.0) + 12.0) * scale * dpi_scale).round() as i32;
+                (interactive, right, cover_px.max(h + 12))
+            });
+            if !is_cover_hit_x(x, rect.left, rect.right, cover_interactive, cover_right, cover_band) {
                 return windows::Win32::Foundation::LRESULT(HTTRANSPARENT as isize);
             }
         }
@@ -482,6 +786,25 @@ unsafe extern "system" fn nonactivating_proc(
         crate::panel_trace::mark(format_args!("native message=0x{message:04x} end elapsed_ms={:.3}", started.elapsed().as_secs_f64() * 1000.0));
     }
     result
+}
+
+fn is_cover_hit_x(
+    x: i32,
+    left: i32,
+    right: i32,
+    cover_interactive: bool,
+    cover_right: bool,
+    cover_band: i32,
+) -> bool {
+    if !cover_interactive || right <= left {
+        return false;
+    }
+    let band = cover_band.max(1).min(right - left);
+    if cover_right {
+        x >= right - band
+    } else {
+        x <= left + band
+    }
 }
 
 fn starve_panel_vsync() -> bool {
@@ -513,7 +836,11 @@ fn place_window(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
 /// Whether the real taskbar is on screen and exposed. Notification quiet state
 /// does not reliably identify borderless games (and can hide ordinary desktops).
 pub fn taskbar_is_visible() -> bool {
-    let Ok(bar) = (unsafe { FindWindowW(windows::core::w!("Shell_TrayWnd"), None) }) else {
+    let bar = taskbar_target_info()
+        .map(|info| HWND(info.hwnd as *mut core::ffi::c_void))
+        .filter(|h| !h.0.is_null() && unsafe { IsWindow(Some(*h)) }.as_bool())
+        .or_else(|| unsafe { FindWindowW(windows::core::w!("Shell_TrayWnd"), None) }.ok());
+    let Some(bar) = bar else {
         return false;
     };
     if !unsafe { IsWindowVisible(bar) }.as_bool() { return false; }
@@ -527,6 +854,9 @@ pub fn taskbar_is_visible() -> bool {
 
     let foreground = unsafe { GetForegroundWindow() };
     if foreground.0.is_null() || foreground == bar { return true; }
+    let mut fg_pid = 0u32;
+    unsafe { GetWindowThreadProcessId(foreground, Some(&mut fg_pid)) };
+    if fg_pid == std::process::id() { return true; }
     let owner = unsafe { GetAncestor(foreground, GA_ROOTOWNER) };
     let foreground = if owner.0.is_null() { foreground } else { owner };
     let mut class = [0u16; 128];
@@ -807,18 +1137,46 @@ fn foreground_monitor() -> (HMONITOR, RECT) {
     (monitor, screen)
 }
 
+fn monitor_device_name(monitor: HMONITOR) -> Option<String> {
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    if !unsafe { GetMonitorInfoW(monitor, &mut info.monitorInfo as *mut MONITORINFO) }.as_bool() {
+        return None;
+    }
+    let name = String::from_utf16_lossy(&info.szDevice)
+        .trim_end_matches('\0')
+        .to_string();
+    (!name.is_empty()).then_some(name)
+}
+
 /// 选中前景窗口所在显示器的任务栏：先比与显示器的交集面积，再比中心距离，
-/// 完全同分时优先主任务栏。算法与原版 `FindTaskbar`（641-687）一致。
+/// 完全同分时优先主任务栏。若用户配置了 `selected_display_ids`，仅从已选显示器中挑选。
 pub fn taskbar_rect_ex() -> Option<TaskbarRectInfo> {
     let bars = enumerate_taskbars();
     if bars.is_empty() {
         return None;
     }
+    let selected_ids = crate::config::peek(|c| c.selected_display_ids.clone());
+    let allowed_bars: Vec<(HWND, bool)> = if selected_ids.is_empty() {
+        bars.clone()
+    } else {
+        let filtered: Vec<(HWND, bool)> = bars
+            .iter()
+            .copied()
+            .filter(|&(hwnd, _)| {
+                let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+                monitor_device_name(monitor)
+                    .is_some_and(|name| selected_ids.iter().any(|id| id.eq_ignore_ascii_case(&name)))
+            })
+            .collect();
+        if filtered.is_empty() { bars } else { filtered }
+    };
+
     let (_target_monitor, target_rect) = foreground_monitor();
     let mut best: Option<(HWND, bool, i64, i128, RECT)> = None;
-    for (hwnd, is_primary) in bars {
+    for (hwnd, is_primary) in &allowed_bars {
         let mut rect = RECT::default();
-        if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
+        if unsafe { GetWindowRect(*hwnd, &mut rect) }.is_err() {
             continue;
         }
         let area = intersection_area(rect, target_rect);
@@ -831,14 +1189,28 @@ pub fn taskbar_rect_ex() -> Option<TaskbarRectInfo> {
             Some((_, best_primary, best_area, best_distance, _)) => {
                 area > best_area
                     || (area == best_area
-                        && (distance < best_distance || (distance == best_distance && is_primary && !best_primary)))
+                        && (distance < best_distance || (distance == best_distance && *is_primary && !best_primary)))
             }
         };
         if better {
-            best = Some((hwnd, is_primary, area, distance, rect));
+            best = Some((*hwnd, *is_primary, area, distance, rect));
         }
     }
-    let (hwnd, is_primary, _, _, rect) = best?;
+    // 前景窗口所在显示器未在已选列表中时，回退到已选列表中优先级最高的任务栏（主任务栏优先）。
+    let (hwnd, is_primary, rect) = match best {
+        Some((hwnd, is_primary, _, _, rect)) => (hwnd, is_primary, rect),
+        None => {
+            let &(hwnd, is_primary) = allowed_bars
+                .iter()
+                .find(|&&(_, primary)| primary)
+                .or_else(|| allowed_bars.first())?;
+            let mut rect = RECT::default();
+            if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
+                return None;
+            }
+            (hwnd, is_primary, rect)
+        }
+    };
     let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
     let (monitor_rect, work_area) = match monitor_info(monitor) {
         Some(info) => (info.rcMonitor, info.rcWork),
@@ -863,8 +1235,319 @@ pub fn taskbar_rect_ex() -> Option<TaskbarRectInfo> {
 // 物理像素绝对坐标，已裁剪到任务栏矩形内并按起点排序、合并重叠段。
 // ---------------------------------------------------------------------------
 
-/// 原版 `TaskbarFreeSpaceLayout` 的 8 单位安全间隙（这里按物理像素计）。
+/// 原版 `TaskbarFreeSpaceLayout` 的 8 单位安全间隙与 100 像素最小展示长度。
 const OCCUPANCY_SAFETY_GAP: i32 = 8;
+const MIN_TASKBAR_DISPLAY_LEN: i32 = 100;
+
+/// 把绝对屏幕坐标上的占用区间归一化到任务栏主轴相对坐标 `[0, axis_end - axis_start]`。
+pub(crate) fn normalize_occupied_to_relative(
+    occupied: &[(i32, i32)],
+    axis_start: i32,
+    axis_end: i32,
+) -> Vec<(i32, i32)> {
+    let total = axis_end - axis_start;
+    if total <= 0 {
+        return Vec::new();
+    }
+    let rel: Vec<(i32, i32)> = occupied
+        .iter()
+        .filter_map(|&(s, e)| {
+            let rs = (s - axis_start).clamp(0, total);
+            let re = (e - axis_start).clamp(0, total);
+            (re > rs).then_some((rs, re))
+        })
+        .collect();
+    merge_intervals(&rel)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct UiaOccupiedSnapshot {
+    bar_hwnd: isize,
+    edge: Edge,
+    axis_start: i32,
+    axis_len: i32,
+    /// 已归一化为相对任务栏起点的物理像素区间 `[0, axis_len]`。
+    intervals: Vec<(i32, i32)>,
+}
+
+static UIA_OCCUPIED_CACHE: Mutex<Option<UiaOccupiedSnapshot>> = Mutex::new(None);
+static UIA_WORKER_STARTED: Once = Once::new();
+
+/// 获取当前任务栏有效的相对占用区间（`[0, axis_len]`）。
+/// - 优先读取后台 MTA UIA 线程的精确快照（兼容 Windows 11 XAML 任务栏）。
+/// - Windows 10 无 UIA 快照时回退到归一化后的 Win32 控件枚举。
+/// - Windows 11 绝不回退到旧 Win32 `MSTaskSwWClass`/`MSTaskListWClass`（其矩形覆盖整条任务栏，会导致错位）。
+fn effective_occupied_intervals(bar: HWND, rect: RECT, edge: Edge) -> Option<Vec<(i32, i32)>> {
+    let (axis_start, axis_end) = if edge.is_vertical() {
+        (rect.top, rect.bottom)
+    } else {
+        (rect.left, rect.right)
+    };
+    let axis_len = axis_end - axis_start;
+    if axis_len <= 0 {
+        return None;
+    }
+    if let Ok(cache) = UIA_OCCUPIED_CACHE.lock() {
+        if let Some(snap) = cache.as_ref() {
+            if snap.bar_hwnd == bar.0 as isize
+                && snap.edge == edge
+                && (snap.axis_start - axis_start).abs() <= 4
+                && (snap.axis_len - axis_len).abs() <= 4
+                && !snap.intervals.is_empty()
+            {
+                return Some(snap.intervals.clone());
+            }
+        }
+    }
+    if is_windows_11() {
+        return None;
+    }
+    let raw = taskbar_occupied_intervals(bar, edge);
+    if raw.is_empty() {
+        return None;
+    }
+    let rel = normalize_occupied_to_relative(&raw, axis_start, axis_end);
+    (!rel.is_empty()).then_some(rel)
+}
+
+fn start_uia_worker() {
+    UIA_WORKER_STARTED.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("taskbar-uia-occupancy".to_string())
+            .spawn(uia_occupancy_loop);
+    });
+}
+
+fn uia_occupancy_loop() {
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+        COINIT_MULTITHREADED,
+    };
+    use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
+
+    let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+    let automation: Option<IUIAutomation> = unsafe {
+        CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()
+    };
+    let Some(automation) = automation else {
+        if com_ok {
+            unsafe { CoUninitialize() };
+        }
+        return;
+    };
+
+    let mut last_gen = 0u64;
+    loop {
+        let active = !crate::ui::FLOATING_MODE.load(Ordering::Relaxed)
+            && crate::config::peek(|c| c.taskbar_avoidance_enabled);
+        if active {
+            if let Some(info) = taskbar_target_info().or_else(taskbar_rect_ex) {
+                let bar = HWND(info.hwnd as *mut core::ffi::c_void);
+                if !bar.0.is_null() && unsafe { IsWindow(Some(bar)) }.as_bool() {
+                    if let Some(rel) = read_uia_occupied_relative(&automation, bar, info.rect, info.edge) {
+                        let (axis_start, axis_end) = if info.edge.is_vertical() {
+                            (info.rect.top, info.rect.bottom)
+                        } else {
+                            (info.rect.left, info.rect.right)
+                        };
+                        let next = UiaOccupiedSnapshot {
+                            bar_hwnd: info.hwnd,
+                            edge: info.edge,
+                            axis_start,
+                            axis_len: axis_end - axis_start,
+                            intervals: rel,
+                        };
+                        let mut changed = false;
+                        if let Ok(mut cache) = UIA_OCCUPIED_CACHE.lock() {
+                            if cache.as_ref() != Some(&next) {
+                                *cache = Some(next);
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            TASKBAR_TARGET_GENERATION.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                }
+            }
+        }
+        // 显示变化时快速复查；稳态按 500ms 轮询，浮窗/关闭避让时退避至 1000ms。
+        let sleep_total_ms = if active { 500 } else { 1000 };
+        let mut slept = 0;
+        while slept < sleep_total_ms {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            slept += 100;
+            let curr_gen = TASKBAR_GENERATION.load(Ordering::Relaxed);
+            if curr_gen != last_gen {
+                last_gen = curr_gen;
+                break;
+            }
+        }
+    }
+}
+
+/// 通过 Windows UI Automation 读取任务栏内 Explorer 拥有的可见交互控件占用区间（归一化至 `[0, axis_len]`）。
+/// 对齐原版 `NativeTaskbarAutomation.ReadOccupiedBounds`：只进入 Explorer 拥有的直接子宿主，
+/// 绝不遍历嵌入任务栏的第三方窗口（含本程序自己的 GPUI 歌词窗口）。
+fn read_uia_occupied_relative(
+    automation: &windows::Win32::UI::Accessibility::IUIAutomation,
+    bar: HWND,
+    bar_rect: RECT,
+    edge: Edge,
+) -> Option<Vec<(i32, i32)>> {
+    use windows::Win32::System::Ole::{
+        SafeArrayAccessData, SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayUnaccessData,
+    };
+    use windows::Win32::System::Variant::{VARIANT, VT_ARRAY, VT_R8};
+    use windows::Win32::UI::Accessibility::{
+        AutomationElementMode_None, TreeScope_Children, TreeScope_Descendants, TreeScope_Element,
+        UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
+        UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_EditControlTypeId,
+        UIA_IsOffscreenPropertyId, UIA_ListItemControlTypeId, UIA_ProcessIdPropertyId,
+        UIA_SplitButtonControlTypeId,
+    };
+
+    let (axis_start, axis_end) = if edge.is_vertical() {
+        (bar_rect.top, bar_rect.bottom)
+    } else {
+        (bar_rect.left, bar_rect.right)
+    };
+    if axis_end <= axis_start {
+        return None;
+    }
+
+    let mut owner_pid = 0u32;
+    unsafe { GetWindowThreadProcessId(bar, Some(&mut owner_pid)) };
+    if owner_pid == 0 {
+        return None;
+    }
+
+    let root = unsafe { automation.ElementFromHandle(bar) }.ok()?;
+    let explorer_only = unsafe {
+        automation.CreatePropertyCondition(UIA_ProcessIdPropertyId, &VARIANT::from(owner_pid as i32))
+    }
+    .ok()?;
+    let visible = unsafe {
+        automation.CreatePropertyCondition(UIA_IsOffscreenPropertyId, &VARIANT::from(false))
+    }
+    .ok()?;
+
+    let interactive_types = [
+        UIA_ButtonControlTypeId.0 as i32,
+        UIA_CheckBoxControlTypeId.0 as i32,
+        UIA_SplitButtonControlTypeId.0 as i32,
+        UIA_EditControlTypeId.0 as i32,
+        UIA_ListItemControlTypeId.0 as i32,
+        UIA_ComboBoxControlTypeId.0 as i32,
+    ];
+    let mut interactive = unsafe {
+        automation.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(interactive_types[0]))
+    }
+    .ok()?;
+    for &ct in &interactive_types[1..] {
+        let next = unsafe {
+            automation.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(ct))
+        }
+        .ok()?;
+        interactive = unsafe { automation.CreateOrCondition(&interactive, &next) }.ok()?;
+    }
+    let vis_interactive = unsafe { automation.CreateAndCondition(&visible, &interactive) }.ok()?;
+    let controls_cond = unsafe { automation.CreateAndCondition(&explorer_only, &vis_interactive) }.ok()?;
+
+    let cache = unsafe { automation.CreateCacheRequest() }.ok()?;
+    unsafe {
+        cache.AddProperty(UIA_BoundingRectanglePropertyId).ok()?;
+        cache.SetTreeScope(TreeScope_Element).ok()?;
+        cache.SetAutomationElementMode(AutomationElementMode_None).ok()?;
+    }
+
+    let mut raw: Vec<(i32, i32)> = Vec::new();
+    let extract_rect = |val: &VARIANT| -> Option<RECT> {
+        let vt = unsafe { val.Anonymous.Anonymous.vt };
+        if (vt.0 & VT_ARRAY.0) == 0 || (vt.0 & VT_R8.0) == 0 {
+            return None;
+        }
+        let psa = unsafe { val.Anonymous.Anonymous.Anonymous.parray };
+        if psa.is_null() {
+            return None;
+        }
+        let lbound = unsafe { SafeArrayGetLBound(psa, 1) }.ok()?;
+        let ubound = unsafe { SafeArrayGetUBound(psa, 1) }.ok()?;
+        if ubound - lbound + 1 < 4 {
+            return None;
+        }
+        let mut data: *mut core::ffi::c_void = core::ptr::null_mut();
+        unsafe { SafeArrayAccessData(psa, &mut data) }.ok()?;
+        let coords = unsafe { core::slice::from_raw_parts(data as *const f64, 4) };
+        let res = if coords.iter().all(|v| v.is_finite()) && coords[2] > 0.0 && coords[3] > 0.0 {
+            Some(RECT {
+                left: coords[0].floor() as i32,
+                top: coords[1].floor() as i32,
+                right: (coords[0] + coords[2]).ceil() as i32,
+                bottom: (coords[1] + coords[3]).ceil() as i32,
+            })
+        } else {
+            None
+        };
+        let _ = unsafe { SafeArrayUnaccessData(psa) };
+        res
+    };
+
+    let mut push_rect = |r: RECT| {
+        let intersects = r.right > bar_rect.left
+            && r.left < bar_rect.right
+            && r.bottom > bar_rect.top
+            && r.top < bar_rect.bottom;
+        if intersects {
+            if let Some(span) = projected_interval(r, edge, axis_start, axis_end) {
+                // 过滤几乎覆盖整条任务栏的容器节点，避免误把背景容器当成图标占用。
+                let span_len = span.1 - span.0;
+                let total_len = axis_end - axis_start;
+                if total_len > 0 && span_len < (total_len * 9 / 10) {
+                    raw.push(span);
+                }
+            }
+        }
+    };
+
+    let hosts = unsafe { root.FindAll(TreeScope_Children, &explorer_only) }.ok()?;
+    let host_count = unsafe { hosts.Length() }.ok()?;
+    for hi in 0..host_count {
+        let Ok(host) = (unsafe { hosts.GetElement(hi) }) else { continue };
+        if let (Ok(ct_v), Ok(off_v)) = (
+            unsafe { host.GetCurrentPropertyValue(UIA_ControlTypePropertyId) },
+            unsafe { host.GetCurrentPropertyValue(UIA_IsOffscreenPropertyId) },
+        ) {
+            let ct = i32::try_from(&ct_v).unwrap_or(-1);
+            let off = bool::try_from(&off_v).unwrap_or(true);
+            if !off && interactive_types.contains(&ct) {
+                if let Ok(rect_v) = unsafe { host.GetCurrentPropertyValue(UIA_BoundingRectanglePropertyId) } {
+                    if let Some(r) = extract_rect(&rect_v) {
+                        push_rect(r);
+                    }
+                }
+            }
+        }
+        if let Ok(controls) = unsafe { host.FindAllBuildCache(TreeScope_Descendants, &controls_cond, &cache) } {
+            let count = unsafe { controls.Length() }.unwrap_or(0);
+            for idx in 0..count {
+                if let Ok(ctrl) = unsafe { controls.GetElement(idx) } {
+                    if let Ok(rect_v) = unsafe { ctrl.GetCachedPropertyValue(UIA_BoundingRectanglePropertyId) } {
+                        if let Some(r) = extract_rect(&rect_v) {
+                            push_rect(r);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if raw.is_empty() {
+        return None;
+    }
+    let rel = normalize_occupied_to_relative(&raw, axis_start, axis_end);
+    (!rel.is_empty()).then_some(rel)
+}
 
 /// 合并同轴占用区间：排序后把重叠或相接的段并为一个。
 pub(crate) fn merge_intervals(intervals: &[(i32, i32)]) -> Vec<(i32, i32)> {
@@ -1014,7 +1697,20 @@ pub fn first_free_interval(
     total: i32,
     anchor: i32,
 ) -> Option<(i32, i32)> {
-    if needed <= 0 || total <= 0 || needed > total {
+    first_free_interval_fitting(occupied, needed, total, anchor, needed)
+}
+
+/// 与原版 `TaskbarFreeSpaceLayout.TryPlace` 对齐：若空闲缝隙宽度介于 `[min_length, needed)`，
+/// 允许收缩窗口长度以贴合空白区（避免直接重叠任务栏图标）；找不到至少 `min_length` 的空隙时返回 None。
+pub fn first_free_interval_fitting(
+    occupied: &[(i32, i32)],
+    needed: i32,
+    total: i32,
+    anchor: i32,
+    min_length: i32,
+) -> Option<(i32, i32)> {
+    let min_len = min_length.max(1);
+    if needed <= 0 || total <= 0 || needed < min_len || min_len > total {
         return None;
     }
     let mut blocked: Vec<(i32, i32)> = Vec::with_capacity(occupied.len());
@@ -1032,31 +1728,34 @@ pub fn first_free_interval(
     }
     let blocked = merge_intervals(&blocked);
 
-    let mut best: Option<(i32, i32)> = None; // (start, distance)
+    let mut best: Option<(i32, i32, i32)> = None; // (start, length, distance)
     let mut gap_start = 0;
     for &(start, end) in &blocked {
-        consider_gap(gap_start, start, needed, total, anchor, &mut best);
+        consider_gap(gap_start, start, needed, min_len, total, anchor, &mut best);
         gap_start = end;
     }
-    consider_gap(gap_start, total, needed, total, anchor, &mut best);
+    consider_gap(gap_start, total, needed, min_len, total, anchor, &mut best);
 
-    best.map(|(start, _)| (start, start + needed))
+    best.map(|(start, len, _)| (start, start + len))
 }
 
 fn consider_gap(
     gap_start: i32,
     gap_end: i32,
     needed: i32,
+    min_length: i32,
     total: i32,
     anchor: i32,
-    best: &mut Option<(i32, i32)>,
+    best: &mut Option<(i32, i32, i32)>,
 ) {
-    if gap_end.saturating_sub(gap_start) < needed {
+    let gap_len = gap_end.saturating_sub(gap_start);
+    if gap_len < min_length {
         return;
     }
-    let candidate = anchor.clamp(gap_start, gap_end - needed);
+    let length = needed.min(gap_len);
+    let candidate = anchor.clamp(gap_start, gap_end - length);
     // 与原版 CompareDistance 一致：anchor<0 取最靠前，anchor>total 取最靠后，
-    // 其余取离 anchor 最近的段；同距离时取起点更小的（稳定）。
+    // 其余取离 anchor 最近的段；同距离时优先更宽的空隙，再取起点更小的（稳定）。
     let distance = if anchor < 0 {
         candidate
     } else if anchor > total {
@@ -1066,12 +1765,14 @@ fn consider_gap(
     };
     let better = match *best {
         None => true,
-        Some((best_start, best_distance)) => {
-            distance < best_distance || (distance == best_distance && candidate < best_start)
+        Some((best_start, best_len, best_distance)) => {
+            distance < best_distance
+                || (distance == best_distance
+                    && (length > best_len || (length == best_len && candidate < best_start)))
         }
     };
     if better {
-        *best = Some((candidate, distance));
+        *best = Some((candidate, length, distance));
     }
 }
 
@@ -1099,6 +1800,7 @@ pub fn start_taskbar_observer() {
             .name("taskbar-observer".to_string())
             .spawn(observer_loop);
     });
+    start_uia_worker();
 }
 
 /// 当前任务栏/显示器环境代数；每次相关通知递增。供 UI 侧缓存失效使用。
@@ -1468,6 +2170,44 @@ mod taskbar_avoidance_tests {
         // anchor>total：最靠后的间隙优先。
         assert_eq!(first_free_interval(&occupied, 50, 500, 999), Some((450, 500)));
     }
+
+    #[test]
+    fn normalize_occupied_handles_secondary_monitor_origins() {
+        // 右侧副屏任务栏 [1920, 3840]，图标占用 [1920, 2100] 与 [3600, 3840]
+        let rel = normalize_occupied_to_relative(&[(1920, 2100), (3600, 3840)], 1920, 3840);
+        assert_eq!(rel, vec![(0, 180), (1680, 1920)]);
+        assert_eq!(first_free_interval(&rel, 420, 1920, 0), Some((188, 608)));
+
+        // 左侧负坐标副屏 [-1920, 0]，图标占用 [-1920, -1700]
+        let neg = normalize_occupied_to_relative(&[(-1920, -1700)], -1920, 0);
+        assert_eq!(neg, vec![(0, 220)]);
+        assert_eq!(first_free_interval(&neg, 420, 1920, 0), Some((228, 648)));
+    }
+
+    #[test]
+    fn first_free_interval_fitting_shrinks_into_narrower_gap() {
+        // 居中任务栏图标 [600, 1320]，左侧空白 [0, 592] 可以放下 420；若申请 700 则收缩到 592。
+        let occupied = [(600, 1320), (1650, 1920)];
+        assert_eq!(first_free_interval_fitting(&occupied, 700, 1920, 0, 100), Some((0, 592)));
+        assert_eq!(first_free_interval_fitting(&occupied, 420, 1920, 0, 100), Some((0, 420)));
+    }
+
+    #[test]
+    fn cover_hit_test_supports_both_left_and_right_cover_positions() {
+        assert!(is_cover_hit_x(110, 100, 520, true, false, 60));
+        assert!(!is_cover_hit_x(200, 100, 520, true, false, 60));
+        assert!(is_cover_hit_x(500, 100, 520, true, true, 60));
+        assert!(!is_cover_hit_x(110, 100, 520, true, true, 60));
+        assert!(!is_cover_hit_x(110, 100, 520, false, false, 60));
+    }
+
+    #[test]
+    fn clamp_rect_origin_keeps_windows_inside_work_area() {
+        let work = RECT { left: 0, top: 0, right: 1920, bottom: 1032 };
+        assert_eq!(clamp_rect_origin(-50, -20, 420, 48, work), (0, 0));
+        assert_eq!(clamp_rect_origin(1800, 1010, 420, 48, work), (1500, 984));
+        assert_eq!(clamp_rect_origin(200, 300, 420, 48, work), (200, 300));
+    }
 }
 
 #[cfg(test)]
@@ -1568,8 +2308,11 @@ fn find_own_window(title: &str) -> Option<HWND> {
     };
     unsafe { EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut _ as isize)).ok() };
     if ctx.found.is_none() {
-        if let Ok(bar) = unsafe { FindWindowW(windows::core::w!("Shell_TrayWnd"), None) } {
+        for (bar, _) in enumerate_taskbars() {
             let _ = unsafe { EnumChildWindows(Some(bar), Some(enum_proc), LPARAM(&mut ctx as *mut _ as isize)) };
+            if ctx.found.is_some() {
+                break;
+            }
         }
     }
     if let Some(hwnd) = ctx.found {

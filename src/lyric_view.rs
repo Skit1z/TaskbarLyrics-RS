@@ -1,5 +1,7 @@
 //! Fixed lyric viewport, feathered scan masks, retained line transitions.
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::{self as gpui, px, point, size, Bounds, IntoElement, Styled};
@@ -94,6 +96,8 @@ pub struct Presentation {
     current: Option<Frame>,
     outgoing: Option<Frame>,
     started: Option<Instant>,
+    line_shown_at: Option<Instant>,
+    overflowing: Arc<AtomicBool>,
 }
 
 impl Presentation {
@@ -109,13 +113,20 @@ impl Presentation {
                     && frame.position_ms.abs_diff(old.position_ms) < 1_000;
                 self.outgoing = adjacent.then(|| old.clone());
                 self.started = adjacent.then_some(now);
+                self.line_shown_at = Some(now);
             }
+        } else {
+            self.line_shown_at = Some(now);
         }
         self.current = Some(frame);
         if !self.animating(now) {
             self.outgoing = None;
             self.started = None;
         }
+    }
+
+    pub fn is_scrolling(&self) -> bool {
+        self.overflowing.load(Ordering::Relaxed)
     }
 
     fn duration(&self) -> Duration {
@@ -134,6 +145,8 @@ impl Presentation {
         let current = self.current.clone();
         let outgoing = self.outgoing.clone();
         let started = self.started;
+        let line_shown_at = self.line_shown_at.unwrap_or(now);
+        let overflowing = Arc::clone(&self.overflowing);
         let duration = self.duration();
         // 布局尺寸随配置（基础字号）变化；副行空文本时 Row::paint 自行跳过
         let (main_size, sub_size, main_h, sub_h) = layout_metrics();
@@ -141,11 +154,15 @@ impl Presentation {
         gpui::canvas(
             |_, _, _| {},
             move |bounds, _, window, cx| {
-                let Some(current) = current else { return };
+                let Some(current) = current else {
+                    overflowing.store(false, Ordering::Relaxed);
+                    return;
+                };
                 // Same gpui API ui.rs uses. Reduced motion keeps the static
                 // lyrics but drops the roll, promotion and scroll transitions.
                 let reduce_motion = cx.reduce_motion();
                 let outgoing = if reduce_motion { None } else { outgoing };
+                let elapsed_ms = now.saturating_duration_since(line_shown_at).as_millis() as u64;
                 let t = if reduce_motion || started.is_none() {
                     1.0
                 } else {
@@ -211,11 +228,15 @@ impl Presentation {
                         rows.push(Row::secondary(&current, top / scale + main_h, sub_size, sub_h, 1.0));
                     }
                 }
+                let mut any_overflow = false;
                 window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
                     for row in rows {
-                        row.paint(bounds, colors, scale, !reduce_motion, window, cx);
+                        if row.paint(bounds, colors, scale, !reduce_motion, elapsed_ms, window, cx) {
+                            any_overflow = true;
+                        }
                     }
                 });
+                overflowing.store(any_overflow, Ordering::Relaxed);
             },
         ).w_full().h_full().into_any_element()
     }
@@ -304,6 +325,8 @@ struct Row {
     text: String,
     words: Option<Vec<Word>>,
     position_ms: u64,
+    line_start_ms: u64,
+    line_duration_ms: Option<u64>,
     y: f32,
     font_size: f32,
     height: f32,
@@ -312,11 +335,21 @@ struct Row {
 }
 
 impl Row {
+    fn frame_duration_ms(frame: &Frame) -> Option<u64> {
+        let end = frame
+            .next_start
+            .filter(|&n| n > frame.line.start_ms)
+            .or_else(|| (frame.line.end_ms > frame.line.start_ms).then_some(frame.line.end_ms))?;
+        Some(end.saturating_sub(frame.line.start_ms))
+    }
+
     fn primary(frame: &Frame, y: f32, font_size: f32, height: f32, opacity: f32) -> Self {
         Self {
             text: frame.line.words.iter().map(|w| w.text.as_str()).collect(),
             words: frame.scan.then(|| frame.line.words.clone()),
             position_ms: frame.position_ms,
+            line_start_ms: frame.line.start_ms,
+            line_duration_ms: Self::frame_duration_ms(frame),
             y,
             font_size,
             height,
@@ -327,15 +360,23 @@ impl Row {
 
     fn secondary(frame: &Frame, y: f32, font_size: f32, height: f32, opacity: f32) -> Self {
         Self {
-            text: frame.secondary.clone(), words: None, position_ms: 0, y,
-            font_size, height, opacity, secondary: true,
+            text: frame.secondary.clone(),
+            words: None,
+            position_ms: frame.position_ms,
+            line_start_ms: frame.line.start_ms,
+            line_duration_ms: Self::frame_duration_ms(frame),
+            y,
+            font_size,
+            height,
+            opacity,
+            secondary: true,
         }
     }
 
     fn paint(self, bounds: Bounds<gpui::Pixels>, colors: Colors, scale: f32, motion: bool,
-             window: &mut gpui::Window, cx: &mut gpui::App) {
+             elapsed_ms: u64, window: &mut gpui::Window, cx: &mut gpui::App) -> bool {
         let row_alpha = (self.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
-        if self.text.is_empty() || row_alpha == 0 { return; }
+        if self.text.is_empty() || row_alpha == 0 { return false; }
         // Keep settled small text on the physical pixel grid. During line
         // promotion retain finer size steps so the preview grows smoothly.
         let device_scale = window.scale_factor();
@@ -350,15 +391,27 @@ impl Row {
         });
         let base_color = if self.secondary { colors.secondary } else { colors.base };
         let probe = shape(window, &self.text, font_size, base_color, row_alpha);
+        let content_w = f32::from(probe.width());
+        let viewport_w = f32::from(bounds.size.width);
+        let overflow = (content_w - viewport_w).max(0.0);
         let scan_head = self.words.as_ref().map(|words| {
             scan_head(words, self.position_ms, |index| f32::from(probe.x_for_index(index)))
         });
-        let scroll = if motion {
-            scan_head.map(|head| {
-                scroll_offset(head, f32::from(probe.width()), f32::from(bounds.size.width))
-            }).unwrap_or(0.0)
-        } else { 0.0 };
-        let free = (f32::from(bounds.size.width) - f32::from(probe.width())).max(0.0);
+        let scroll = if motion && overflow > 1.0 {
+            if let Some(head) = scan_head {
+                scroll_offset(head, content_w, viewport_w)
+            } else {
+                let line_elapsed = if self.line_duration_ms.is_some() && self.position_ms >= self.line_start_ms {
+                    self.position_ms.saturating_sub(self.line_start_ms)
+                } else {
+                    elapsed_ms
+                };
+                marquee_scroll_offset(line_elapsed, self.line_duration_ms, content_w, viewport_w)
+            }
+        } else {
+            0.0
+        };
+        let free = (viewport_w - content_w).max(0.0);
         let align_offset = crate::config::peek(|c| match c.appearance.alignment.as_str() { "Center" => free / 2.0, "Right" => free, _ => 0.0 });
         let origin = point(
             px(snap_pixel(f32::from(bounds.origin.x) + align_offset - scroll, device_scale)),
@@ -380,13 +433,14 @@ impl Row {
         let split = scan_head.map(|head| {
             f32::from(px(snap_pixel(f32::from(origin.x) + head, device_scale))).clamp(left, right)
         }).unwrap_or(left);
+        let show_edge_fade = motion && overflow > 1.0;
         // Most frames have no scan or edge fade. Reuse the already-shaped probe.
-        if scan_head.is_none() && scroll == 0.0 {
+        if scan_head.is_none() && !show_edge_fade {
             let _ = probe.paint(origin, line_height, gpui::TextAlign::Left, None, window, cx);
-            return;
+            return false;
         }
         let stripes = bands(left, right, split, half, edge_width(device_scale),
-            motion && scroll > 0.0, scan_head.is_some());
+            show_edge_fade, scan_head.is_some());
         // Paint each glyph once in a stripe. Two translucent copies (base + sung)
         // compound antialias coverage and darken/thicken the scan boundary.
         let mut shapes: HashMap<(u32, u8), gpui::ShapedLine> = HashMap::new();
@@ -401,6 +455,7 @@ impl Row {
                 let _ = line.paint(origin, line_height, gpui::TextAlign::Left, None, window, cx);
             });
         }
+        overflow > 1.0
     }
 }
 
@@ -452,6 +507,43 @@ fn scroll_offset(head: f32, content: f32, viewport: f32) -> f32 {
     (head - viewport * 0.65).clamp(0.0, (content - viewport).max(0.0))
 }
 
+/// 非逐字模式（普通 LRC、关闭逐字扫描、翻译/副行或超长歌名）的平滑横向滚动偏移。
+/// 有明确行时长时按行进度起停（头尾各留约 15% 停顿，中段平滑滚完）；
+/// 无行时长时按 45px/s 匀速往返停顿滚动。
+fn marquee_scroll_offset(
+    elapsed_ms: u64,
+    line_duration_ms: Option<u64>,
+    content: f32,
+    viewport: f32,
+) -> f32 {
+    let overflow = (content - viewport).max(0.0);
+    if overflow <= 1.0 {
+        return 0.0;
+    }
+    if let Some(dur) = line_duration_ms.filter(|&d| d >= 800) {
+        let dur_f = dur as f32;
+        let lead_in = (dur_f * 0.15).clamp(250.0, 900.0);
+        let lead_out = (dur_f * 0.15).clamp(250.0, 900.0);
+        let travel_ms = (dur_f - lead_in - lead_out).max(300.0);
+        let t = ((elapsed_ms as f32 - lead_in) / travel_ms).clamp(0.0, 1.0);
+        return overflow * t;
+    }
+    // 无时长：起点停 1000ms → 45px/s 滚到末尾 → 末尾停 1200ms → 回到起点循环
+    const PAUSE_START_MS: f32 = 1000.0;
+    const PAUSE_END_MS: f32 = 1200.0;
+    const SPEED_PX_PER_SEC: f32 = 45.0;
+    let travel_ms = (overflow / SPEED_PX_PER_SEC * 1000.0).max(1200.0);
+    let cycle = PAUSE_START_MS + travel_ms + PAUSE_END_MS;
+    let phase = (elapsed_ms as f32) % cycle;
+    if phase <= PAUSE_START_MS {
+        0.0
+    } else if phase >= PAUSE_START_MS + travel_ms {
+        overflow
+    } else {
+        overflow * ((phase - PAUSE_START_MS) / travel_ms)
+    }
+}
+
 fn bezier_ease(t: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
     let sample = |s: f32, a: f32, b: f32| 3.0 * (1.0 - s).powi(2) * s * a + 3.0 * (1.0 - s) * s * s * b + s.powi(3);
     let (mut lo, mut hi) = (0.0, 1.0);
@@ -495,6 +587,22 @@ mod tests {
         assert_eq!(scroll_offset(65.5, 500.0, 100.0), 0.5);
         assert_eq!(scroll_offset(500.0, 500.0, 100.0), 400.0);
         assert_eq!(scroll_offset(80.0, 80.0, 100.0), 0.0);
+    }
+
+    #[test]
+    fn non_word_overflowing_lines_scroll_smoothly_across_duration_and_loop_without_duration() {
+        // 不溢出时不滚动
+        assert_eq!(marquee_scroll_offset(1500, Some(4000), 100.0, 200.0), 0.0);
+        // 4000ms 行：前 600ms 停在起点，中段 2800ms 平滑滚完 140px，末尾停在 140px
+        assert_eq!(marquee_scroll_offset(0, Some(4000), 340.0, 200.0), 0.0);
+        assert_eq!(marquee_scroll_offset(500, Some(4000), 340.0, 200.0), 0.0);
+        let mid = marquee_scroll_offset(2000, Some(4000), 340.0, 200.0);
+        assert!((mid - 70.0).abs() < 1.0, "expected ~70px at midpoint, got {mid}");
+        assert_eq!(marquee_scroll_offset(3600, Some(4000), 340.0, 200.0), 140.0);
+        // 无时长时：起点停顿 -> 滚动 -> 终点停顿
+        assert_eq!(marquee_scroll_offset(500, None, 340.0, 200.0), 0.0);
+        let looping = marquee_scroll_offset(2500, None, 340.0, 200.0);
+        assert!(looping > 0.0 && looping < 140.0, "expected mid-scroll, got {looping}");
     }
 
     #[test]

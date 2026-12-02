@@ -192,28 +192,11 @@ fn main() {
                 size: size(px(420.0), px((rect.bottom - rect.top) as f32)),
             }
         }).unwrap_or_else(|| Bounds::centered(None, size(px(420.0), px(48.0)), cx));
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(initial_bounds)),
-            titlebar: Some(TitlebarOptions {
-                title: Some(OVERLAY_TITLE.into()),
-                appears_transparent: true,
-                ..Default::default()
-            }),
-            focus: false,
-            kind: WindowKind::PopUp,
-            is_movable: false,
-            is_resizable: false,
-            window_background: WindowBackgroundAppearance::Transparent,
-            ..Default::default()
-        };
 
-        let opened = cx.open_window(options, |_window, cx| cx.new(|_| ui::LyricOverlay::new()));
-        let Ok(handle) = opened else {
+        let Some(handle) = ui::LyricOverlay::open_window(cx, ui::LyricOverlay::new(), initial_bounds) else {
             crate::log_error!("failed to open overlay window");
             return;
         };
-
-        let _ = handle.update(cx, |overlay, window, cx| overlay.start(window, cx));
         if std::env::args().any(|a| a == "--smoke-panel" || a == "--probe-panel" || a == "--stress-panel") {
             let _ = handle.update(cx, |overlay, _, cx| overlay.smoke_panel(cx));
         }
