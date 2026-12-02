@@ -144,7 +144,13 @@ pub fn sync(visible: bool, dpi: f32) {
         let target = (x, y, cover, cover);
         let already_shown = IsWindowVisible(unlock).as_bool();
         let unchanged = LAST_TARGET_RECT.lock().ok().is_some_and(|g| *g == Some(target));
-        if !already_shown || !unchanged {
+        let covered_by_taskbar = already_shown && {
+            let center = POINT { x: x + cover / 2, y: y + cover / 2 };
+            let hit = WindowFromPoint(center);
+            hit != unlock
+                && (hit == owner || GetAncestor(hit, GA_ROOT) == GetAncestor(owner, GA_ROOT))
+        };
+        if !already_shown || !unchanged || covered_by_taskbar {
             let _ = SetWindowPos(
                 unlock,
                 Some(HWND_TOPMOST),

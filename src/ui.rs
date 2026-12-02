@@ -1123,7 +1123,7 @@ impl LyricOverlay {
     }
 
     fn desired_cover_spec(&self) -> Option<CoverSpec> {
-        if !self.overlay_shown || self.track.is_none() { return None; }
+        if self.track.is_none() { return None; }
         config::peek(|c| {
             let panel = if c.floating_mode { c.enable_floating_control_panel } else { c.enable_control_panel };
             if !c.show_cover && !panel { return None; }
