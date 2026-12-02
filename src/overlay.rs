@@ -736,32 +736,7 @@ unsafe extern "system" fn nonactivating_proc(
 ) -> windows::Win32::Foundation::LRESULT {
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{WM_MOUSEACTIVATE, MA_NOACTIVATE,
-        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK, WM_NCDESTROY, WM_ACTIVATE, WM_SHOWWINDOW,
-        WM_NCHITTEST, HTTRANSPARENT};
-    // 任务栏嵌入模式下，未开启“歌词区触发控制面板”时让非封面区域返回 HTTRANSPARENT，
-    // 使右键/左键原生穿透至 Windows 11 任务栏（可直接弹出“任务管理器 / 任务栏设置”菜单）。
-    if is_panel == 0
-        && message == WM_NCHITTEST
-        && !crate::ui::FLOATING_MODE.load(std::sync::atomic::Ordering::Relaxed)
-        && !crate::config::peek(|c| c.enable_control_panel && c.control_panel_trigger_lyrics)
-    {
-        let mut rect = RECT::default();
-        if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok() {
-            let x = (l.0 & 0xffff) as i16 as i32;
-            let (cover_interactive, cover_right, cover_band) = crate::config::peek(|c| {
-                let interactive = c.enable_control_panel && c.control_panel_trigger_cover && c.show_cover;
-                let right = c.appearance.cover_position == "Right";
-                let h = (rect.bottom - rect.top).max(0);
-                let dpi_scale = (h as f32 / 48.0).max(1.0);
-                let scale = c.scale_percent as f32 / 100.0;
-                let cover_px = ((c.cover_size.clamp(12.0, 200.0) + 12.0) * scale * dpi_scale).round() as i32;
-                (interactive, right, cover_px.max(h + 12))
-            });
-            if !is_cover_hit_x(x, rect.left, rect.right, cover_interactive, cover_right, cover_band) {
-                return windows::Win32::Foundation::LRESULT(HTTRANSPARENT as isize);
-            }
-        }
-    }
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK, WM_NCDESTROY, WM_ACTIVATE, WM_SHOWWINDOW};
     let click = matches!(message, WM_MOUSEACTIVATE | WM_LBUTTONDOWN | WM_LBUTTONDBLCLK);
     if click { crate::panel_trace::input(); }
     let traced = matches!(message, WM_MOUSEACTIVATE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_ACTIVATE | WM_SHOWWINDOW);

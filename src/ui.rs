@@ -851,6 +851,26 @@ impl LyricOverlay {
 
         if self.tick.is_multiple_of(2) { self.sync_visibility(window, cx); }
         crate::floating_lock::sync(self.overlay_shown, self.device_scale);
+        if crate::floating_lock::take_embedded_cover_click() {
+            if !FLOATING_MODE.load(Ordering::SeqCst)
+                && config::peek(|c| c.enable_control_panel && c.control_panel_trigger_cover && c.control_panel_trigger_method != "Hover")
+            {
+                self.toggle_panel(cx);
+            }
+        }
+        if !FLOATING_MODE.load(Ordering::SeqCst) && crate::floating_lock::cover_target_active() {
+            let hovered = crate::floating_lock::hovered();
+            if hovered != self.cover_hovered {
+                self.cover_hovered = hovered;
+                if hovered && config::peek(|c| c.enable_control_panel && c.control_panel_trigger_cover) {
+                    self.prepare_panel(cx);
+                    if config::peek(|c| c.control_panel_trigger_method == "Hover") && !self.panel_open {
+                        self.toggle_panel(cx);
+                    }
+                }
+                self.notify_visible(cx);
+            }
+        }
         if config::peek(|c| c.floating_locked) && self.floating_expanded {
             self.floating_expanded = false; self.placement = None;
         }
