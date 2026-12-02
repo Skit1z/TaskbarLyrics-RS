@@ -325,6 +325,9 @@ Function InstallPageCreate
   Pop $R3
   ${NSD_CreateIcon} $R2 $R3 $R1 $R1 ""
   Pop $hIconImg
+  Push 0
+  Push $hIconImg
+  Call PaintControl
   System::Call 'user32::LoadImageW(p 0, w "$PLUGINSDIR\app.ico", i ${IMAGE_ICON}, i $R1, i $R1, i ${LR_LOADFROMFILE}) p.r0'
   ${If} $0 != 0
     SendMessage $hIconImg ${STM_SETIMAGE} ${IMAGE_ICON} $0
@@ -537,41 +540,57 @@ Function OptionsPageCreate
   Push $0
   Call PaintControl
 
-  ; Checkbox 1: Desktop shortcut (x = 96, y = 132, w = ClientW - 192, h = 26)
+  ; Checkbox 1: Desktop shortcut (22px modern checkbox + themed label so dark mode text is crisp white)
   Push 96
   Call ScalePx
   Pop $R1
-  IntOp $R2 $ClientW - $R1
-  IntOp $R2 $R2 - $R1
+  Push 22
+  Call ScalePx
+  Pop $R7 ; checkbox box width
+  IntOp $R8 $R1 + $R7
+  IntOp $R2 $ClientW - $R8
+  IntOp $R2 $R2 - $R4
   Push 132
   Call ScalePx
   Pop $R3
-  Push 26
+  Push 24
   Call ScalePx
   Pop $R6
-  ${NSD_CreateCheckbox} $R1 $R3 $R2 $R6 "创建桌面快捷方式"
+  ${NSD_CreateCheckbox} $R1 $R3 $R7 $R6 ""
   Pop $hChkDesktop
-  SendMessage $hChkDesktop ${WM_SETFONT} $hFontSub 0
   Push 0
   Push $hChkDesktop
   Call PaintControl
   ${If} $OptDesktopShortcut == 1
     ${NSD_Check} $hChkDesktop
   ${EndIf}
+  ${NSD_CreateLabel} $R8 $R3 $R2 $R6 "创建桌面快捷方式"
+  Pop $0
+  SendMessage $0 ${WM_SETFONT} $hFontSub 0
+  System::Call 'user32::SetWindowLongW(p r0, i -16, i 0x50000380)'
+  Push 0
+  Push $0
+  Call PaintControl
 
-  ; Checkbox 2: Auto-start on Windows login (y = 168, h = 26)
+  ; Checkbox 2: Auto-start on Windows login (y = 168, h = 24)
   Push 168
   Call ScalePx
   Pop $R3
-  ${NSD_CreateCheckbox} $R1 $R3 $R2 $R6 "开机时自动启动 ${APP_NAME}"
+  ${NSD_CreateCheckbox} $R1 $R3 $R7 $R6 ""
   Pop $hChkAutoStart
-  SendMessage $hChkAutoStart ${WM_SETFONT} $hFontSub 0
   Push 0
   Push $hChkAutoStart
   Call PaintControl
   ${If} $OptAutoStart == 1
     ${NSD_Check} $hChkAutoStart
   ${EndIf}
+  ${NSD_CreateLabel} $R8 $R3 $R2 $R6 "开机时自动启动 ${APP_NAME}"
+  Pop $0
+  SendMessage $0 ${WM_SETFONT} $hFontSub 0
+  System::Call 'user32::SetWindowLongW(p r0, i -16, i 0x50000380)'
+  Push 0
+  Push $0
+  Call PaintControl
 
   ; Primary rounded Fluent Blue button: 开始安装 (184x42, centered, y = 224)
   Push 184
@@ -730,6 +749,9 @@ Function FinishPageCreate
   Pop $R3
   ${NSD_CreateIcon} $R2 $R3 $R1 $R1 ""
   Pop $hIconImg
+  Push 0
+  Push $hIconImg
+  Call PaintControl
   System::Call 'user32::LoadImageW(p 0, w "$PLUGINSDIR\app.ico", i ${IMAGE_ICON}, i $R1, i $R1, i ${LR_LOADFROMFILE}) p.r0'
   ${If} $0 != 0
     SendMessage $hIconImg ${STM_SETIMAGE} ${IMAGE_ICON} $0
@@ -798,7 +820,8 @@ FunctionEnd
 Function OnLaunchClick
   Pop $0
   ClearErrors
-  Exec '"$INSTDIR\${APP_EXE}"'
+  SetOutPath "$INSTDIR"
+  ExecShell "open" "$INSTDIR\${APP_EXE}" "" SW_SHOWNORMAL
   ${If} ${Errors}
     MessageBox MB_OK|MB_ICONEXCLAMATION "无法启动 ${APP_NAME}，请检查安装目录中的程序文件。"
     Return
@@ -1067,6 +1090,9 @@ Function un.ConfirmPageCreate
   Pop $R3
   ${NSD_CreateIcon} $R2 $R3 $R1 $R1 ""
   Pop $hIconImg
+  Push 0
+  Push $hIconImg
+  Call un.PaintControl
   System::Call 'user32::LoadImageW(p 0, w "$PLUGINSDIR\app.ico", i ${IMAGE_ICON}, i $R1, i $R1, i ${LR_LOADFROMFILE}) p.r0'
   ${If} $0 != 0
     SendMessage $hIconImg ${STM_SETIMAGE} ${IMAGE_ICON} $0

@@ -389,7 +389,13 @@ impl Row {
         } else {
             (self.font_size * scale * device_scale * 8.0).round() / (device_scale * 8.0)
         });
-        let base_color = if self.secondary { colors.secondary } else { colors.base };
+        let base_color = if self.secondary {
+            colors.secondary
+        } else if self.words.is_none() {
+            colors.sung
+        } else {
+            colors.base
+        };
         let probe = shape(window, &self.text, font_size, base_color, row_alpha);
         let content_w = f32::from(probe.width());
         let viewport_w = f32::from(bounds.size.width);

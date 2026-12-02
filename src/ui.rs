@@ -1249,6 +1249,7 @@ impl LyricOverlay {
                 ..Default::default()
             }),
             focus: false,
+            show: false,
             kind: WindowKind::PopUp,
             is_movable: false,
             is_resizable: false,
