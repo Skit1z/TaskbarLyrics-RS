@@ -2,7 +2,7 @@ name: Publish Release
 
 # 只允许手动点击 Actions → Publish Release → Run workflow 触发。
 # 支持选择递增 major / minor / patch（或 none 沿用当前版本），自动从 CHANGELOG.md 提取更新日志并归档。
-# 每次发布产出 ZIP 更新包、单文件便携版 EXE、NSIS 安装器与 SHA-256 校验文件。
+# Release 附件仅上传 ZIP、便携版 EXE 和 NSIS 安装器；更新器读取 GitHub 附件摘要进行校验。
 
 on:
   workflow_dispatch:
@@ -131,7 +131,7 @@ jobs:
           $releaseNotes += "- **安装器版（含字体）** ``taskbar-lyrics-rs-$version-Setup.exe``：现代单页安装器，包含外置思源黑体与演示动画。`n"
           $releaseNotes += "- **安装器版（精简无字体）** ``taskbar-lyrics-rs-$version-without-font-Setup.exe``：不含 33 MB 思源黑体，默认使用系统字体，体积最小。`n"
           $releaseNotes += "- **便携版** ``taskbar-lyrics-rs-$version-Portable.exe``：单个轻量 EXE，无需安装，默认使用系统字体。`n"
-          $releaseNotes += "- **ZIP 版** ``taskbar-lyrics-rs-$version.zip`` / ``taskbar-lyrics-rs-$version-without-font.zip``：解压即用，附带 ``.sha256`` 校验文件。`n"
+          $releaseNotes += "- **ZIP 版** ``taskbar-lyrics-rs-$version.zip`` / ``taskbar-lyrics-rs-$version-without-font.zip``：解压即用。`n"
           [System.IO.File]::WriteAllText((Join-Path (Get-Location) "release-notes.md"), $releaseNotes, [System.Text.UTF8Encoding]::new($false))
 
           "version=$version" >> $env:GITHUB_ENV
@@ -178,7 +178,7 @@ jobs:
             git push origin HEAD
           }
 
-      - name: Create GitHub Release with three assets
+      - name: Publish downloadable packages
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.tag }}
@@ -189,7 +189,6 @@ jobs:
           prerelease: ${{ inputs.prerelease }}
           files: |
             publish/*.zip
-            publish/*.sha256
             publish/*-Portable.exe
             publish/*-Setup.exe
           fail_on_unmatched_files: true
