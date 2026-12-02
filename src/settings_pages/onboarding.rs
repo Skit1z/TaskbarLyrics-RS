@@ -667,6 +667,33 @@ pub(crate) fn about_page(narrow: bool, cx: &mut Context<SettingsWindow>) -> gpui
                 ),
         );
     }
+    let use_gh_proxy = crate::config::peek(|cfg| cfg.update_use_gh_proxy);
+    update_banner = update_banner.child(
+        gpui::div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .pt_1()
+            .child(
+                gpui::div()
+                    .text_size(px(11.5))
+                    .text_color(rgb(c.text_sub))
+                    .child(if use_gh_proxy {
+                        "下载通道：gh-proxy.org 镜像加速（失败自动回退直连）"
+                    } else {
+                        "下载通道：GitHub 官方直连（国内网络可开启 gh-proxy 加速）"
+                    }),
+            )
+            .child(ghost_button(
+                if use_gh_proxy { "关闭 gh-proxy 加速" } else { "开启 gh-proxy 加速" },
+                cx,
+                move |_, cx| {
+                    crate::config::with(true, |cfg| cfg.update_use_gh_proxy = !use_gh_proxy);
+                    cx.notify();
+                },
+            )),
+    );
     hero = hero.child(divider()).child(update_banner);
     col = col.child(hero);
 

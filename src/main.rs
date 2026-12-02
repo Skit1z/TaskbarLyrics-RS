@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![allow(dead_code)]
 
 //! taskbar-lyrics-rs：任务栏歌词（GPUI 原生版）
 //!

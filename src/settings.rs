@@ -145,7 +145,9 @@ pub struct SettingsWindow {
     pub(crate) hotkey_inputs: Vec<Entity<InputState>>,
 }
 
-static mut SETTINGS_HANDLE: Option<gpui::AnyWindowHandle> = None;
+thread_local! {
+    static SETTINGS_HANDLE: std::cell::RefCell<Option<gpui::AnyWindowHandle>> = const { std::cell::RefCell::new(None) };
+}
 
 /// 让 gpui-component 的 Input/Slider 等控件跟随本项目的深浅主题，
 /// 否则深色设置窗口里的输入框仍是组件库默认的白底黑字。
@@ -165,10 +167,8 @@ pub(crate) fn sync_component_theme(cx: &mut gpui::App) {
 
 pub fn toggle_window(cx: &mut gpui::App) {
     let _ = crate::fonts::ensure_weight(cx, crate::fonts::FontWeight::Regular);
-    unsafe {
-        if let Some(handle) = SETTINGS_HANDLE.take() {
-            if handle.update(cx, |_, window, _| window.remove_window()).is_ok() { return; }
-        }
+    if let Some(handle) = SETTINGS_HANDLE.with(|cell| cell.borrow_mut().take()) {
+        if handle.update(cx, |_, window, _| window.remove_window()).is_ok() { return; }
     }
     let opts = gpui::WindowOptions {
         window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds::centered(
@@ -193,9 +193,7 @@ pub fn toggle_window(cx: &mut gpui::App) {
     match &opened {
         Ok((handle, _entity)) => {
             eprintln!("[settings] opened ok");
-            unsafe {
-                SETTINGS_HANDLE = Some(*handle);
-            }
+            SETTINGS_HANDLE.with(|cell| *cell.borrow_mut() = Some(*handle));
         }
         Err(e) => eprintln!("[settings] open failed: {e}"),
     }

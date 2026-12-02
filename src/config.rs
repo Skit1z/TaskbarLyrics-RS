@@ -177,6 +177,9 @@ pub struct Config {
     /// 单行歌词（只显示当前行）
     #[serde(default)]
     pub single_line: bool,
+    /// 使用 gh-proxy 镜像加速 GitHub 更新包下载（失败自动回退直连）
+    #[serde(default)]
+    pub update_use_gh_proxy: bool,
     /// 歌词窗口背景（任务栏嵌入模式）
     #[serde(default)]
     pub show_background: bool,
@@ -466,6 +469,7 @@ impl Default for Config {
             cover_radius: default_cover_radius(),
             show_cover: true,
             single_line: false,
+            update_use_gh_proxy: false,
             show_background: false,
             background_opacity: default_bg_opacity(),
             show_border: false,

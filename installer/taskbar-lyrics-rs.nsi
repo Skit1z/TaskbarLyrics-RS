@@ -75,6 +75,7 @@ VIAddVersionKey "ProductVersion" "${AppVersion}"
 !define /ifndef DWMWA_USE_IMMERSIVE_DARK_MODE 20
 
 Var IsDark
+Var InstalledVer
 Var Dialog
 Var hFontTitle
 Var hFontSub
@@ -138,6 +139,17 @@ Function PaintControl
   ${EndIf}
 FunctionEnd
 
+Function ExpandDialogToParent
+  ; Expand the nsDialogs inner page (1018) to cover the full $HWNDPARENT client area
+  ; so controls below y=130u (button + install path row) are never clipped by the
+  ; legacy Back/Next/Cancel footer bar.
+  System::Call '*(i 0, i 0, i 0, i 0) p.r1'
+  System::Call 'user32::GetClientRect(p $HWNDPARENT, p r1)'
+  System::Call '*$1(i, i, i .r2, i .r3)'
+  System::Free $1
+  System::Call 'user32::SetWindowPos(p $Dialog, p 0, i 0, i 0, i r2, i r3, i 0x0014)'
+FunctionEnd
+
 Function HideLegacyChrome
   ; Hide default Back / Next / Cancel buttons and divider lines for clean single-page look
   GetDlgItem $0 $HWNDPARENT 1    ; Next/Install
@@ -152,6 +164,8 @@ Function HideLegacyChrome
   ShowWindow $0 ${SW_HIDE}
   GetDlgItem $0 $HWNDPARENT 1035 ; Bottom divider
   ShowWindow $0 ${SW_HIDE}
+  GetDlgItem $0 $HWNDPARENT 1036 ; Top divider
+  ShowWindow $0 ${SW_HIDE}
   ${If} $IsDark == 1
     SetCtlColors $HWNDPARENT ${DARK_INK} ${DARK_BG}
   ${Else}
@@ -161,6 +175,7 @@ FunctionEnd
 
 Function .onInit
   Call DetectTheme
+  ReadRegStr $InstalledVer HKCU "${UNINST_KEY}" "DisplayVersion"
   InitPluginsDir
   File "/oname=$PLUGINSDIR\app.ico" "${IconPath}"
   CreateFont $hFontTitle "Microsoft YaHei UI" 22 700
@@ -182,6 +197,7 @@ Function InstallPageCreate
   ${If} $Dialog == error
     Abort
   ${EndIf}
+  Call ExpandDialogToParent
 
   ${If} $IsDark == 1
     SetCtlColors $Dialog ${DARK_INK} ${DARK_BG}
@@ -215,8 +231,19 @@ Function InstallPageCreate
   Push $0
   Call PaintControl
 
-  ; Centered version
-  ${NSD_CreateLabel} 16u 104u 274u 14u "版本 ${AppVersion}"
+  ; Centered version / installed status + primary button label
+  ${If} $InstalledVer == ""
+    StrCpy $1 "版本 ${AppVersion}"
+    StrCpy $2 "立即安装"
+  ${ElseIf} $InstalledVer == "${AppVersion}"
+    StrCpy $1 "已安装版本 $InstalledVer，重新安装可更新或修复程序文件"
+    StrCpy $2 "重新安装"
+  ${Else}
+    StrCpy $1 "已安装版本 $InstalledVer，即将更新至 ${AppVersion}"
+    StrCpy $2 "立即更新"
+  ${EndIf}
+
+  ${NSD_CreateLabel} 16u 104u 274u 14u "$1"
   Pop $0
   SendMessage $0 ${WM_SETFONT} $hFontMeta 0
   System::Call 'user32::SetWindowLongW(p r0, i -16, i 0x50000181)'
@@ -224,8 +251,8 @@ Function InstallPageCreate
   Push $0
   Call PaintControl
 
-  ; Centered primary Install button
-  ${NSD_CreateButton} 95u 126u 116u 24u "立即安装"
+  ; Centered primary Install / Upgrade / Reinstall button
+  ${NSD_CreateButton} 95u 126u 116u 24u "$2"
   Pop $hBtnInstall
   SendMessage $hBtnInstall ${WM_SETFONT} $hFontBtn 0
   ${NSD_OnClick} $hBtnInstall OnInstallClick
@@ -254,6 +281,7 @@ FunctionEnd
 Function OnInstallClick
   ; Trigger NSIS Next button to proceed to instfiles
   GetDlgItem $0 $HWNDPARENT 1
+  EnableWindow $0 1
   SendMessage $HWNDPARENT ${WM_COMMAND} 1 $0
 FunctionEnd
 
@@ -281,6 +309,7 @@ Function FinishPageCreate
   ${If} $Dialog == error
     Abort
   ${EndIf}
+  Call ExpandDialogToParent
 
   ${If} $IsDark == 1
     SetCtlColors $Dialog ${DARK_INK} ${DARK_BG}

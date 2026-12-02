@@ -577,7 +577,6 @@ impl LyricOverlay {
                 match action {
                     Some(TickAction::FetchLyrics(req)) => {
                         let key = req.key.clone();
-                        let (t, a) = (req.title.clone(), req.artist.clone());
                         let lyrics = cx
                             .background_executor()
                             .spawn(async move {

@@ -11,7 +11,7 @@
 //! 把事件喂给它并执行 `ResolutionDecision::CancelAll`。
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::task::JoinSet;
