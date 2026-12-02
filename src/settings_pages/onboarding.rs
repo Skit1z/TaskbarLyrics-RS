@@ -496,80 +496,178 @@ pub(crate) fn about_page(narrow: bool, cx: &mut Context<SettingsWindow>) -> gpui
                 })),
         );
     let update_state = crate::updater::latest_ui_state();
-    let (status_dot, status_text, release_url, is_checking) = match &update_state {
-        crate::updater::UpdateUiState::Idle => (
-            GREEN,
-            "更新器已就绪（点击右侧检查更新）".to_string(),
-            "https://github.com/Skit1z/TaskbarLyrics-RS/releases".to_string(),
-            false,
-        ),
-        crate::updater::UpdateUiState::Checking => (
-            ACCENT,
-            "正在检查 GitHub Releases 最新版本…".to_string(),
-            "https://github.com/Skit1z/TaskbarLyrics-RS/releases".to_string(),
-            true,
-        ),
-        crate::updater::UpdateUiState::UpToDate(ver) => (
-            GREEN,
-            format!("当前已是最新版本（v{ver}）"),
-            "https://github.com/Skit1z/TaskbarLyrics-RS/releases".to_string(),
-            false,
-        ),
-        crate::updater::UpdateUiState::Available(info) => (
-            ACCENT,
-            format!("发现新版本 {}（当前 v{}）", info.tag, info.current_version),
-            info.release_url.clone(),
-            false,
-        ),
-        crate::updater::UpdateUiState::Error(msg) => (
-            0xD97706,
-            format!("检查更新失败：{msg}"),
-            "https://github.com/Skit1z/TaskbarLyrics-RS/releases".to_string(),
-            false,
-        ),
-    };
+    let (status_dot, status_text, release_url, is_busy, can_install, download_ratio, is_retry) =
+        match &update_state {
+            crate::updater::UpdateUiState::Idle => (
+                GREEN,
+                "更新器已就绪（点击右侧检查更新）".to_string(),
+                "https://github.com/Skit1z/TaskbarLyrics-RS/releases".to_string(),
+                false,
+                false,
+                None,
+                false,
+            ),
+            crate::updater::UpdateUiState::Checking => (
+                ACCENT,
+                "正在检查 GitHub Releases 最新版本…".to_string(),
+                "https://github.com/Skit1z/TaskbarLyrics-RS/releases".to_string(),
+                true,
+                false,
+                None,
+                false,
+            ),
+            crate::updater::UpdateUiState::UpToDate(ver) => (
+                GREEN,
+                format!("当前已是最新版本（v{ver}）"),
+                "https://github.com/Skit1z/TaskbarLyrics-RS/releases".to_string(),
+                false,
+                false,
+                None,
+                false,
+            ),
+            crate::updater::UpdateUiState::Available(info) => (
+                ACCENT,
+                format!("发现新版本 {}（当前 v{}）", info.tag, info.current_version),
+                info.release_url.clone(),
+                false,
+                true,
+                None,
+                false,
+            ),
+            crate::updater::UpdateUiState::Downloading {
+                info,
+                downloaded,
+                total,
+            } => {
+                let ratio = if *total > 0 {
+                    Some((*downloaded as f32 / *total as f32).clamp(0.0, 1.0))
+                } else {
+                    None
+                };
+                (
+                    ACCENT,
+                    crate::updater::format_download_progress(&info.tag, *downloaded, *total),
+                    info.release_url.clone(),
+                    true,
+                    false,
+                    ratio,
+                    false,
+                )
+            }
+            crate::updater::UpdateUiState::Installing { info } => (
+                ACCENT,
+                format!("正在校验并安装 {}，请稍候…", info.tag),
+                info.release_url.clone(),
+                true,
+                false,
+                Some(1.0),
+                false,
+            ),
+            crate::updater::UpdateUiState::Restarting { tag } => (
+                GREEN,
+                format!("{tag} 已就绪，正在自动打开新版本…"),
+                "https://github.com/Skit1z/TaskbarLyrics-RS/releases".to_string(),
+                true,
+                false,
+                Some(1.0),
+                false,
+            ),
+            crate::updater::UpdateUiState::Error { message, available } => (
+                0xD97706,
+                format!("检查或更新失败：{message}"),
+                available
+                    .as_ref()
+                    .map(|i| i.release_url.clone())
+                    .unwrap_or_else(|| "https://github.com/Skit1z/TaskbarLyrics-RS/releases".to_string()),
+                false,
+                available.is_some(),
+                None,
+                available.is_some(),
+            ),
+        };
     let release_url_for_log = release_url.clone();
-    hero = hero
-        .child(divider())
+    let mut update_banner = gpui::div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .p_3()
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(rgba(c.card_border << 8 | 0xFF))
+        .bg(rgb(c.bg));
+    let mut update_row = gpui::div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap_2()
         .child(
             gpui::div()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .p_3()
-                .rounded(px(8.0))
-                .border_1()
-                .border_color(rgba(c.card_border << 8 | 0xFF))
-                .bg(rgb(c.bg))
+                .flex_none()
+                .w(px(8.0))
+                .h(px(8.0))
+                .rounded_full()
+                .bg(rgb(status_dot)),
+        )
+        .child(
+            gpui::div()
+                .flex_1()
+                .min_w(px(160.0))
+                .text_size(px(12.0))
+                .text_color(rgb(c.text_main))
+                .child(status_text),
+        )
+        .child(ghost_button("查看发布页", cx, move |_, cx| {
+            cx.open_url(&release_url_for_log);
+        }));
+    if can_install {
+        update_row = update_row
+            .child(ghost_button("重新检查", cx, |_, cx| {
+                crate::updater::trigger_check_async();
+                cx.notify();
+            }))
+            .child(primary_button(
+                if is_retry { "重试更新" } else { "立即更新" },
+                cx,
+                |_, cx| {
+                    crate::updater::trigger_update_async();
+                    cx.notify();
+                },
+            ));
+    } else if is_busy {
+        let busy_label = match &update_state {
+            crate::updater::UpdateUiState::Checking => "检查中…",
+            crate::updater::UpdateUiState::Downloading { .. } => "下载中…",
+            crate::updater::UpdateUiState::Installing { .. } => "安装中…",
+            crate::updater::UpdateUiState::Restarting { .. } => "重启中…",
+            _ => "处理中…",
+        };
+        update_row = update_row.child(primary_button(busy_label, cx, |_, _| {}));
+    } else {
+        update_row = update_row.child(primary_button("检查更新", cx, |_, cx| {
+            crate::updater::trigger_check_async();
+            cx.notify();
+        }));
+    }
+    update_banner = update_banner.child(update_row);
+    if let Some(ratio) = download_ratio {
+        update_banner = update_banner.child(
+            gpui::div()
+                .w_full()
+                .h(px(4.0))
+                .rounded_full()
+                .overflow_hidden()
+                .bg(rgba(c.card_border << 8 | 0x80))
                 .child(
                     gpui::div()
-                        .flex_none()
-                        .w(px(8.0))
-                        .h(px(8.0))
+                        .h_full()
+                        .w(gpui::relative(ratio))
                         .rounded_full()
-                        .bg(rgb(status_dot)),
-                )
-                .child(
-                    gpui::div()
-                        .text_size(px(12.0))
-                        .text_color(rgb(c.text_main))
-                        .child(status_text),
-                )
-                .child(gpui::div().flex_1())
-                .child(ghost_button("查看发布页", cx, move |_, cx| {
-                    cx.open_url(&release_url_for_log);
-                }))
-                .child(primary_button(
-                    if is_checking { "检查中…" } else { "检查更新" },
-                    cx,
-                    |_, cx| {
-                        crate::updater::trigger_check_async();
-                        cx.notify();
-                    },
-                )),
+                        .bg(rgb(ACCENT)),
+                ),
         );
+    }
+    hero = hero.child(divider()).child(update_banner);
     col = col.child(hero);
 
     // 开源与技术：两列信息。

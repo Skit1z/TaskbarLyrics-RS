@@ -345,6 +345,27 @@ impl SettingsWindow {
             hotkey_inputs.push(input);
         }
 
+        // 关于页更新进度实时刷新：仅在位于关于页且更新状态代次变化时触发重绘，空闲零开销。
+        cx.spawn(async move |this, cx| {
+            let mut last_ver = crate::updater::ui_state_version();
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(200))
+                    .await;
+                let curr_ver = crate::updater::ui_state_version();
+                let res = this.update(cx, |state, cx| {
+                    if state.page == 9 && curr_ver != last_ver {
+                        last_ver = curr_ver;
+                        cx.notify();
+                    }
+                });
+                if res.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         // 会话快照刷新（来源优先级页展示用）：独立 Smtc 连接，2s 一轮
         cx.spawn(async move |this, cx| {
             let mut conn: Option<crate::smtc::Smtc> = None;

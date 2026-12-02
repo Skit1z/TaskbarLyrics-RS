@@ -8,10 +8,25 @@
 //!   （`swap(0, Ordering::SeqCst)`）并打开设置面板。
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU8, Ordering};
 
 /// 第二实例的激活请求计数；由管道监听线程写入，UI 心跳循环消费。
 pub static ACTIVATE_REQ: AtomicU8 = AtomicU8::new(0);
+
+#[cfg(windows)]
+static LOCK_HANDLE: AtomicIsize = AtomicIsize::new(0);
+
+/// 主动释放单实例锁文件句柄（供自动更新重启新版本前调用，避免新进程抢锁失败）。
+pub fn release() {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{CloseHandle, HANDLE};
+        let raw = LOCK_HANDLE.swap(0, Ordering::SeqCst);
+        if raw != 0 {
+            let _ = unsafe { CloseHandle(HANDLE(raw as *mut core::ffi::c_void)) };
+        }
+    }
+}
 
 const LOCK_DIRECTORY: &str = "TaskbarLyrics-RS";
 const LOCK_FILE: &str = "TaskbarLyrics.lock";
@@ -75,8 +90,8 @@ fn acquire_windows() -> bool {
         signal_running_instance();
         return false;
     }
-    // 刻意不 CloseHandle：锁文件句柄随进程生命周期存在，退出时系统自动回收。
-    let _ = lock_handle;
+    // 保存锁文件句柄：正常随进程生命周期存在；自动更新重启前由 release() 主动关闭。
+    LOCK_HANDLE.store(lock_handle.0 as isize, Ordering::SeqCst);
 
     // 管道监听线程与主实例同生共死；进程退出时系统关闭句柄，线程自然结束。
     std::thread::Builder::new()

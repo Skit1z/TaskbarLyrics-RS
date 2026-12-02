@@ -35,42 +35,237 @@ const MAX_FILES: usize = 10_000;
 const MAX_RELATIVE_LEN: usize = 240;
 const PHASES: [&str; 5] = ["Prepared", "BackedUp", "Installed", "Committed", "Recovered"];
 
-/// 设置页展示用的异步更新检查状态。
+/// 设置页展示用的异步更新检查与下载安装状态。
 #[derive(Debug, Clone)]
 pub enum UpdateUiState {
     Idle,
     Checking,
     UpToDate(String),
     Available(UpdateInfo),
-    Error(String),
+    Downloading {
+        info: UpdateInfo,
+        downloaded: u64,
+        total: u64,
+    },
+    Installing {
+        info: UpdateInfo,
+    },
+    Restarting {
+        tag: String,
+    },
+    Error {
+        message: String,
+        available: Option<UpdateInfo>,
+    },
 }
 
 static UPDATE_UI_STATE: std::sync::LazyLock<std::sync::Mutex<UpdateUiState>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(UpdateUiState::Idle));
+static UPDATE_UI_VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn set_ui_state(next: UpdateUiState) {
+    *UPDATE_UI_STATE.lock().unwrap() = next;
+    UPDATE_UI_VERSION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// 界面状态变更代次：设置「关于」页用于按变化刷新进度，空闲时零重绘。
+pub fn ui_state_version() -> u64 {
+    UPDATE_UI_VERSION.load(std::sync::atomic::Ordering::SeqCst)
+}
 
 /// 读取最近一次界面更新检查的状态。
 pub fn latest_ui_state() -> UpdateUiState {
     UPDATE_UI_STATE.lock().unwrap().clone()
 }
 
-/// 在后台线程发起一次 GitHub Releases 检查；若已在检查中则忽略重复请求。
+/// 在后台线程发起一次 GitHub Releases 检查；若正在检查或下载安装中则忽略重复请求。
 pub fn trigger_check_async() {
     {
         let mut state = UPDATE_UI_STATE.lock().unwrap();
-        if matches!(*state, UpdateUiState::Checking) {
+        if matches!(
+            *state,
+            UpdateUiState::Checking
+                | UpdateUiState::Downloading { .. }
+                | UpdateUiState::Installing { .. }
+                | UpdateUiState::Restarting { .. }
+        ) {
             return;
         }
         *state = UpdateUiState::Checking;
+        UPDATE_UI_VERSION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
     std::thread::spawn(|| {
         let next = match check_latest() {
             Ok(Some(info)) if info.has_update => UpdateUiState::Available(info),
             Ok(Some(info)) => UpdateUiState::UpToDate(info.current_version),
             Ok(None) => UpdateUiState::UpToDate(current_version()),
-            Err(err) => UpdateUiState::Error(err.to_string()),
+            Err(err) => UpdateUiState::Error {
+                message: err.to_string(),
+                available: None,
+            },
         };
-        *UPDATE_UI_STATE.lock().unwrap() = next;
+        set_ui_state(next);
     });
+}
+
+/// 触发一键更新：后台下载新版本（带实时进度与 SHA-256 校验），安装完成后自动拉起新版本并退出当前进程。
+/// - 标准安装版/解压版：下载 ZIP 事务式替换后直接拉起新版本 `taskbar-lyrics-rs.exe`；若目录无写权限则自动回退下载并打开 `Setup.exe` 安装器。
+/// - 单文件便携版（`*-Portable.exe`）：下载新版便携 EXE 替换或落盘后自动拉起并退出旧进程。
+pub fn trigger_update_async() {
+    let info = {
+        let mut state = UPDATE_UI_STATE.lock().unwrap();
+        let candidate = match &*state {
+            UpdateUiState::Available(info) => Some(info.clone()),
+            UpdateUiState::Error {
+                available: Some(info),
+                ..
+            } => Some(info.clone()),
+            _ => None,
+        };
+        let Some(info) = candidate else {
+            return;
+        };
+        let total = preferred_download_size(&info);
+        *state = UpdateUiState::Downloading {
+            info: info.clone(),
+            downloaded: 0,
+            total,
+        };
+        UPDATE_UI_VERSION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        info
+    };
+
+    std::thread::Builder::new()
+        .name("update-installer".into())
+        .spawn(move || {
+            if let Err(err) = run_one_click_update(&info) {
+                crate::log_error!("one-click update failed: {err:#}");
+                set_ui_state(UpdateUiState::Error {
+                    message: format!("更新失败：{err}"),
+                    available: Some(info),
+                });
+            }
+        })
+        .ok();
+}
+
+fn is_portable_executable(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name.to_ascii_lowercase().contains("portable"))
+}
+
+fn preferred_download_size(info: &UpdateInfo) -> u64 {
+    let portable = std::env::current_exe()
+        .ok()
+        .is_some_and(|exe| is_portable_executable(&exe));
+    if portable && info.portable_size > 0 {
+        info.portable_size
+    } else {
+        info.size
+    }
+}
+
+/// 格式化下载进度文案（用于设置「关于」页展示）。
+pub fn format_download_progress(tag: &str, downloaded: u64, total: u64) -> String {
+    let dl_mb = downloaded as f64 / (1024.0 * 1024.0);
+    if total > 0 {
+        let total_mb = total as f64 / (1024.0 * 1024.0);
+        let pct = ((downloaded as f64 / total as f64) * 100.0).clamp(0.0, 100.0);
+        format!("正在下载 {tag}（{pct:.0}% · {dl_mb:.1} / {total_mb:.1} MB）…")
+    } else if downloaded > 0 {
+        format!("正在下载 {tag}（{dl_mb:.1} MB）…")
+    } else {
+        format!("正在连接并下载 {tag}…")
+    }
+}
+
+fn run_one_click_update(info: &UpdateInfo) -> Result<()> {
+    let current_exe = std::env::current_exe().context("locate running executable")?;
+    let report_progress = {
+        let info = info.clone();
+        move |downloaded: u64, total: u64| {
+            set_ui_state(UpdateUiState::Downloading {
+                info: info.clone(),
+                downloaded,
+                total,
+            });
+        }
+    };
+
+    // 单文件便携版：直接下载新版 Portable.exe，优先原地替换并自动打开新版本。
+    if is_portable_executable(&current_exe) {
+        if let (Some(name), Some(url)) = (&info.portable_asset_name, &info.portable_download_url) {
+            let downloaded_exe = download_asset_with_progress(
+                &info.version,
+                &info.current_version,
+                name,
+                url,
+                info.portable_digest.as_deref(),
+                info.portable_size,
+                false,
+                &report_progress,
+            )?;
+            set_ui_state(UpdateUiState::Installing { info: info.clone() });
+            let launch_target = replace_running_portable(&current_exe, &downloaded_exe)
+                .unwrap_or(downloaded_exe);
+            launch_and_exit(&launch_target, &info.tag)?;
+            return Ok(());
+        }
+    }
+
+    // 标准版：优先走 ZIP 事务式原位更新，失败时若存在 Setup.exe 安装器则自动下载并拉起安装器。
+    let zip_path = download_update_with_progress(info, &report_progress)?;
+    set_ui_state(UpdateUiState::Installing { info: info.clone() });
+    match install_update(&zip_path) {
+        Ok(()) => {
+            launch_and_exit(&current_exe, &info.tag)?;
+            Ok(())
+        }
+        Err(install_err) => {
+            if let (Some(name), Some(url)) = (&info.installer_asset_name, &info.installer_download_url) {
+                crate::log_warn!("in-place zip update failed ({install_err}); falling back to installer {name}");
+                let setup_path = download_asset_with_progress(
+                    &info.version,
+                    &info.current_version,
+                    name,
+                    url,
+                    info.installer_digest.as_deref(),
+                    info.installer_size,
+                    false,
+                    &report_progress,
+                )?;
+                launch_and_exit(&setup_path, &info.tag)?;
+                Ok(())
+            } else {
+                Err(install_err)
+            }
+        }
+    }
+}
+
+fn replace_running_portable(current_exe: &Path, downloaded: &Path) -> Result<PathBuf> {
+    let stale = current_exe.with_extension("replace-old");
+    let _ = fs::remove_file(&stale);
+    fs::rename(current_exe, &stale).context("rename running portable exe")?;
+    if let Err(err) = durable_copy(downloaded, current_exe) {
+        let _ = fs::rename(&stale, current_exe);
+        return Err(err);
+    }
+    Ok(current_exe.to_path_buf())
+}
+
+fn launch_and_exit(executable: &Path, tag: &str) -> Result<()> {
+    set_ui_state(UpdateUiState::Restarting {
+        tag: tag.to_string(),
+    });
+    // 必须先释放单实例锁文件句柄，确保新拉起的进程能立即成为主实例而不退出。
+    crate::single_instance::release();
+    std::process::Command::new(executable)
+        .spawn()
+        .with_context(|| format!("launch updated executable {}", executable.display()))?;
+    std::thread::sleep(Duration::from_millis(150));
+    std::process::exit(0);
 }
 
 /// 启动后台定时自动检查更新调度器（延迟 `initial_delay_secs` 秒后首次检查，之后每 `interval_secs` 秒检查一次）。
@@ -94,22 +289,28 @@ pub fn start_auto_check_scheduler(initial_delay_secs: u64, interval_secs: u64) {
                 match check_latest() {
                     Ok(Some(info)) if info.has_update => {
                         let tag = info.tag.clone();
-                        *UPDATE_UI_STATE.lock().unwrap() = UpdateUiState::Available(info);
+                        let busy = matches!(
+                            *UPDATE_UI_STATE.lock().unwrap(),
+                            UpdateUiState::Downloading { .. }
+                                | UpdateUiState::Installing { .. }
+                                | UpdateUiState::Restarting { .. }
+                        );
+                        if !busy {
+                            set_ui_state(UpdateUiState::Available(info));
+                        }
                         if last_notified_tag != tag {
                             last_notified_tag = tag.clone();
                             crate::tray::notify_info(
                                 "发现新版本",
-                                &format!("TaskbarLyrics RS {tag} 已发布，可在设置「关于」页查看更新。"),
+                                &format!("TaskbarLyrics RS {tag} 已发布，可在设置「关于」页点击「立即更新」。"),
                             );
                         }
                     }
                     Ok(Some(info)) => {
-                        *UPDATE_UI_STATE.lock().unwrap() =
-                            UpdateUiState::UpToDate(info.current_version);
+                        set_ui_state(UpdateUiState::UpToDate(info.current_version));
                     }
                     Ok(None) => {
-                        *UPDATE_UI_STATE.lock().unwrap() =
-                            UpdateUiState::UpToDate(current_version());
+                        set_ui_state(UpdateUiState::UpToDate(current_version()));
                     }
                     Err(err) => {
                         crate::log_warn!("auto update check failed: {err}");
@@ -142,6 +343,24 @@ pub struct UpdateInfo {
     pub size: u64,
     /// `version > current_version`。
     pub has_update: bool,
+    /// 可选安装器资产（`*-Setup.exe`），原位 ZIP 替换无写权限时自动回退下载并打开。
+    #[serde(default)]
+    pub installer_asset_name: Option<String>,
+    #[serde(default)]
+    pub installer_download_url: Option<String>,
+    #[serde(default)]
+    pub installer_digest: Option<String>,
+    #[serde(default)]
+    pub installer_size: u64,
+    /// 可选单文件便携版资产（`*-Portable.exe`）。
+    #[serde(default)]
+    pub portable_asset_name: Option<String>,
+    #[serde(default)]
+    pub portable_download_url: Option<String>,
+    #[serde(default)]
+    pub portable_digest: Option<String>,
+    #[serde(default)]
+    pub portable_size: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -318,6 +537,8 @@ async fn check_latest_async(current: String) -> Result<Option<UpdateInfo>> {
     }
     let has_update = is_newer_version(&target, &current);
     let asset = select_asset(&release.assets, &target);
+    let installer = select_exe_asset(&release.assets, &target, "-setup.exe");
+    let portable = select_exe_asset(&release.assets, &target, "-portable.exe");
     let release_url = if is_release_url(&release.html_url, &owner, &repo) {
         release.html_url.clone().unwrap_or_default()
     } else {
@@ -340,7 +561,32 @@ async fn check_latest_async(current: String) -> Result<Option<UpdateInfo>> {
         digest: asset.digest.as_ref().and_then(|d| digest_hex(d)).map(|d| format!("sha256:{d}")),
         size: asset.size,
         has_update,
+        installer_asset_name: installer.map(|a| a.name.clone()),
+        installer_download_url: installer.map(|a| a.browser_download_url.clone()),
+        installer_digest: installer
+            .and_then(|a| a.digest.as_ref())
+            .and_then(|d| digest_hex(d))
+            .map(|d| format!("sha256:{d}")),
+        installer_size: installer.map(|a| a.size).unwrap_or(0),
+        portable_asset_name: portable.map(|a| a.name.clone()),
+        portable_download_url: portable.map(|a| a.browser_download_url.clone()),
+        portable_digest: portable
+            .and_then(|a| a.digest.as_ref())
+            .and_then(|d| digest_hex(d))
+            .map(|d| format!("sha256:{d}")),
+        portable_size: portable.map(|a| a.size).unwrap_or(0),
     }))
+}
+
+fn select_exe_asset<'a>(
+    assets: &'a [GitHubAsset],
+    version: &str,
+    suffix_lower: &str,
+) -> Option<&'a GitHubAsset> {
+    assets.iter().find(|a| {
+        let lower = a.name.to_ascii_lowercase();
+        lower.ends_with(suffix_lower) && a.name.contains(version) && usable_asset(a)
+    })
 }
 
 fn select_asset<'a>(assets: &'a [GitHubAsset], version: &str) -> Option<&'a GitHubAsset> {
@@ -387,61 +633,125 @@ fn is_release_url(url: &Option<String>, owner: &str, repo: &str) -> bool {
 
 /// 下载更新包到临时目录，写出伴随 `.sha256` 文件并校验摘要。
 pub fn download_update(info: &UpdateInfo) -> Result<PathBuf> {
+    download_update_with_progress(info, &|_, _| {})
+}
+
+fn download_update_with_progress(
+    info: &UpdateInfo,
+    on_progress: &(dyn Fn(u64, u64) + Send + Sync),
+) -> Result<PathBuf> {
+    download_asset_with_progress(
+        &info.version,
+        &info.current_version,
+        &info.asset_name,
+        &info.download_url,
+        info.digest.as_deref(),
+        info.size,
+        true,
+        on_progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn download_asset_with_progress(
+    version: &str,
+    current_version: &str,
+    asset_name: &str,
+    download_url: &str,
+    expected_digest: Option<&str>,
+    declared_size: u64,
+    require_digest: bool,
+    on_progress: &(dyn Fn(u64, u64) + Send + Sync),
+) -> Result<PathBuf> {
     let directory = updates_base_dir()?
         .join("downloads")
-        .join(info.version.replace(['\\', '/', ':', ' '], "_"));
+        .join(version.replace(['\\', '/', ':', ' '], "_"));
     fs::create_dir_all(&directory).context("create download directory")?;
-    let asset_name = safe_file_name(&info.asset_name)?;
+    let asset_name = safe_file_name(asset_name)?;
     let destination = directory.join(&asset_name);
     let part = directory.join(format!("{asset_name}.part"));
-    let url = info.download_url.clone();
-    let expected = info.digest.clone();
-    let size = info.size;
-    let user_agent = format!("{PRODUCT}/{}", info.current_version);
+    let url = download_url.to_string();
+    let user_agent = format!("{PRODUCT}/{current_version}");
     let part_for_download = part.clone();
+    let progress_cb = std::sync::Arc::new(std::sync::Mutex::new((0u64, declared_size)));
+    let progress_ref = std::sync::Arc::clone(&progress_cb);
 
-    block_on(async move {
-        let client = reqwest::Client::builder()
-            .user_agent(&user_agent)
-            .timeout(Duration::from_secs(600))
-            .build()
-            .context("build download client")?;
-        let mut response = client
-            .get(&url)
-            .send()
-            .await
-            .context("download update asset")?
-            .error_for_status()
-            .context("download update asset failed")?;
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&part_for_download)?;
-        let mut total = 0u64;
-        while let Some(chunk) = response.chunk().await.context("read download chunk")? {
-            total = total
-                .checked_add(chunk.len() as u64)
-                .context("download size overflow")?;
-            if total > MAX_PACKAGE_BYTES || (size > 0 && total > size) {
-                bail!("downloaded asset exceeds declared size");
+    // 通过通道把下载进度传给调用方回调，保持异步块 'static。
+    let (tx, rx) = std::sync::mpsc::channel::<(u64, u64)>();
+    let forwarder = std::thread::scope(|scope| {
+        scope.spawn(move || {
+            for (dl, tot) in rx {
+                on_progress(dl, tot);
             }
-            file.write_all(&chunk)?;
-        }
-        file.flush()?;
-        file.sync_all()?;
-        Ok::<(), anyhow::Error>(())
-    })?;
+        });
+        let result = block_on(async move {
+            let client = reqwest::Client::builder()
+                .user_agent(&user_agent)
+                .timeout(Duration::from_secs(600))
+                .build()
+                .context("build download client")?;
+            let mut response = client
+                .get(&url)
+                .send()
+                .await
+                .context("download update asset")?
+                .error_for_status()
+                .context("download update asset failed")?;
+            let expected_total = if declared_size > 0 {
+                declared_size
+            } else {
+                response.content_length().unwrap_or(0)
+            };
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&part_for_download)?;
+            let mut total = 0u64;
+            let mut last_reported = 0u64;
+            let _ = tx.send((0, expected_total));
+            while let Some(chunk) = response.chunk().await.context("read download chunk")? {
+                total = total
+                    .checked_add(chunk.len() as u64)
+                    .context("download size overflow")?;
+                if total > MAX_PACKAGE_BYTES || (declared_size > 0 && total > declared_size) {
+                    bail!("downloaded asset exceeds declared size");
+                }
+                file.write_all(&chunk)?;
+                if total.saturating_sub(last_reported) >= 64 * 1024 || total == expected_total {
+                    last_reported = total;
+                    if let Ok(mut slot) = progress_ref.lock() {
+                        *slot = (total, expected_total);
+                    }
+                    let _ = tx.send((total, expected_total));
+                }
+            }
+            file.flush()?;
+            file.sync_all()?;
+            let _ = tx.send((total, expected_total));
+            Ok::<(), anyhow::Error>(())
+        });
+        result
+    });
+    forwarder?;
 
-    let digest = match expected.filter(|d| digest_hex(d).is_some()) {
-        Some(digest) => digest,
-        None => fetch_sidecar_digest(&info.download_url, &asset_name)
-            .with_context(|| format!("asset {} has no SHA-256 digest", info.asset_name))?,
+    let digest = match expected_digest.filter(|d| digest_hex(d).is_some()) {
+        Some(digest) => Some(digest.to_string()),
+        None if require_digest => Some(
+            fetch_sidecar_digest(download_url, &asset_name)
+                .with_context(|| format!("asset {asset_name} has no SHA-256 digest"))?,
+        ),
+        None => None,
     };
-    verify_file_sha256(&part, &digest).context("downloaded package failed SHA-256 verification")?;
+    if let Some(ref digest) = digest {
+        verify_file_sha256(&part, digest).context("downloaded package failed SHA-256 verification")?;
+    }
+    let _ = fs::remove_file(&destination);
     fs::rename(&part, &destination).context("finalize download")?;
-    let sidecar = sidecar_path(&destination);
-    fs::write(&sidecar, format!("{digest}  {asset_name}\n")).context("write digest sidecar")?;
+    if let Some(ref digest) = digest {
+        let sidecar = sidecar_path(&destination);
+        fs::write(&sidecar, format!("{digest}  {asset_name}\n")).context("write digest sidecar")?;
+    }
     Ok(destination)
 }
 
@@ -1557,5 +1867,44 @@ mod tests {
         assert!(!root.join("asset.txt").exists());
         let _ = fs::remove_dir_all(root);
         let _ = fs::remove_dir_all(staging);
+    }
+
+    #[test]
+    fn selects_installer_and_portable_assets_and_formats_progress() {
+        let assets = vec![
+            GitHubAsset {
+                name: "taskbar-lyrics-rs-0.3.2.zip".into(),
+                state: "uploaded".into(),
+                size: 1024,
+                digest: None,
+                browser_download_url: "https://example.com/a.zip".into(),
+            },
+            GitHubAsset {
+                name: "taskbar-lyrics-rs-0.3.2-Setup.exe".into(),
+                state: "uploaded".into(),
+                size: 2048,
+                digest: None,
+                browser_download_url: "https://example.com/setup.exe".into(),
+            },
+            GitHubAsset {
+                name: "taskbar-lyrics-rs-0.3.2-Portable.exe".into(),
+                state: "uploaded".into(),
+                size: 3072,
+                digest: None,
+                browser_download_url: "https://example.com/portable.exe".into(),
+            },
+        ];
+        assert_eq!(
+            select_exe_asset(&assets, "0.3.2", "-setup.exe").map(|a| a.name.as_str()),
+            Some("taskbar-lyrics-rs-0.3.2-Setup.exe")
+        );
+        assert_eq!(
+            select_exe_asset(&assets, "0.3.2", "-portable.exe").map(|a| a.name.as_str()),
+            Some("taskbar-lyrics-rs-0.3.2-Portable.exe")
+        );
+        assert!(is_portable_executable(Path::new("C:\\Downloads\\taskbar-lyrics-rs-0.3.1-Portable.exe")));
+        assert!(!is_portable_executable(Path::new("C:\\Programs\\taskbar-lyrics-rs.exe")));
+        let text = format_download_progress("v0.3.2", 5 * 1024 * 1024, 10 * 1024 * 1024);
+        assert!(text.contains("v0.3.2") && text.contains("50%") && text.contains("5.0 / 10.0 MB"));
     }
 }

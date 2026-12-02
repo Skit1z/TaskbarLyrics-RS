@@ -27,6 +27,8 @@ fn card_with(title: &str, desc: &str, badge: Option<AnyElement>) -> gpui_kit::Di
         .items_start()
         .justify_between()
         .gap_4()
+        .w_full()
+        .min_w_0()
         .px_4()
         .py_3()
         .border_b_1()
@@ -35,6 +37,8 @@ fn card_with(title: &str, desc: &str, badge: Option<AnyElement>) -> gpui_kit::Di
             div()
                 .flex()
                 .flex_col()
+                .flex_1()
+                .min_w_0()
                 .gap_1()
                 .child(
                     div()
@@ -57,6 +61,9 @@ fn card_with(title: &str, desc: &str, badge: Option<AnyElement>) -> gpui_kit::Di
     div()
         .flex()
         .flex_col()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
         .rounded(px(10.0))
         .border_1()
         .border_color(rgba(c.card_border << 8 | 0xFF))
@@ -195,7 +202,7 @@ fn button(
 }
 
 fn root() -> gpui_kit::Div {
-    div().flex().flex_col().gap_3().mt_4().pb_8()
+    div().flex().flex_col().w_full().min_w_0().gap_3().mt_4().pb_8()
 }
 
 // ============================================================================
@@ -829,8 +836,8 @@ pub(crate) fn offset_page(
         div()
             .id(id)
             .flex_none()
-            .w(px(150.0))
-            .px_3()
+            .w(px(120.0))
+            .px_2p5()
             .py_1p5()
             .rounded(px(6.0))
             .border_1()
@@ -841,7 +848,7 @@ pub(crate) fn offset_page(
             .justify_between()
             .text_size(px(11.0))
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(0x3F3F46)))
+            .hover(|s| s.bg(rgba(colors().sidebar_item_hover)))
             .child(label)
             .child("▾")
     };
@@ -850,10 +857,12 @@ pub(crate) fn offset_page(
         .flex_row()
         .flex_wrap()
         .items_center()
+        .w_full()
+        .min_w_0()
         .gap_2()
         .px_4()
         .py_3()
-        .child(div().w(px(280.0)).max_w_full().child(Input::new(&this.offset_search)))
+        .child(div().flex_1().min_w(px(160.0)).child(Input::new(&this.offset_search)))
         .child(
             dropdown("offset-source-dropdown", source_label.to_string())
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
