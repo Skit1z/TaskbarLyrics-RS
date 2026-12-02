@@ -158,11 +158,11 @@ try {
 
     if ($buildInstaller) {
         Write-Host "Building the Windows NSIS installers..." -ForegroundColor Cyan
-        & $NsisCompiler "/DAppVersion=$Version" "/DPayloadDir=$stagingPackage" "/DIconPath=$installerIcon" "/DOutFile=$stagingInstaller" $installerScript
+        & $NsisCompiler "/INPUTCHARSET" "UTF8" "/DAppVersion=$Version" "/DPayloadDir=$stagingPackage" "/DIconPath=$installerIcon" "/DOutFile=$stagingInstaller" $installerScript
         if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $stagingInstaller -PathType Leaf)) {
             throw "Installer build failed: $LASTEXITCODE. Expected $stagingInstaller."
         }
-        & $NsisCompiler "/DAppVersion=$Version" "/DPayloadDir=$stagingWithoutFontPackage" "/DIconPath=$installerIcon" "/DOutFile=$stagingWithoutFontInstaller" $installerScript
+        & $NsisCompiler "/INPUTCHARSET" "UTF8" "/DAppVersion=$Version" "/DPayloadDir=$stagingWithoutFontPackage" "/DIconPath=$installerIcon" "/DOutFile=$stagingWithoutFontInstaller" $installerScript
         if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $stagingWithoutFontInstaller -PathType Leaf)) {
             throw "Without-font installer build failed: $LASTEXITCODE. Expected $stagingWithoutFontInstaller."
         }

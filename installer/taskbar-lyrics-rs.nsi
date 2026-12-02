@@ -64,15 +64,15 @@ VIAddVersionKey "ProductVersion" "${AppVersion}"
 !define DARK_INK3    0x7A7E8F
 !define DARK_ACCENT  0x4CC2FF
 
-!define SS_CENTER    0x00000001
-!define SS_ICON      0x00000003
-!define SS_NOTIFY    0x00000100
-!define SS_NOPREFIX  0x00000080
-!define SS_PATHELLIPSIS 0x00008000
-!define STM_SETIMAGE 0x0172
-!define IMAGE_ICON   1
-!define LR_LOADFROMFILE 0x0010
-!define DWMWA_USE_IMMERSIVE_DARK_MODE 20
+!define /ifndef SS_CENTER    0x00000001
+!define /ifndef SS_ICON      0x00000003
+!define /ifndef SS_NOTIFY    0x00000100
+!define /ifndef SS_NOPREFIX  0x00000080
+!define /ifndef SS_PATHELLIPSIS 0x00008000
+!define /ifndef STM_SETIMAGE 0x0172
+!define /ifndef IMAGE_ICON   1
+!define /ifndef LR_LOADFROMFILE 0x0010
+!define /ifndef DWMWA_USE_IMMERSIVE_DARK_MODE 20
 
 Var IsDark
 Var Dialog
