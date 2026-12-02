@@ -9,7 +9,10 @@ use windows::System::{DispatcherQueue, DispatcherQueueController};
 use windows::UI::{Color, Composition::*};
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+    DWMWINDOWATTRIBUTE,
+};
 use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::WinRT::{CreateDispatcherQueueController, DispatcherQueueOptions, DQTYPE_THREAD_CURRENT, DQTAT_COM_STA};
@@ -116,6 +119,11 @@ impl Material {
         ) }?);
         let enabled = 1u32;
         unsafe { DwmSetWindowAttribute(window.0, DWMWINDOWATTRIBUTE(17), &enabled as *const _ as _, 4) }?;
+        // 禁止 Windows 11 为材质宿主弹窗自动绘制灰色圆角边框（避免隐藏/透明瞬间出现空框残影）。
+        let no_border: u32 = 0xFFFFFFFE;
+        let _ = unsafe { DwmSetWindowAttribute(window.0, DWMWA_BORDER_COLOR, &no_border as *const _ as _, 4) };
+        let no_round = DWMWCP_DONOTROUND.0;
+        let _ = unsafe { DwmSetWindowAttribute(window.0, DWMWA_WINDOW_CORNER_PREFERENCE, &no_round as *const _ as _, 4) };
         let interop: ICompositorDesktopInterop = compositor.cast()?;
         let target = unsafe { interop.CreateDesktopWindowTarget(window.0, true) }?;
         let root = compositor.CreateContainerVisual()?;

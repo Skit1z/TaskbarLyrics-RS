@@ -176,9 +176,8 @@ fn main() {
         if let Err(e) = hotkeys::install() {
             crate::log_error!("hotkeys: {e}");
         }
-        // TrayIcon 被 Drop 时会从托盘移除图标——刻意泄漏保活（进程退出时系统自动回收）
         match tray::init() {
-            Ok(tray) => std::mem::forget(tray),
+            Ok(tray) => tray::retain(tray),
             Err(e) => crate::log_error!("tray init failed: {e}"),
         }
 

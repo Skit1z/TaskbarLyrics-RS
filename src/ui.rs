@@ -758,7 +758,10 @@ impl LyricOverlay {
             tray::CMD_OPEN_SETTINGS => {
                 settings::toggle_window(cx);
             }
-            tray::CMD_EXIT => std::process::exit(0),
+            tray::CMD_EXIT => {
+                tray::shutdown();
+                std::process::exit(0);
+            }
             tray::CMD_TOGGLE_PANEL => self.toggle_panel(cx),
             tray::CMD_FLOATING_MODE => {
                 config::with(true, |c| c.floating_mode = true);
@@ -1222,6 +1225,10 @@ impl LyricOverlay {
 
             overlay::apply_window_rect(crate::PANEL_TITLE, x, y, w, h);
             let _ = handle.update(cx, |panel, window, cx| panel.prepare_material(window.scale_factor(), cx));
+            // 预热窗口尚未请求打开时必须立即隐藏，避免首帧未绘制前在任务栏上方残留透明空框。
+            if !self.panel_open {
+                overlay::set_visible(crate::PANEL_TITLE, false);
+            }
         }
     }
 

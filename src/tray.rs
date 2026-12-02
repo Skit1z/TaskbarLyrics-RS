@@ -230,6 +230,21 @@ struct Items {
 }
 thread_local! {
     static ITEMS: RefCell<Option<Items>> = const { RefCell::new(None) };
+    static TRAY_HANDLE: RefCell<Option<TrayIcon>> = const { RefCell::new(None) };
+}
+
+/// 主动销毁托盘图标句柄（程序退出前调用，避免在系统托盘残留幽灵图标）。
+pub fn shutdown() {
+    TRAY_HANDLE.with(|cell| {
+        let _ = cell.borrow_mut().take();
+    });
+}
+
+/// 保管主线程托盘句柄，避免 `std::mem::forget` 导致退出时图标无法回收。
+pub fn retain(tray: TrayIcon) {
+    TRAY_HANDLE.with(|cell| {
+        *cell.borrow_mut() = Some(tray);
+    });
 }
 
 /// gpui 轮询循环调用（主线程）：把开关原子量的真值回写到菜单勾选态。
@@ -431,14 +446,32 @@ pub fn init() -> anyhow::Result<TrayIcon> {
         }
     }));
 
-    let tray = TrayIconBuilder::new()
-        .with_guid(TRAY_GUID) // 与 show_balloon 共用身份，不改动菜单结构
-        .with_icon(icon)
-        .with_tooltip("TaskbarLyrics · 桌面歌词工具")
-        .with_menu(Box::new(menu))
-        .with_menu_on_left_click(false)
-        .build()?;
-    Ok(tray)
+    // 注意：不能绑定固定 `NIF_GUID`（`with_guid`）。Windows 会将 GUID 永久绑定到首次注册它的
+    // exe 路径，一旦用户更换安装目录、从便携版切安装版，或覆盖安装后旧进程刚被关闭，
+    // `Shell_NotifyIconW(NIM_ADD)` 会直接失败导致托盘图标完全消失。
+    let mut last_err = None;
+    for attempt in 0..5 {
+        let menu_box = Box::new(menu.clone());
+        match TrayIconBuilder::new()
+            .with_icon(icon.clone())
+            .with_tooltip("TaskbarLyrics · 桌面歌词工具")
+            .with_menu(menu_box)
+            .with_menu_on_left_click(false)
+            .build()
+        {
+            Ok(tray) => return Ok(tray),
+            Err(err) => {
+                last_err = Some(err);
+                if attempt < 4 {
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                }
+            }
+        }
+    }
+    Err(anyhow::anyhow!(
+        "tray icon build failed after retries: {}",
+        last_err.map(|e| e.to_string()).unwrap_or_default()
+    ))
 }
 
 #[cfg(test)]
