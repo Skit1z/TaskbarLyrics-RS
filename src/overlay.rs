@@ -227,14 +227,14 @@ pub fn apply_overlay(title: &str, width_px: i32) -> bool {
         (rect.right.max(0), 0, width_px, bar_h.max(48))
     };
 
-    place_window(hwnd, x, y, w, h);
+    place_window(hwnd, x, y, w, h, true);
     true
 }
 
-/// 把 `title` 窗口放到任意物理矩形（控制面板：任务栏上方）。
+/// 把 `title` 窗口放到任意物理矩形，保留显隐状态；打开由调用方显式控制。
 pub fn apply_window_rect(title: &str, x: i32, y: i32, w: i32, h: i32) -> bool {
     let Some(hwnd) = valid_own_window(title) else { return false };
-    place_window(hwnd, x, y, w, h);
+    place_window(hwnd, x, y, w, h, false);
     true
 }
 
@@ -245,6 +245,12 @@ pub(crate) fn own_window(title: &str) -> Option<HWND> { valid_own_window(title) 
 const WM_PANEL_FRAME: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x4c2;
 pub(crate) fn request_panel_frame() {
     if let Some(hwnd) = own_window(crate::PANEL_TITLE).or_else(|| own_window("TaskbarLyrics 控制面板预览")) {
+        let _ = unsafe { PostMessageW(Some(hwnd), WM_PANEL_FRAME, WPARAM(0), LPARAM(0)) };
+    }
+}
+
+pub(crate) fn request_overlay_frame() {
+    if let Some(hwnd) = own_window(crate::OVERLAY_TITLE) {
         let _ = unsafe { PostMessageW(Some(hwnd), WM_PANEL_FRAME, WPARAM(0), LPARAM(0)) };
     }
 }
@@ -742,9 +748,10 @@ unsafe extern "system" fn nonactivating_proc(
     let traced = matches!(message, WM_MOUSEACTIVATE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_ACTIVATE | WM_SHOWWINDOW);
     if traced { crate::panel_trace::mark(format_args!("native hwnd={:?} message=0x{message:04x} begin", hwnd.0)); }
     let started = std::time::Instant::now();
-    let result = if message == WM_PANEL_FRAME && is_panel != 0 {
+    let result = if message == WM_PANEL_FRAME {
         unsafe { DefSubclassProc(hwnd, windows::Win32::UI::WindowsAndMessaging::WM_PAINT, WPARAM(0), LPARAM(0)) }
-    } else if is_panel != 0 && message == windows::Win32::UI::WindowsAndMessaging::WM_PAINT && starve_panel_vsync() {
+    } else if message == windows::Win32::UI::WindowsAndMessaging::WM_PAINT
+        && ((is_panel != 0 && starve_panel_vsync()) || (is_panel == 0 && starve_overlay_vsync())) {
         // Regression injection: generated WM_PAINT can be delayed while the UI
         // thread still handles input/timers. Only our queued signal may draw.
         let _ = unsafe { windows::Win32::Graphics::Gdi::ValidateRect(Some(hwnd), None) };
@@ -787,7 +794,12 @@ fn starve_panel_vsync() -> bool {
     *STARVE.get_or_init(|| std::env::args().any(|a| a == "--starve-panel-vsync"))
 }
 
-fn place_window(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
+fn starve_overlay_vsync() -> bool {
+    static STARVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *STARVE.get_or_init(|| std::env::args().any(|a| a == "--starve-overlay-vsync"))
+}
+
+fn place_window(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, show: bool) {
     let comp = prepare_window(hwnd);
     unsafe {
         let child = GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_CHILD.0 as isize != 0;
@@ -803,7 +815,7 @@ fn place_window(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
             position.y - comp.1,
             (w + comp.0 + comp.2).max(w),
             (h + comp.1 + comp.3).max(h),
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            SWP_NOACTIVATE | if show { SWP_SHOWWINDOW } else { Default::default() },
         );
     }
 }

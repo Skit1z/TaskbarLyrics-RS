@@ -36,6 +36,12 @@ GPUI 后端的 VSync 线程会通过 `RedrawWindow(RDW_INVALIDATE)` 驱动生成
 
 代码位置：`src/ui.rs`、`src/overlay.rs`、`src/panel_trace.rs`、`src/panel_probe.rs`。
 
+### 2026-12-02：歌词也需要独立的帧唤醒与未服务重试
+
+用户反馈游戏界面出现时歌词会停住。原歌词定时器只通知实体，下一次定时器又依赖下一次 render 创建；若系统绘制唤醒断档，整条链就停止。现在按歌词扫描或换行的实际期限投递本程序的帧消息，并在未绘制时重试。每次 render 递增代次，取消旧重试并安排新的期限；暂停且无动画、隐藏时停止，不以固定高频循环替代静态歌词的刷新预算。
+
+`--smoke-lyrics --starve-overlay-vsync` 会打开隔离的歌词预览，屏蔽系统生成的 WM_PAINT，仅保留主动消息；连续三秒检查真实 render 是否持续发生，失败以非零状态退出。它验证缺帧后的恢复路径，不能证明特定游戏、独占全屏或驱动已通过。
+
 ## 2. 不抢焦点的扩展样式，会被窗口过程的返回值覆盖
 
 **症状/差异**：模拟按下/抬起时正常，真实鼠标点任务栏子窗口时还会走窗口激活流程；切换应用时也可能出现额外的焦点或层级变化。
@@ -56,7 +62,7 @@ GPUI 后端的 VSync 线程会通过 `RedrawWindow(RDW_INVALIDATE)` 驱动生成
 
 本轮观察到 GPUI 使用 `show:false` 时，会把初始 placement 延迟到激活阶段。Win32 创建采用默认位置/尺寸后，逻辑视口曾停在约 1366×745；歌词在这个大视口中居中，自然落到实际 48px 任务栏条带之外。
 
-**处理**：使用 `show:true`、`focus:false` 和明确初始 bounds，让 placement 生效，再根据状态隐藏。不要为修弹窗停顿又直接改回 `show:false`。
+**处理（2026-12-02 修订）**：隐藏创建后通过原生定位设置真实客户区尺寸，再在窗口更新闭包中显式调用 `window.bounds_changed(cx)` 同步 GPUI 的视口与 DPI。原生定位会同步发出 resize 回调，但此时窗口正在被更新，回调不能可靠地再次借用窗口；只改原生尺寸仍会留下旧的逻辑视口。先前 `show:true` 能绕过初始布局问题，却可能在安装后启动时露出空框。当前定位函数保留显隐状态，面板仅在请求打开后显式显示，不再预热时先显示再隐藏。
 
 面板预热应覆盖实际 HWND、真实尺寸、材质和绘制资源。每次点击都销毁/重建面板会重复付出准备成本，也使连续反向动画难以保持一致。当前隐藏后保留并复用原窗口；全屏隐藏等场景立即收起。
 
@@ -165,6 +171,12 @@ git diff --check
 
 # 正常运行并记录真实点击；保持运行，供手工复现
 & .\target\debug\taskbar-lyrics-rs.exe --trace-panel
+
+# 屏蔽歌词系统 WM_PAINT，检查主动帧消息能否持续驱动真实 render；自动退出
+& .\target\debug\taskbar-lyrics-rs.exe --smoke-lyrics --starve-overlay-vsync
+
+# 用隔离目录和启动桩验证安装、更新、卸载以及完成页操作；不修改现有安装
+& .\scripts\test-installer.ps1
 ```
 
 `--starve-panel-vsync` 只用于故障注入，正常使用不要开启。`--trace-panel` 的文件写入由后台线程处理，输出 `target/panel-trace.log`；默认不自动截图。确需真实点击截图时再附加 `--capture-panel-clicks`，避免密集截图干扰测量。

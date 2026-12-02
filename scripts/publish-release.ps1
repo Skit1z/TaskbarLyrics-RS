@@ -201,6 +201,11 @@ try {
         Move-Item -LiteralPath $stagingInstaller -Destination $installerPath
         Move-Item -LiteralPath $stagingWithoutFontInstaller -Destination $withoutFontInstallerPath
     }
+    # Executable updates use the same verified-download contract as ZIP updates.
+    foreach ($executable in @($portablePath) + $(if ($buildInstaller) { @($installerPath, $withoutFontInstallerPath) })) {
+        $digest = (Get-FileHash -LiteralPath $executable -Algorithm SHA256).Hash.ToLowerInvariant()
+        [IO.File]::WriteAllText("$executable.sha256", "$digest  $(Split-Path -Leaf $executable)`n", [Text.UTF8Encoding]::new($false))
+    }
 
     # 发布版本号与源码版本保持一致（只改 [package] 下的第一个 version 字段）。
     $lines = [IO.File]::ReadAllLines($cargoToml)

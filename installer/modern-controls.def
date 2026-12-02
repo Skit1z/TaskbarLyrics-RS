@@ -1,3 +1,9 @@
 LIBRARY ModernControls
 EXPORTS
   Apply
+  Font
+  Label
+  Link
+  CenterCheck
+  ProgressPage
+  StopApplication

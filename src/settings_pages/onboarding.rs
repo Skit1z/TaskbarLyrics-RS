@@ -526,13 +526,22 @@ pub(crate) fn about_page(narrow: bool, cx: &mut Context<SettingsWindow>) -> gpui
                     false,
                 )
             }
+            crate::updater::UpdateUiState::Ready { info, .. } => (
+                GREEN,
+                format!("{} 已下载并校验，可稍后重启并更新", info.tag),
+                info.release_url.clone(),
+                false,
+                true,
+                None,
+                false,
+            ),
             crate::updater::UpdateUiState::Installing { info } => (
                 ACCENT,
                 format!("正在校验并安装 {}，请稍候…", info.tag),
                 info.release_url.clone(),
                 true,
                 false,
-                Some(1.0),
+                None,
                 false,
             ),
             crate::updater::UpdateUiState::Restarting { tag } => (
@@ -541,7 +550,7 @@ pub(crate) fn about_page(narrow: bool, cx: &mut Context<SettingsWindow>) -> gpui
                 "https://github.com/Skit1z/TaskbarLyrics-RS/releases".to_string(),
                 true,
                 false,
-                Some(1.0),
+                None,
                 false,
             ),
             crate::updater::UpdateUiState::Error { message, available } => (
@@ -593,13 +602,10 @@ pub(crate) fn about_page(narrow: bool, cx: &mut Context<SettingsWindow>) -> gpui
             cx.open_url(&release_url_for_log);
         }));
     if can_install {
+        let ready = matches!(update_state, crate::updater::UpdateUiState::Ready { .. });
         update_row = update_row
-            .child(ghost_button("重新检查", cx, |_, cx| {
-                crate::updater::trigger_check_async();
-                cx.notify();
-            }))
             .child(primary_button(
-                if is_retry { "重试更新" } else { "立即更新" },
+                if ready { "重启并更新" } else if is_retry { "重试下载" } else { "下载更新" },
                 cx,
                 |_, cx| {
                     crate::updater::trigger_update_async();

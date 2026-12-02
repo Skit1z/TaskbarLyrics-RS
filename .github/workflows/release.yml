@@ -2,7 +2,7 @@ name: Publish Release
 
 # 只允许手动点击 Actions → Publish Release → Run workflow 触发。
 # 支持选择递增 major / minor / patch（或 none 沿用当前版本），自动从 CHANGELOG.md 提取更新日志并归档。
-# 每次发布固定产出三种形态：ZIP 更新包、单文件便携版 EXE、Inno Setup 安装器。
+# 每次发布产出 ZIP 更新包、单文件便携版 EXE、NSIS 安装器与 SHA-256 校验文件。
 
 on:
   workflow_dispatch:

@@ -120,6 +120,7 @@ fn main() {
         // 原子量的初值来自 %APPDATA%\taskbar-lyrics-rs\config.json
         config_migration::migrate();
         config::load();
+        updater::restore_prepared_update();
         cx.on_app_quit(|_| async {if let Err(error) = config::flush() {crate::log_error!("save on quit: {error}");}}).detach();
         if let Err(error) = fonts::register(cx) { crate::log_error!("font registration: {error}"); }
         // Standalone, isolated UI preview for visual regression checks.
@@ -161,19 +162,39 @@ fn main() {
             let _ = cx.open_window(options, |_, cx| cx.new(ui::ControlPanel::preview));
             return;
         }
-        if std::env::args().any(|arg| arg == "--preview-lyrics") {
+        if std::env::args().any(|arg| arg == "--preview-lyrics" || arg == "--smoke-lyrics") {
+            let smoke = std::env::args().any(|arg| arg == "--smoke-lyrics");
             let bounds = Bounds::centered(None, size(px(420.0), px(48.0)), cx);
             let options = WindowOptions {
                 window_bounds: Some(if std::env::args().any(|arg| arg == "--fullscreen") {
                     WindowBounds::Fullscreen(bounds)
                 } else { WindowBounds::Windowed(bounds) }),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("TaskbarLyrics 歌词动画预览".into()), ..Default::default()
+                    title: Some(if smoke { OVERLAY_TITLE } else { "TaskbarLyrics 歌词动画预览" }.into()), ..Default::default()
                 }),
                 kind: WindowKind::Normal,
                 ..Default::default()
             };
-            let _ = cx.open_window(options, |_, cx| cx.new(|_| ui::LyricOverlay::preview()));
+            if let Ok(handle) = cx.open_window(options, |_, cx| cx.new(|_| ui::LyricOverlay::preview())) {
+                if smoke {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        if let Some((x, y, w, h)) = overlay::window_rect(OVERLAY_TITLE) {
+                            overlay::apply_window_rect(OVERLAY_TITLE, x, y, w, h);
+                        }
+                        window.bounds_changed(cx);
+                    });
+                    cx.spawn(async move |cx| {
+                        for sample in 0..3 {
+                            let before = performance::frame_count();
+                            cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
+                            let frames = performance::frame_count().saturating_sub(before);
+                            eprintln!("[lyrics-smoke] sample={sample} frames={frames}");
+                            if frames < 5 { std::process::exit(1); }
+                        }
+                        cx.update(|cx| cx.quit());
+                    }).detach();
+                }
+            }
             return;
         }
         if let Err(e) = hotkeys::install() {
@@ -184,10 +205,8 @@ fn main() {
             Err(e) => crate::log_error!("tray init failed: {e}"),
         }
 
-        // 初始 bounds 直接取任务栏位置：gpui 对 show:false 的窗口把 placement 延后到
-        // activate() 才应用（CreateWindowExW 用 CW_USEDEFAULT → 逻辑尺寸停在默认的
-        // 1366×745，歌词在 745px 视口里垂直居中落进 48px 条带之外——"只显示封面"根因）。
-        // show:true + focus:false 走 SW_SHOWNOACTIVATE，placement 立即生效且不抢焦点。
+        // 隐藏创建后先完成原生任务栏定位，再显式同步 GPUI 布局尺寸。
+        // 避免安装后启动时先露出默认位置/尺寸的顶层窗口。
         let initial_bounds = overlay::taskbar_rect().map(|rect| {
             Bounds {
                 origin: point(px(rect.left as f32), px(rect.top as f32)),
@@ -220,6 +239,8 @@ fn diagnostic_invocation() -> bool {
             | "--check-taskbar"
             | "--preview-panel"
             | "--preview-lyrics"
+            | "--smoke-lyrics"
+            | "--starve-overlay-vsync"
             | "--fullscreen"
             | "--smoke-panel"
             | "--probe-panel"

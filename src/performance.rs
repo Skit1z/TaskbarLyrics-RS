@@ -37,8 +37,10 @@ mod capture_tests {
 static FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub fn record_frame() {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *ENABLED.get_or_init(|| std::env::var_os("TLR_PERF_TRACE").is_some()) { FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+    if *ENABLED.get_or_init(|| std::env::var_os("TLR_PERF_TRACE").is_some()
+        || std::env::args().any(|arg| arg == "--smoke-lyrics")) { FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
 }
+pub fn frame_count() -> u64 { FRAMES.load(std::sync::atomic::Ordering::Relaxed) }
 pub fn trace_frames(playing: bool, panel: bool, fetching: bool) {
     if std::env::var_os("TLR_PERF_TRACE").is_some() {
         eprintln!("[perf] frames_per_2s={} playing={playing} panel={panel} fetching={fetching}", FRAMES.swap(0, std::sync::atomic::Ordering::Relaxed));

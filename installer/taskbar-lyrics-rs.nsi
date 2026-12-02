@@ -4,7 +4,7 @@
 
 Unicode True
 XPStyle on
-ManifestDPIAware true
+ManifestDPIAwareness PerMonitorV2
 SetCompressor /SOLID lzma
 SetCompressorDictSize 32
 
@@ -12,6 +12,8 @@ SetCompressorDictSize 32
 !include "nsDialogs.nsh"
 !include "WinMessages.nsh"
 !include "FileFunc.nsh"
+!include "WordFunc.nsh"
+!insertmacro VersionCompare
 !ifndef ControlsPluginDir
   !define ControlsPluginDir "..\target\installer-controls"
 !endif
@@ -64,13 +66,14 @@ VIAddVersionKey "CompanyName" "${APP_PUBLISHER}"
 VIAddVersionKey "FileDescription" "${APP_NAME} Installer"
 VIAddVersionKey "FileVersion" "${AppVersion}"
 VIAddVersionKey "ProductVersion" "${AppVersion}"
+VIAddVersionKey "LegalCopyright" "TaskbarLyrics RS contributors"
 
 ; Theme colors (exact Argus Light & Dark palettes, matching DWMWA_CAPTION_COLOR)
 !define LIGHT_BG        0xECEFF4
 !define LIGHT_BG_BGR    0x00F4EFEC
 !define LIGHT_INK       0x1B1C22
 !define LIGHT_INK2      0x5B5F6D
-!define LIGHT_INK3      0x7A7E8F
+!define LIGHT_INK3      0x80848F
 !define LIGHT_ACCENT    0x0067C0
 !define LIGHT_ON_ACCENT 0xFFFFFF
 
@@ -103,23 +106,100 @@ Var hIconImg
 Var hPathLabel
 Var hBtnInstall
 Var hBtnChange
-Var hBtnLaunch
 Var hChkDesktop
-Var hChkAutoStart
-Var hBtnStartInstall
 Var hBtnBack
-Var OptDesktopShortcut
-Var OptAutoStart
 Var InstallFinished
+Var hFontHero
+Var VersionRelation
+Var PassiveMode
+Var UpdateMode
+Var Relaunch
+Var DeleteUserData
+Var DataLeft
+Var hCheckLabel
+Var PageName
+Var PageTitle
 
 ; Custom 4-page modern flow (no legacy MUI wizard chrome)
 Page custom InstallPageCreate InstallPageLeave
-Page custom OptionsPageCreate OptionsPageLeave
 Page instfiles "" InstFilesShow
-Page custom FinishPageCreate
+Page custom FinishPageCreate FinishPageLeave
 
-UninstPage custom un.ConfirmPageCreate
+UninstPage custom un.ConfirmPageCreate un.ConfirmPageLeave
 UninstPage instfiles "" un.InstFilesShow
+UninstPage custom un.DonePageCreate
+
+
+; Argus reference: Ray-lea/Argus @ 1bcb8b5018ca4673b2300c48c9c70dd9e77fa073.
+; Native controls retain keyboard/focus/accessibility; coordinates are 96-DPI pixels.
+!macro Place TYPE OUT X Y W H TEXT FONT
+  Push ${X}
+  Call ${U}ScalePx
+  Pop $R1
+  Push ${Y}
+  Call ${U}ScalePx
+  Pop $R2
+  Push ${W}
+  Call ${U}ScalePx
+  Pop $R3
+  Push ${H}
+  Call ${U}ScalePx
+  Pop $R4
+  ${NSD_Create${TYPE}} $R1 $R2 $R3 $R4 "${TEXT}"
+  Pop ${OUT}
+  SendMessage ${OUT} ${WM_SETFONT} ${FONT} 1
+!macroend
+!macro Text OUT Y H TEXT FONT ROLE
+  !insertmacro Place Label ${OUT} 24 ${Y} 452 ${H} "${TEXT}" ${FONT}
+  System::Call 'user32::SetWindowLongW(p ${OUT}, i -16, i 0x50000181)'
+  Push ${ROLE}
+  Push ${OUT}
+  Call ${U}PaintControl
+  ModernControls::Label /NOUNLOAD ${OUT} $IsDark ${ROLE}
+!macroend
+!macro Logo Y
+  !insertmacro Place Icon $hIconImg 218 ${Y} 64 64 "" $hFontSub
+  Push 0
+  Push $hIconImg
+  Call ${U}PaintControl
+  Push 64
+  Call ${U}ScalePx
+  Pop $R1
+  System::Call 'user32::LoadImageW(p 0, w "$PLUGINSDIR\app.ico", i 1, i $R1, i $R1, i 0x10) p.r0'
+  SendMessage $hIconImg 0x172 1 $0
+!macroend
+!macro Primary Y TEXT CALLBACK
+  !insertmacro Place Button $hBtnInstall 162 ${Y} 176 40 "${TEXT}" $hFontBtn
+  Push $hBtnInstall
+  Call ${U}StylePrimaryButton
+  ${NSD_OnClick} $hBtnInstall ${CALLBACK}
+!macroend
+!macro Link Y TEXT CALLBACK
+  !insertmacro Place Button $hBtnBack 162 ${Y} 176 24 "${TEXT}" $hFontSub
+  ${If} $IsDark == 1
+    ModernControls::Link /NOUNLOAD $hBtnBack 0x00FFC24C ${DARK_BG_BGR}
+  ${Else}
+    ModernControls::Link /NOUNLOAD $hBtnBack 0x00C06700 ${LIGHT_BG_BGR}
+  ${EndIf}
+  ${NSD_OnClick} $hBtnBack ${CALLBACK}
+!macroend
+!macro Check Y TEXT CHECKED CALLBACK
+  !insertmacro Place Checkbox $hChkDesktop 24 ${Y} 16 22 "" $hFontSub
+  !insertmacro Place Label $hCheckLabel 48 ${Y} 404 22 "${TEXT}" $hFontSub
+  SendMessage $hChkDesktop ${BM_SETCHECK} ${CHECKED} 0
+  Push 1
+  Push $hCheckLabel
+  Call ${U}PaintControl
+  ModernControls::Label /NOUNLOAD $hCheckLabel $IsDark 1
+  ${If} $IsDark == 1
+    SetCtlColors $hChkDesktop ${DARK_INK} ${DARK_BG}
+    System::Call 'uxtheme::SetWindowTheme(p $hChkDesktop, w "DarkMode_Explorer", p 0)'
+  ${Else}
+    SetCtlColors $hChkDesktop ${LIGHT_INK} ${LIGHT_BG}
+  ${EndIf}
+  ModernControls::CenterCheck /NOUNLOAD $hChkDesktop $hCheckLabel $Dpi
+  ${NSD_OnClick} $hCheckLabel ${CALLBACK}
+!macroend
 
 ; Scale a 96-DPI pixel value to current window DPI: Push val -> Pop scaled
 Function ScalePx
@@ -191,7 +271,7 @@ Function ResizeParentWindow
     StrCpy $Dpi $0
   ${EndIf}
 
-  Push 480
+  Push 500
   Call ScalePx
   Pop $ClientW
   Push 360
@@ -216,10 +296,6 @@ Function ResizeParentWindow
   IntOp $5 $5 - $7
   IntOp $5 $5 / 2
   System::Call 'user32::SetWindowPos(p $HWNDPARENT, p 0, i r4, i r5, i r6, i r7, i 0x0004)'
-FunctionEnd
-
-Function ExpandDialogToParent
-  System::Call 'user32::SetWindowPos(p $Dialog, p 0, i 0, i 0, i $ClientW, i $ClientH, i 0x0014)'
 FunctionEnd
 
 Function HideLegacyChrome
@@ -248,26 +324,6 @@ FunctionEnd
 
 ; Round using the actual control size so painting/layout helpers cannot supply stale dimensions.
 ; Stack: diameterPx, h, w, hwnd (h/w retained for existing callers).
-Function RoundControl
-  Pop $R0 ; hwnd
-  Pop $R1 ; w
-  Pop $R2 ; h
-  Pop $R3 ; ellipse diameter
-  System::Call '*(i 0, i 0, i 0, i 0) p.r4'
-  System::Call 'user32::GetClientRect(p $R0, p r4)'
-  System::Call '*$4(i, i, i .R1, i .R2)'
-  System::Free $4
-  IntOp $R1 $R1 + 1
-  IntOp $R2 $R2 + 1
-  System::Call 'gdi32::CreateRoundRectRgn(i 0, i 0, i $R1, i $R2, i $R3, i $R3) p.r4'
-  ${If} $4 != 0
-    System::Call 'user32::SetWindowRgn(p $R0, p r4, i 1) i.r5'
-    ${If} $5 == 0
-      System::Call 'gdi32::DeleteObject(p r4)'
-    ${EndIf}
-  ${EndIf}
-FunctionEnd
-
 ; Use a real BUTTON for Tab/Enter/Space and draw its complete rounded surface.
 Function StylePrimaryButton
   Pop $8
@@ -282,186 +338,125 @@ Function StylePrimaryButton
 FunctionEnd
 
 Function .onInit
-  Call DetectTheme
+StrCpy $InstallFinished 0
+  StrCpy $PassiveMode 0
+  StrCpy $UpdateMode 0
+  StrCpy $Relaunch 0
+  ${GetParameters} $0
+  ClearErrors
+  ${GetOptions} $0 "/P" $1
+  ${IfNot} ${Errors}
+    StrCpy $PassiveMode 1
+  ${EndIf}
+  ClearErrors
+  ${GetOptions} $0 "/UPDATE" $1
+  ${IfNot} ${Errors}
+    StrCpy $UpdateMode 1
+  ${EndIf}
+  ClearErrors
+  ${GetOptions} $0 "/R" $1
+  ${IfNot} ${Errors}
+    StrCpy $Relaunch 1
+  ${EndIf}
   ReadRegStr $InstalledVer HKCU "${UNINST_KEY}" "DisplayVersion"
+  StrCpy $VersionRelation 2
+  ${If} $InstalledVer != ""
+    ${VersionCompare} "${AppVersion}" "$InstalledVer" $VersionRelation
+  ${EndIf}
+  ${If} $InstalledVer != ""
+  ${AndIf} $VersionRelation == 2
+    ${If} $PassiveMode == 1
+    ${OrIf} ${Silent}
+      SetErrorLevel 3
+      Quit
+    ${EndIf}
+  ${EndIf}
+  Call DetectTheme
   InitPluginsDir
   File "/oname=$PLUGINSDIR\app.ico" "${IconPath}"
-  CreateFont $hFontTitle "Microsoft YaHei UI" 22 700
-  CreateFont $hFontSub   "Microsoft YaHei UI" 10 400
-  CreateFont $hFontMeta  "Microsoft YaHei UI" 9  400
-  CreateFont $hFontBtn   "Microsoft YaHei UI" 11 700
-  CreateFont $hFontSmall "Microsoft YaHei UI" 9  400
 FunctionEnd
 
 Function .onGUIInit
-  Call ResizeParentWindow
-  Call ApplyDarkTitleBar
-  Call HideLegacyChrome
+Call ResizeParentWindow
+Call ApplyDarkTitleBar
+Call HideLegacyChrome
+  ModernControls::Font /NOUNLOAD $Dpi 30 600
+  Pop $hFontHero
+  ModernControls::Font /NOUNLOAD $Dpi 24 600
+  Pop $hFontTitle
+  ModernControls::Font /NOUNLOAD $Dpi 14 400
+  Pop $hFontSub
+  ModernControls::Font /NOUNLOAD $Dpi 12 400
+  Pop $hFontMeta
+  ModernControls::Font /NOUNLOAD $Dpi 14 600
+  Pop $hFontBtn
+  ModernControls::Font /NOUNLOAD $Dpi 12 400
+  Pop $hFontSmall
 FunctionEnd
 
+!define U ""
 Function InstallPageCreate
+${If} $PassiveMode == 1
+    Abort
+  ${EndIf}
+  StrCpy $PageName "main"
   Call HideLegacyChrome
   nsDialogs::Create 1018
   Pop $Dialog
   ${If} $Dialog == error
     Abort
   ${EndIf}
-  Call ExpandDialogToParent
-
-  ${If} $IsDark == 1
-    SetCtlColors $Dialog ${DARK_INK} ${DARK_BG}
-  ${Else}
-    SetCtlColors $Dialog ${LIGHT_INK} ${LIGHT_BG}
-  ${EndIf}
-
-  ; 1. Centered 64x64 app icon (x = (ClientW - 64)/2, y = 32)
-  Push 64
-  Call ScalePx
-  Pop $R1 ; icon size
-  IntOp $R2 $ClientW - $R1
-  IntOp $R2 $R2 / 2
-  Push 32
-  Call ScalePx
-  Pop $R3
-  ${NSD_CreateIcon} $R2 $R3 $R1 $R1 ""
-  Pop $hIconImg
+  System::Call 'user32::SetWindowPos(p $Dialog, p 0, i 0, i 0, i $ClientW, i $ClientH, i 0x14)'
   Push 0
-  Push $hIconImg
-  Call PaintControl
-  System::Call 'user32::LoadImageW(p 0, w "$PLUGINSDIR\app.ico", i ${IMAGE_ICON}, i $R1, i $R1, i ${LR_LOADFROMFILE}) p.r0'
-  ${If} $0 != 0
-    SendMessage $hIconImg ${STM_SETIMAGE} ${IMAGE_ICON} $0
-  ${EndIf}
-
-  ; Full-width horizontal margin (24px each side)
-  Push 24
-  Call ScalePx
-  Pop $R4 ; margin
-  IntOp $R5 $ClientW - $R4
-  IntOp $R5 $R5 - $R4 ; inner width
-
-  ; 2. Centered title (y = 110, h = 38)
-  Push 110
-  Call ScalePx
-  Pop $R3
-  Push 38
-  Call ScalePx
-  Pop $R6
-  ${NSD_CreateLabel} $R4 $R3 $R5 $R6 "${APP_NAME}"
-  Pop $0
-  SendMessage $0 ${WM_SETFONT} $hFontTitle 0
-  System::Call 'user32::SetWindowLongW(p r0, i -16, i 0x50000181)'
-  Push 0
-  Push $0
+  Push $Dialog
   Call PaintControl
 
-  ; 3. Centered subtitle (y = 152, h = 22)
-  Push 152
-  Call ScalePx
-  Pop $R3
-  Push 22
-  Call ScalePx
-  Pop $R6
-  ${NSD_CreateLabel} $R4 $R3 $R5 $R6 "简洁、原生、低占用的 Windows 任务栏歌词"
-  Pop $0
-  SendMessage $0 ${WM_SETFONT} $hFontSub 0
-  System::Call 'user32::SetWindowLongW(p r0, i -16, i 0x50000181)'
-  Push 1
-  Push $0
-  Call PaintControl
-
-  ; 4. Centered version / installed status (y = 184, h = 20)
-  ${If} $InstalledVer == ""
-    StrCpy $1 "版本 ${AppVersion}"
-    StrCpy $2 "立即安装"
-  ${ElseIf} $InstalledVer == "${AppVersion}"
-    StrCpy $1 "已安装版本 $InstalledVer，重新安装可更新或修复程序文件"
-    StrCpy $2 "重新安装"
-  ${Else}
-    StrCpy $1 "已安装版本 $InstalledVer，即将更新至 ${AppVersion}"
-    StrCpy $2 "立即更新"
-  ${EndIf}
-
-  Push 184
-  Call ScalePx
-  Pop $R3
-  Push 20
-  Call ScalePx
-  Pop $R6
-  ${NSD_CreateLabel} $R4 $R3 $R5 $R6 "$1"
-  Pop $0
-  SendMessage $0 ${WM_SETFONT} $hFontMeta 0
-  System::Call 'user32::SetWindowLongW(p r0, i -16, i 0x50000181)'
-  Push 2
-  Push $0
-  Call PaintControl
-
-  ; 5. Modern flat rounded Fluent Blue primary button (184x42, centered, y = 224)
-  Push 184
-  Call ScalePx
-  Pop $R1 ; btnW
-  Push 42
-  Call ScalePx
-  Pop $R6 ; btnH
-  IntOp $R2 $ClientW - $R1
-  IntOp $R2 $R2 / 2
-  Push 224
-  Call ScalePx
-  Pop $R3
-  ${NSD_CreateButton} $R2 $R3 $R1 $R6 "$2"
-  Pop $hBtnInstall
-  SendMessage $hBtnInstall ${WM_SETFONT} $hFontBtn 0
-  ; SS_CENTER (0x1) | SS_NOTIFY (0x100) | SS_CENTERIMAGE (0x200) | SS_NOPREFIX (0x80)
-  Push $hBtnInstall
-  Call StylePrimaryButton
-  ${NSD_OnClick} $hBtnInstall OnInstallClick
-
-  ; 6. Bottom row: Install location (left) + Change link (right), y = ClientH - 38
-  Push 38
-  Call ScalePx
-  Pop $R3
-  IntOp $R3 $ClientH - $R3
-  Push 22
-  Call ScalePx
-  Pop $R6
-  Push 56
-  Call ScalePx
-  Pop $R7 ; changeW
-  IntOp $R8 $R5 - $R7
-  IntOp $R8 $R8 - 8 ; pathW
+  !insertmacro Logo 34
+  !insertmacro Text $0 108 44 "${APP_NAME}" $hFontHero 0
+  !insertmacro Text $0 154 44 "简洁、原生、低占用的 Windows 任务栏歌词" $hFontSub 1
+  StrCpy $PageTitle "版本 ${AppVersion}"
+  StrCpy $0 "立即安装"
   ${If} $InstalledVer != ""
-    StrCpy $R8 $R5
+    ${If} $VersionRelation == 1
+      StrCpy $PageTitle "将从版本 $InstalledVer 升级到 ${AppVersion}"
+      StrCpy $0 "立即升级"
+    ${ElseIf} $VersionRelation == 0
+      StrCpy $PageTitle "已安装版本 $InstalledVer，重新安装可更新或修复程序文件"
+      StrCpy $0 "重新安装"
+    ${Else}
+      StrCpy $PageTitle "已安装更新的版本 $InstalledVer。如需安装 ${AppVersion}，请先卸载。"
+    ${EndIf}
   ${EndIf}
-  ${NSD_CreateLabel} $R4 $R3 $R8 $R6 "安装位置: $INSTDIR"
-  Pop $hPathLabel
-  SendMessage $hPathLabel ${WM_SETFONT} $hFontSmall 0
+  StrCpy $8 $0
+  !insertmacro Text $0 204 36 "$PageTitle" $hFontSmall 2
+  !insertmacro Primary 250 "$8" OnInstallClick
+  ${If} $InstalledVer != ""
+  ${AndIf} $VersionRelation == 2
+    EnableWindow $hBtnInstall 0
+  ${EndIf}
+  !insertmacro Place Label $hPathLabel 24 320 380 20 "安装位置：$INSTDIR" $hFontSmall
   System::Call 'user32::SetWindowLongW(p $hPathLabel, i -16, i 0x50008180)'
   Push 2
   Push $hPathLabel
   Call PaintControl
-
+  ModernControls::Label /NOUNLOAD $hPathLabel $IsDark 2
   ${If} $InstalledVer == ""
-  IntOp $R9 $ClientW - $R4
-  IntOp $R9 $R9 - $R7
-  ${NSD_CreateLabel} $R9 $R3 $R7 $R6 "更改"
-  Pop $hBtnChange
-  SendMessage $hBtnChange ${WM_SETFONT} $hFontSmall 0
-  ; SS_RIGHT (0x2) | SS_NOTIFY (0x100) | SS_NOPREFIX (0x80)
-  System::Call 'user32::SetWindowLongW(p $hBtnChange, i -16, i 0x50000182)'
-  Push 3
-  Push $hBtnChange
-  Call PaintControl
-  ${NSD_OnClick} $hBtnChange OnChangeDirClick
+    !insertmacro Place Button $hBtnChange 412 316 64 24 "更改" $hFontSmall
+    ${If} $IsDark == 1
+      ModernControls::Link /NOUNLOAD $hBtnChange 0x00FFC24C ${DARK_BG_BGR}
+    ${Else}
+      ModernControls::Link /NOUNLOAD $hBtnChange 0x00C06700 ${LIGHT_BG_BGR}
+    ${EndIf}
+    ${NSD_OnClick} $hBtnChange OnChangeDirClick
   ${EndIf}
-
   nsDialogs::Show
 FunctionEnd
 
 Function OnInstallClick
-  Pop $0
+Pop $0
   GetDlgItem $0 $HWNDPARENT 1
   EnableWindow $0 1
-  SendMessage $HWNDPARENT ${WM_COMMAND} 1 $0
+  System::Call 'user32::PostMessageW(p $HWNDPARENT, i ${WM_COMMAND}, p 1, p r0)'
 FunctionEnd
 
 Function OnChangeDirClick
@@ -479,356 +474,105 @@ Function OnChangeDirClick
 FunctionEnd
 
 Function InstallPageLeave
-FunctionEnd
-
-Function OptionsPageCreate
-  Call HideLegacyChrome
-  nsDialogs::Create 1018
-  Pop $Dialog
-  ${If} $Dialog == error
+${If} $InstalledVer != ""
+  ${AndIf} $VersionRelation == 2
     Abort
   ${EndIf}
-  Call ExpandDialogToParent
-
-  ${If} $IsDark == 1
-    SetCtlColors $Dialog ${DARK_INK} ${DARK_BG}
-  ${Else}
-    SetCtlColors $Dialog ${LIGHT_INK} ${LIGHT_BG}
-  ${EndIf}
-
-  ; Default options: desktop shortcut ON, auto-start OFF (on first visit)
-  ${If} $OptDesktopShortcut == ""
-    StrCpy $OptDesktopShortcut 1
-  ${EndIf}
-  ${If} $OptAutoStart == ""
-    StrCpy $OptAutoStart 0
-  ${EndIf}
-
-  Push 32
-  Call ScalePx
-  Pop $R4 ; left/right margin
-  IntOp $R5 $ClientW - $R4
-  IntOp $R5 $R5 - $R4 ; inner width
-
-  ; Title (y = 40, h = 34)
-  Push 40
-  Call ScalePx
-  Pop $R3
-  Push 34
-  Call ScalePx
-  Pop $R6
-  ${NSD_CreateLabel} $R4 $R3 $R5 $R6 "安装选项"
-  Pop $0
-  SendMessage $0 ${WM_SETFONT} $hFontTitle 0
-  System::Call 'user32::SetWindowLongW(p r0, i -16, i 0x50000181)'
-  Push 0
-  Push $0
-  Call PaintControl
-
-  ; Subtitle (y = 80, h = 22)
-  Push 80
-  Call ScalePx
-  Pop $R3
-  Push 22
-  Call ScalePx
-  Pop $R6
-  ${NSD_CreateLabel} $R4 $R3 $R5 $R6 "选择需要的附加选项，后续随时可在设置中更改"
-  Pop $0
-  SendMessage $0 ${WM_SETFONT} $hFontSub 0
-  System::Call 'user32::SetWindowLongW(p r0, i -16, i 0x50000181)'
-  Push 1
-  Push $0
-  Call PaintControl
-
-  ; Checkbox 1: Desktop shortcut (22px modern checkbox + themed label so dark mode text is crisp white)
-  Push 96
-  Call ScalePx
-  Pop $R1
-  Push 22
-  Call ScalePx
-  Pop $R7 ; checkbox box width
-  IntOp $R8 $R1 + $R7
-  IntOp $R2 $ClientW - $R8
-  IntOp $R2 $R2 - $R4
-  Push 132
-  Call ScalePx
-  Pop $R3
-  Push 24
-  Call ScalePx
-  Pop $R6
-  ${NSD_CreateCheckbox} $R1 $R3 $R7 $R6 ""
-  Pop $hChkDesktop
-  Push 0
-  Push $hChkDesktop
-  Call PaintControl
-  ${If} $OptDesktopShortcut == 1
-    ${NSD_Check} $hChkDesktop
-  ${EndIf}
-  ${NSD_CreateLabel} $R8 $R3 $R2 $R6 "创建桌面快捷方式"
-  Pop $0
-  SendMessage $0 ${WM_SETFONT} $hFontSub 0
-  System::Call 'user32::SetWindowLongW(p r0, i -16, i 0x50000380)'
-  Push 0
-  Push $0
-  Call PaintControl
-
-  ; Checkbox 2: Auto-start on Windows login (y = 168, h = 24)
-  Push 168
-  Call ScalePx
-  Pop $R3
-  ${NSD_CreateCheckbox} $R1 $R3 $R7 $R6 ""
-  Pop $hChkAutoStart
-  Push 0
-  Push $hChkAutoStart
-  Call PaintControl
-  ${If} $OptAutoStart == 1
-    ${NSD_Check} $hChkAutoStart
-  ${EndIf}
-  ${NSD_CreateLabel} $R8 $R3 $R2 $R6 "开机时自动启动 ${APP_NAME}"
-  Pop $0
-  SendMessage $0 ${WM_SETFONT} $hFontSub 0
-  System::Call 'user32::SetWindowLongW(p r0, i -16, i 0x50000380)'
-  Push 0
-  Push $0
-  Call PaintControl
-
-  ; Primary rounded Fluent Blue button: 开始安装 (184x42, centered, y = 224)
-  Push 184
-  Call ScalePx
-  Pop $R1
-  Push 42
-  Call ScalePx
-  Pop $R6
-  IntOp $R2 $ClientW - $R1
-  IntOp $R2 $R2 / 2
-  Push 224
-  Call ScalePx
-  Pop $R3
-  ${NSD_CreateButton} $R2 $R3 $R1 $R6 "开始安装"
-  Pop $hBtnStartInstall
-  SendMessage $hBtnStartInstall ${WM_SETFONT} $hFontBtn 0
-  Push $hBtnStartInstall
-  Call StylePrimaryButton
-  ${NSD_OnClick} $hBtnStartInstall OnStartInstallClick
-
-  ; Back link below primary button (y = 282)
-  Push 282
-  Call ScalePx
-  Pop $R3
-  Push 22
-  Call ScalePx
-  Pop $R6
-  ${NSD_CreateLabel} $R4 $R3 $R5 $R6 "返回上一步"
-  Pop $hBtnBack
-  SendMessage $hBtnBack ${WM_SETFONT} $hFontSmall 0
-  System::Call 'user32::SetWindowLongW(p $hBtnBack, i -16, i 0x50000181)'
-  Push 3
-  Push $hBtnBack
-  Call PaintControl
-  ${NSD_OnClick} $hBtnBack OnOptionsBackClick
-
-  nsDialogs::Show
-FunctionEnd
-
-Function OnStartInstallClick
-  ${NSD_GetState} $hChkDesktop $OptDesktopShortcut
-  ${NSD_GetState} $hChkAutoStart $OptAutoStart
-  GetDlgItem $0 $HWNDPARENT 1
-  EnableWindow $0 1
-  SendMessage $HWNDPARENT ${WM_COMMAND} 1 $0
-FunctionEnd
-
-Function OnOptionsBackClick
-  ${NSD_GetState} $hChkDesktop $OptDesktopShortcut
-  ${NSD_GetState} $hChkAutoStart $OptAutoStart
-  GetDlgItem $0 $HWNDPARENT 3
-  EnableWindow $0 1
-  SendMessage $HWNDPARENT ${WM_COMMAND} 3 $0
-FunctionEnd
-
-Function OptionsPageLeave
-  ${NSD_GetState} $hChkDesktop $OptDesktopShortcut
-  ${NSD_GetState} $hChkAutoStart $OptAutoStart
 FunctionEnd
 
 Function InstFilesShow
-  Call HideLegacyChrome
-  FindWindow $0 "#32770" "" $HWNDPARENT
-  ${If} $0 != 0
-    ; Expand instfiles inner dialog to fill $HWNDPARENT and match theme background
-    System::Call 'user32::SetWindowPos(p r0, p 0, i 0, i 0, i $ClientW, i $ClientH, i 0x0014)'
-    ${If} $IsDark == 1
-      SetCtlColors $0 ${DARK_INK} ${DARK_BG}
-    ${Else}
-      SetCtlColors $0 ${LIGHT_INK} ${LIGHT_BG}
-    ${EndIf}
-
-    ; Hide legacy details box, show-details button, and small icon
-    GetDlgItem $1 $0 1016
-    ShowWindow $1 ${SW_HIDE}
-    GetDlgItem $1 $0 1027
-    ShowWindow $1 ${SW_HIDE}
-    GetDlgItem $1 $0 1037
-    ShowWindow $1 ${SW_HIDE}
-
-    ; Center status label (1006) vertically & horizontally
-    GetDlgItem $1 $0 1006
-    Push 32
-    Call ScalePx
-    Pop $R4
-    IntOp $R5 $ClientW - $R4
-    IntOp $R5 $R5 - $R4
-    Push 146
-    Call ScalePx
-    Pop $R3
-    Push 26
-    Call ScalePx
-    Pop $R6
-    System::Call 'user32::SetWindowPos(p r1, p 0, i $R4, i $R3, i $R5, i $R6, i 0x0014)'
-    SendMessage $1 ${WM_SETFONT} $hFontSub 0
-    System::Call 'user32::SetWindowLongW(p r1, i -16, i 0x50000181)'
-    Push 0
-    Push $1
-    Call PaintControl
-
-    ; Center sleek 8px Fluent Blue progress bar (1004)
-    GetDlgItem $1 $0 1004
-    Push 64
-    Call ScalePx
-    Pop $R4
-    IntOp $R5 $ClientW - $R4
-    IntOp $R5 $R5 - $R4
-    Push 186
-    Call ScalePx
-    Pop $R3
-    Push 8
-    Call ScalePx
-    Pop $R6
-    System::Call 'user32::SetWindowPos(p r1, p 0, i $R4, i $R3, i $R5, i $R6, i 0x0014)'
-    System::Call 'uxtheme::SetWindowTheme(p r1, w "", w "")'
-    ${If} $IsDark == 1
-      SendMessage $1 0x0409 0 0x00FFC24C ; PBM_SETBARCOLOR (#4CC2FF)
-      SendMessage $1 0x2001 0 0x003F3533 ; PBM_SETBKCOLOR  (#33353F)
-    ${Else}
-      SendMessage $1 0x0409 0 0x00C06700 ; PBM_SETBARCOLOR (#0067C0)
-      SendMessage $1 0x2001 0 0x00E2D9D5 ; PBM_SETBKCOLOR  (#D5D9E2)
-    ${EndIf}
+StrCpy $PageName "progress"
+  StrCpy $PageTitle "正在安装 ${APP_NAME}…"
+  ${If} $UpdateMode == 1
+    StrCpy $PageTitle "正在更新 ${APP_NAME}…"
+  ${ElseIf} $InstalledVer != ""
+  ${AndIf} $VersionRelation == 1
+    StrCpy $PageTitle "正在更新 ${APP_NAME}…"
   ${EndIf}
+  Call HideLegacyChrome
+  FindWindow $Dialog "#32770" "" $HWNDPARENT
+  Push 0
+  Push $Dialog
+  Call PaintControl
+  ModernControls::ProgressPage /NOUNLOAD $Dialog $HWNDPARENT $Dpi $IsDark $hFontTitle $hFontSmall "$PageTitle" "$PLUGINSDIR\app.ico"
 FunctionEnd
 
 Function FinishPageCreate
+${If} $PassiveMode == 1
+    Abort
+  ${EndIf}
   StrCpy $InstallFinished 1
+  StrCpy $Relaunch 1
+  StrCpy $PageName "finish"
   Call HideLegacyChrome
-  ; NSIS disables Cancel/SC_CLOSE during installation. The finish page must restore them.
-  GetDlgItem $0 $HWNDPARENT 2
-  EnableWindow $0 1
-  System::Call 'user32::GetSystemMenu(p $HWNDPARENT, i 0) p.r0'
-  System::Call 'user32::EnableMenuItem(p r0, i 0xF060, i 0)'
-  System::Call 'user32::DrawMenuBar(p $HWNDPARENT)'
   nsDialogs::Create 1018
   Pop $Dialog
   ${If} $Dialog == error
     Abort
   ${EndIf}
-  Call ExpandDialogToParent
-
-  ${If} $IsDark == 1
-    SetCtlColors $Dialog ${DARK_INK} ${DARK_BG}
-  ${Else}
-    SetCtlColors $Dialog ${LIGHT_INK} ${LIGHT_BG}
-  ${EndIf}
-
-  ; Centered 64x64 icon
-  Push 64
-  Call ScalePx
-  Pop $R1
-  IntOp $R2 $ClientW - $R1
-  IntOp $R2 $R2 / 2
-  Push 46
-  Call ScalePx
-  Pop $R3
-  ${NSD_CreateIcon} $R2 $R3 $R1 $R1 ""
-  Pop $hIconImg
+  System::Call 'user32::SetWindowPos(p $Dialog, p 0, i 0, i 0, i $ClientW, i $ClientH, i 0x14)'
   Push 0
-  Push $hIconImg
-  Call PaintControl
-  System::Call 'user32::LoadImageW(p 0, w "$PLUGINSDIR\app.ico", i ${IMAGE_ICON}, i $R1, i $R1, i ${LR_LOADFROMFILE}) p.r0'
-  ${If} $0 != 0
-    SendMessage $hIconImg ${STM_SETIMAGE} ${IMAGE_ICON} $0
-  ${EndIf}
-
-  Push 24
-  Call ScalePx
-  Pop $R4
-  IntOp $R5 $ClientW - $R4
-  IntOp $R5 $R5 - $R4
-
-  ; Title
-  Push 126
-  Call ScalePx
-  Pop $R3
-  Push 38
-  Call ScalePx
-  Pop $R6
-  ${NSD_CreateLabel} $R4 $R3 $R5 $R6 "安装完成"
-  Pop $0
-  SendMessage $0 ${WM_SETFONT} $hFontTitle 0
-  System::Call 'user32::SetWindowLongW(p r0, i -16, i 0x50000181)'
-  Push 0
-  Push $0
+  Push $Dialog
   Call PaintControl
 
-  ; Subtitle
-  Push 170
-  Call ScalePx
-  Pop $R3
-  Push 22
-  Call ScalePx
-  Pop $R6
-  ${NSD_CreateLabel} $R4 $R3 $R5 $R6 "${APP_NAME} ${AppVersion} 已就绪"
-  Pop $0
-  SendMessage $0 ${WM_SETFONT} $hFontSub 0
-  System::Call 'user32::SetWindowLongW(p r0, i -16, i 0x50000181)'
-  Push 1
-  Push $0
-  Call PaintControl
-
-  ; Flat rounded Fluent Blue Launch button (184x42, centered, y = 224)
-  Push 184
-  Call ScalePx
-  Pop $R1
-  Push 42
-  Call ScalePx
-  Pop $R6
-  IntOp $R2 $ClientW - $R1
-  IntOp $R2 $R2 / 2
-  Push 224
-  Call ScalePx
-  Pop $R3
-  ${NSD_CreateButton} $R2 $R3 $R1 $R6 "立即启动"
-  Pop $hBtnLaunch
-  SendMessage $hBtnLaunch ${WM_SETFONT} $hFontBtn 0
-  Push $hBtnLaunch
-  Call StylePrimaryButton
-  ${NSD_OnClick} $hBtnLaunch OnLaunchClick
+  !insertmacro Logo 34
+  !insertmacro Text $0 110 36 "安装完成" $hFontTitle 0
+  !insertmacro Text $0 150 22 "${APP_NAME} 已安装到本机，可随时从开始菜单打开。" $hFontSub 1
+  !insertmacro Check 185 "创建桌面快捷方式" 1 ToggleCheck
+  !insertmacro Primary 228 "启动 ${APP_NAME}" OnLaunchClick
+  !insertmacro Link 280 "关闭" CloseOnly
   GetFunctionAddress $0 EnableFinishClose
   nsDialogs::CreateTimer $0 50
-
   nsDialogs::Show
 FunctionEnd
 
 Function OnLaunchClick
   Pop $0
+  StrCpy $Relaunch 1
+  GetDlgItem $0 $HWNDPARENT 1
+  EnableWindow $0 1
+  System::Call 'user32::PostMessageW(p $HWNDPARENT, i ${WM_COMMAND}, p 1, p r0)'
+FunctionEnd
+
+
+Function RunApp
   ClearErrors
   SetOutPath "$INSTDIR"
   ExecShell "open" "$INSTDIR\${APP_EXE}" "" SW_SHOWNORMAL
   ${If} ${Errors}
     MessageBox MB_OK|MB_ICONEXCLAMATION "无法启动 ${APP_NAME}，请检查安装目录中的程序文件。"
-    Return
+    Abort
   ${EndIf}
+FunctionEnd
+Function ToggleCheck
+  Pop $0
+  SendMessage $hChkDesktop ${BM_GETCHECK} 0 0 $0
+  IntOp $0 $0 ^ 1
+  SendMessage $hChkDesktop ${BM_SETCHECK} $0 0
+FunctionEnd
+Function CloseOnly
+  Pop $0
+  StrCpy $Relaunch 0
   GetDlgItem $0 $HWNDPARENT 1
   EnableWindow $0 1
-  SendMessage $HWNDPARENT ${WM_COMMAND} 1 $0
+  System::Call 'user32::PostMessageW(p $HWNDPARENT, i ${WM_COMMAND}, p 1, p r0)'
+FunctionEnd
+Function FinishPageLeave
+  SendMessage $hChkDesktop ${BM_GETCHECK} 0 0 $0
+  ${If} $0 == ${BST_CHECKED}
+    CreateShortcut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}"
+  ${EndIf}
+  ${If} $Relaunch == 1
+    Call RunApp
+  ${EndIf}
+FunctionEnd
+Function .onInstSuccess
+  ${If} $Relaunch == 1
+    ${If} $PassiveMode == 1
+    ${OrIf} ${Silent}
+      Call RunApp
+    ${EndIf}
+  ${EndIf}
 FunctionEnd
 
 Function EnableFinishClose
@@ -843,17 +587,31 @@ FunctionEnd
 
 Function .onUserAbort
   ${If} $InstallFinished == 1
-    Quit
+    StrCpy $Relaunch 0
+    Call FinishPageLeave
+    SetErrorLevel 0
   ${EndIf}
 FunctionEnd
 
 Section "Main"
-  ; Auto-close any running old instance before overwriting files
-  nsExec::ExecToLog 'taskkill /F /IM "${APP_EXE}"'
-  Sleep 350
+  stop_retry:
+  ModernControls::StopApplication /NOUNLOAD "$INSTDIR\${APP_EXE}"
+  Pop $0
+  ${If} $0 != 0
+    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "无法关闭 ${APP_NAME}（错误 $0），请关闭程序后重试。" IDRETRY stop_retry
+    SetErrorLevel 2
+    Quit
+  ${EndIf}
 
   SetOutPath "$INSTDIR"
+  copy_retry:
+  ClearErrors
   File "${PayloadDir}\${APP_EXE}"
+  ${If} ${Errors}
+    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "程序文件写入失败，请检查文件占用或安装目录权限。" IDRETRY copy_retry
+    SetErrorLevel 2
+    Quit
+  ${EndIf}
   File /nonfatal "${PayloadDir}\README.md"
   File /nonfatal "${PayloadDir}\OFL.txt"
   File /nonfatal "${PayloadDir}\LICENSE.TaskbarLyrics.txt"
@@ -872,14 +630,14 @@ Section "Main"
   CreateDirectory "$SMPROGRAMS\${APP_NAME}"
   CreateShortcut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}"
 
-  ; Optional desktop shortcut
-  ${If} $OptDesktopShortcut == 1
-    CreateShortcut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}"
-  ${EndIf}
 
-  ; Optional Windows startup entry
-  ${If} $OptAutoStart == 1
-    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "TaskbarLyricsRS" '"$INSTDIR\${APP_EXE}"'
+  ; Preserve the app's existing startup choice, including the old installer value.
+  ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "taskbar-lyrics-rs"
+  ReadRegStr $1 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "TaskbarLyricsRS"
+  ${If} $0 != ""
+  ${OrIf} $1 != ""
+    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "taskbar-lyrics-rs" '"$INSTDIR\${APP_EXE}"'
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "TaskbarLyricsRS"
   ${EndIf}
 
   ; Uninstall registry entry
@@ -899,15 +657,28 @@ Section "Main"
 SectionEnd
 
 Section "Uninstall"
-  nsExec::ExecToLog 'taskkill /F /IM "${APP_EXE}"'
-  Sleep 350
+  stop_retry:
+  ModernControls::StopApplication /NOUNLOAD "$INSTDIR\${APP_EXE}"
+  Pop $0
+  ${If} $0 != 0
+    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "无法关闭 ${APP_NAME}（错误 $0），请关闭程序后重试。" IDRETRY stop_retry
+    SetErrorLevel 2
+    Quit
+  ${EndIf}
 
+  ClearErrors
   Delete "$INSTDIR\${APP_EXE}"
+  ${If} ${Errors}
+    MessageBox MB_OK|MB_ICONEXCLAMATION "程序文件仍被占用，卸载未完成。请关闭程序后重试。"
+    SetErrorLevel 2
+    Quit
+  ${EndIf}
   Delete "$INSTDIR\README.md"
   Delete "$INSTDIR\OFL.txt"
   Delete "$INSTDIR\LICENSE.TaskbarLyrics.txt"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir /r "$INSTDIR\assets"
+  SetOutPath "$TEMP"
   RMDir "$INSTDIR"
 
   Delete "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk"
@@ -917,10 +688,20 @@ Section "Uninstall"
   DeleteRegKey HKCU "${UNINST_KEY}"
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "TaskbarLyricsRS"
 
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "taskbar-lyrics-rs"
+  ${If} $DeleteUserData == 1
+    RMDir /r "$APPDATA\taskbar-lyrics-rs"
+    IfFileExists "$APPDATA\taskbar-lyrics-rs\*.*" 0 +2
+      StrCpy $DataLeft "$APPDATA\taskbar-lyrics-rs"
+    RMDir /r "$LOCALAPPDATA\taskbar-lyrics-rs"
+    IfFileExists "$LOCALAPPDATA\taskbar-lyrics-rs\*.*" 0 +2
+      StrCpy $DataLeft "$DataLeft $LOCALAPPDATA\taskbar-lyrics-rs"
+  ${EndIf}
   SetAutoClose true
-  MessageBox MB_OK|MB_ICONINFORMATION "${APP_NAME} 已卸载完成。"
 SectionEnd
 
+!undef U
+!define U "un."
 ; ---- Modern Argus-style Uninstaller UI ----------------------------------------
 Function un.ScalePx
   Pop $R0
@@ -992,7 +773,7 @@ Function un.ResizeParentWindow
   ${If} $0 > 0
     StrCpy $Dpi $0
   ${EndIf}
-  Push 480
+  Push 500
   Call un.ScalePx
   Pop $ClientW
   Push 360
@@ -1042,289 +823,102 @@ Function un.HideLegacyChrome
 FunctionEnd
 
 Function un.onInit
-  ; Instant (<1ms) Win32 window check instead of slow cmd/tasklist process spawn
-  System::Call 'user32::FindWindowW(p 0, w "taskbar-lyrics-rs") p.r0'
-  ${If} $0 != 0
-    MessageBox MB_YESNO|MB_ICONQUESTION "检测到 ${APP_NAME} 正在运行。$\r$\n$\r$\n卸载前需要先关闭正在运行的程序，是否立即关闭并继续卸载？" IDYES +2
-    Abort
-    nsExec::ExecToLog 'taskkill /F /IM "${APP_EXE}"'
-    Sleep 250
-  ${EndIf}
+StrCpy $InstallFinished 0
+  StrCpy $DeleteUserData 0
+  StrCpy $DataLeft ""
   Call un.DetectTheme
   InitPluginsDir
   File "/oname=$PLUGINSDIR\app.ico" "${IconPath}"
-  CreateFont $hFontTitle "Microsoft YaHei UI" 22 700
-  CreateFont $hFontSub   "Microsoft YaHei UI" 10 400
-  CreateFont $hFontMeta  "Microsoft YaHei UI" 9  400
-  CreateFont $hFontBtn   "Microsoft YaHei UI" 11 700
-  CreateFont $hFontSmall "Microsoft YaHei UI" 9  400
 FunctionEnd
 
 Function un.onGUIInit
-  Call un.ResizeParentWindow
-  Call un.ApplyDarkTitleBar
-  Call un.HideLegacyChrome
+Call un.ResizeParentWindow
+Call un.ApplyDarkTitleBar
+Call un.HideLegacyChrome
+  ModernControls::Font /NOUNLOAD $Dpi 30 600
+  Pop $hFontHero
+  ModernControls::Font /NOUNLOAD $Dpi 24 600
+  Pop $hFontTitle
+  ModernControls::Font /NOUNLOAD $Dpi 14 400
+  Pop $hFontSub
+  ModernControls::Font /NOUNLOAD $Dpi 12 400
+  Pop $hFontMeta
+  ModernControls::Font /NOUNLOAD $Dpi 14 600
+  Pop $hFontBtn
+  ModernControls::Font /NOUNLOAD $Dpi 12 400
+  Pop $hFontSmall
 FunctionEnd
 
 Function un.ConfirmPageCreate
+StrCpy $PageName "uninstall-confirm"
   Call un.HideLegacyChrome
   nsDialogs::Create 1018
   Pop $Dialog
   ${If} $Dialog == error
     Abort
   ${EndIf}
-  System::Call 'user32::SetWindowPos(p $Dialog, p 0, i 0, i 0, i $ClientW, i $ClientH, i 0x0014)'
-  ${If} $IsDark == 1
-    SetCtlColors $Dialog ${DARK_INK} ${DARK_BG}
-  ${Else}
-    SetCtlColors $Dialog ${LIGHT_INK} ${LIGHT_BG}
-  ${EndIf}
-
-  Push 64
-  Call un.ScalePx
-  Pop $R1
-  IntOp $R2 $ClientW - $R1
-  IntOp $R2 $R2 / 2
-  Push 32
-  Call un.ScalePx
-  Pop $R3
-  ${NSD_CreateIcon} $R2 $R3 $R1 $R1 ""
-  Pop $hIconImg
+  System::Call 'user32::SetWindowPos(p $Dialog, p 0, i 0, i 0, i $ClientW, i $ClientH, i 0x14)'
   Push 0
-  Push $hIconImg
-  Call un.PaintControl
-  System::Call 'user32::LoadImageW(p 0, w "$PLUGINSDIR\app.ico", i ${IMAGE_ICON}, i $R1, i $R1, i ${LR_LOADFROMFILE}) p.r0'
-  ${If} $0 != 0
-    SendMessage $hIconImg ${STM_SETIMAGE} ${IMAGE_ICON} $0
-  ${EndIf}
-
-  Push 24
-  Call un.ScalePx
-  Pop $R4
-  IntOp $R5 $ClientW - $R4
-  IntOp $R5 $R5 - $R4
-
-  Push 110
-  Call un.ScalePx
-  Pop $R3
-  Push 38
-  Call un.ScalePx
-  Pop $R6
-  ${NSD_CreateLabel} $R4 $R3 $R5 $R6 "卸载 ${APP_NAME}"
-  Pop $0
-  SendMessage $0 ${WM_SETFONT} $hFontTitle 0
-  System::Call 'user32::SetWindowLongW(p r0, i -16, i 0x50000181)'
-  Push 0
-  Push $0
+  Push $Dialog
   Call un.PaintControl
 
-  Push 156
-  Call un.ScalePx
-  Pop $R3
-  Push 22
-  Call un.ScalePx
-  Pop $R6
-  ${NSD_CreateLabel} $R4 $R3 $R5 $R6 "将移除程序文件、快捷方式及开机自启项（保留用户配置）"
-  Pop $0
-  SendMessage $0 ${WM_SETFONT} $hFontSub 0
-  System::Call 'user32::SetWindowLongW(p r0, i -16, i 0x50000181)'
-  Push 1
-  Push $0
-  Call un.PaintControl
-
-  Push 184
-  Call un.ScalePx
-  Pop $R1
-  Push 42
-  Call un.ScalePx
-  Pop $R6
-  IntOp $R2 $ClientW - $R1
-  IntOp $R2 $R2 / 2
-  Push 214
-  Call un.ScalePx
-  Pop $R3
-  ${NSD_CreateButton} $R2 $R3 $R1 $R6 "确认卸载"
-  Pop $hBtnInstall
-  SendMessage $hBtnInstall ${WM_SETFONT} $hFontBtn 0
-  Push $hBtnInstall
-  Call un.StylePrimaryButton
-  ${NSD_OnClick} $hBtnInstall un.OnConfirmClick
-
-  Push 38
-  Call un.ScalePx
-  Pop $R3
-  IntOp $R3 $ClientH - $R3
-  Push 22
-  Call un.ScalePx
-  Pop $R6
-  ${NSD_CreateLabel} $R4 $R3 $R5 $R6 "卸载位置: $INSTDIR"
-  Pop $hPathLabel
-  SendMessage $hPathLabel ${WM_SETFONT} $hFontSmall 0
-  System::Call 'user32::SetWindowLongW(p $hPathLabel, i -16, i 0x50008180)'
-  Push 2
-  Push $hPathLabel
-  Call un.PaintControl
-
+  !insertmacro Logo 34
+  !insertmacro Text $0 110 36 "卸载 ${APP_NAME}" $hFontTitle 0
+  !insertmacro Text $0 150 22 "将从本机移除 ${APP_NAME} ${AppVersion}。" $hFontSub 1
+  !insertmacro Check 185 "同时删除设置、歌词缓存与日志" 0 un.ToggleCheck
+  !insertmacro Primary 228 "卸载" un.OnConfirmClick
+  !insertmacro Link 280 "取消" un.Cancel
   nsDialogs::Show
 FunctionEnd
 
 Function un.OnConfirmClick
+Pop $0
   GetDlgItem $0 $HWNDPARENT 1
   EnableWindow $0 1
-  SendMessage $HWNDPARENT ${WM_COMMAND} 1 $0
+  System::Call 'user32::PostMessageW(p $HWNDPARENT, i ${WM_COMMAND}, p 1, p r0)'
 FunctionEnd
 
 Function un.InstFilesShow
+StrCpy $PageName "uninstall-progress"
   Call un.HideLegacyChrome
-  FindWindow $0 "#32770" "" $HWNDPARENT
-  ${If} $0 != 0
-    System::Call 'user32::SetWindowPos(p r0, p 0, i 0, i 0, i $ClientW, i $ClientH, i 0x0014)'
-    ${If} $IsDark == 1
-      SetCtlColors $0 ${DARK_INK} ${DARK_BG}
-    ${Else}
-      SetCtlColors $0 ${LIGHT_INK} ${LIGHT_BG}
-    ${EndIf}
-    GetDlgItem $1 $0 1016
-    ShowWindow $1 ${SW_HIDE}
-    GetDlgItem $1 $0 1027
-    ShowWindow $1 ${SW_HIDE}
-    GetDlgItem $1 $0 1037
-    ShowWindow $1 ${SW_HIDE}
-
-    GetDlgItem $1 $0 1006
-    Push 32
-    Call un.ScalePx
-    Pop $R4
-    IntOp $R5 $ClientW - $R4
-    IntOp $R5 $R5 - $R4
-    Push 146
-    Call un.ScalePx
-    Pop $R3
-    Push 26
-    Call un.ScalePx
-    Pop $R6
-    System::Call 'user32::SetWindowPos(p r1, p 0, i $R4, i $R3, i $R5, i $R6, i 0x0014)'
-    SendMessage $1 ${WM_SETFONT} $hFontSub 0
-    System::Call 'user32::SetWindowLongW(p r1, i -16, i 0x50000181)'
-    Push 0
-    Push $1
-    Call un.PaintControl
-
-    GetDlgItem $1 $0 1004
-    Push 64
-    Call un.ScalePx
-    Pop $R4
-    IntOp $R5 $ClientW - $R4
-    IntOp $R5 $R5 - $R4
-    Push 186
-    Call un.ScalePx
-    Pop $R3
-    Push 8
-    Call un.ScalePx
-    Pop $R6
-    System::Call 'user32::SetWindowPos(p r1, p 0, i $R4, i $R3, i $R5, i $R6, i 0x0014)'
-    System::Call 'uxtheme::SetWindowTheme(p r1, w "", w "")'
-    ${If} $IsDark == 1
-      SendMessage $1 0x0409 0 0x00FFC24C
-      SendMessage $1 0x2001 0 0x003F3533
-    ${Else}
-      SendMessage $1 0x0409 0 0x00C06700
-      SendMessage $1 0x2001 0 0x00E2D9D5
-    ${EndIf}
-  ${EndIf}
+  FindWindow $Dialog "#32770" "" $HWNDPARENT
+  Push 0
+  Push $Dialog
+  Call un.PaintControl
+  ModernControls::ProgressPage /NOUNLOAD $Dialog $HWNDPARENT $Dpi $IsDark $hFontTitle $hFontSmall "正在卸载 ${APP_NAME}…" "$PLUGINSDIR\app.ico"
 FunctionEnd
 
 Function un.DonePageCreate
-  StrCpy $InstallFinished 1
+StrCpy $InstallFinished 1
+  StrCpy $PageName "uninstall-done"
   Call un.HideLegacyChrome
   nsDialogs::Create 1018
   Pop $Dialog
   ${If} $Dialog == error
     Abort
   ${EndIf}
-  System::Call 'user32::SetWindowPos(p $Dialog, p 0, i 0, i 0, i $ClientW, i $ClientH, i 0x0014)'
-  ${If} $IsDark == 1
-    SetCtlColors $Dialog ${DARK_INK} ${DARK_BG}
-  ${Else}
-    SetCtlColors $Dialog ${LIGHT_INK} ${LIGHT_BG}
-  ${EndIf}
-
-  Push 64
-  Call un.ScalePx
-  Pop $R1
-  IntOp $R2 $ClientW - $R1
-  IntOp $R2 $R2 / 2
-  Push 46
-  Call un.ScalePx
-  Pop $R3
-  ${NSD_CreateIcon} $R2 $R3 $R1 $R1 ""
-  Pop $hIconImg
-  System::Call 'user32::LoadImageW(p 0, w "$PLUGINSDIR\app.ico", i ${IMAGE_ICON}, i $R1, i $R1, i ${LR_LOADFROMFILE}) p.r0'
-  ${If} $0 != 0
-    SendMessage $hIconImg ${STM_SETIMAGE} ${IMAGE_ICON} $0
-  ${EndIf}
-
-  Push 24
-  Call un.ScalePx
-  Pop $R4
-  IntOp $R5 $ClientW - $R4
-  IntOp $R5 $R5 - $R4
-
-  Push 126
-  Call un.ScalePx
-  Pop $R3
-  Push 38
-  Call un.ScalePx
-  Pop $R6
-  ${NSD_CreateLabel} $R4 $R3 $R5 $R6 "卸载完成"
-  Pop $0
-  SendMessage $0 ${WM_SETFONT} $hFontTitle 0
-  System::Call 'user32::SetWindowLongW(p r0, i -16, i 0x50000181)'
+  System::Call 'user32::SetWindowPos(p $Dialog, p 0, i 0, i 0, i $ClientW, i $ClientH, i 0x14)'
   Push 0
-  Push $0
+  Push $Dialog
   Call un.PaintControl
 
-  Push 170
-  Call un.ScalePx
-  Pop $R3
-  Push 22
-  Call un.ScalePx
-  Pop $R6
-  ${NSD_CreateLabel} $R4 $R3 $R5 $R6 "${APP_NAME} 已从您的电脑移除"
-  Pop $0
-  SendMessage $0 ${WM_SETFONT} $hFontSub 0
-  System::Call 'user32::SetWindowLongW(p r0, i -16, i 0x50000181)'
-  Push 1
-  Push $0
-  Call un.PaintControl
-
-  Push 184
-  Call un.ScalePx
-  Pop $R1
-  Push 42
-  Call un.ScalePx
-  Pop $R6
-  IntOp $R2 $ClientW - $R1
-  IntOp $R2 $R2 / 2
-  Push 224
-  Call un.ScalePx
-  Pop $R3
-  ${NSD_CreateButton} $R2 $R3 $R1 $R6 "完成"
-  Pop $hBtnLaunch
-  SendMessage $hBtnLaunch ${WM_SETFONT} $hFontBtn 0
-  Push $hBtnLaunch
-  Call un.StylePrimaryButton
-  ${NSD_OnClick} $hBtnLaunch un.OnDoneClick
+  !insertmacro Logo 34
+  !insertmacro Text $0 110 36 "卸载完成" $hFontTitle 0
+  !insertmacro Text $0 150 22 "${APP_NAME} 已从本机移除。" $hFontSub 1
+  ${If} $DataLeft != ""
+    !insertmacro Text $0 180 36 "部分用户数据未能删除：$DataLeft" $hFontSmall 2
+  ${EndIf}
+  !insertmacro Primary 228 "关闭" un.OnDoneClick
   GetFunctionAddress $0 un.EnableDoneClose
   nsDialogs::CreateTimer $0 50
-
   nsDialogs::Show
 FunctionEnd
 
 Function un.OnDoneClick
+  Pop $0
   GetDlgItem $0 $HWNDPARENT 1
   EnableWindow $0 1
-  SendMessage $HWNDPARENT ${WM_COMMAND} 1 $0
+  System::Call 'user32::PostMessageW(p $HWNDPARENT, i ${WM_COMMAND}, p 1, p r0)'
 FunctionEnd
 
 Function un.EnableDoneClose
@@ -1339,6 +933,23 @@ FunctionEnd
 
 Function un.onUserAbort
   ${If} $InstallFinished == 1
-    Quit
+    SetErrorLevel 0
   ${EndIf}
 FunctionEnd
+
+Function un.ToggleCheck
+  Pop $0
+  SendMessage $hChkDesktop ${BM_GETCHECK} 0 0 $0
+  IntOp $0 $0 ^ 1
+  SendMessage $hChkDesktop ${BM_SETCHECK} $0 0
+FunctionEnd
+Function un.Cancel
+  Pop $0
+  GetDlgItem $0 $HWNDPARENT 2
+  EnableWindow $0 1
+  System::Call 'user32::PostMessageW(p $HWNDPARENT, i ${WM_COMMAND}, p 2, p r0)'
+FunctionEnd
+Function un.ConfirmPageLeave
+  SendMessage $hChkDesktop ${BM_GETCHECK} 0 0 $DeleteUserData
+FunctionEnd
+!undef U

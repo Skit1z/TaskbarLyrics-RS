@@ -47,6 +47,7 @@ pub enum UpdateUiState {
         downloaded: u64,
         total: u64,
     },
+    Ready { info: UpdateInfo, package: PathBuf },
     Installing {
         info: UpdateInfo,
     },
@@ -71,7 +72,7 @@ fn set_ui_state(next: UpdateUiState) {
 fn publish_check_result(expected_version: u64, next: UpdateUiState) -> bool {
     let mut state = UPDATE_UI_STATE.lock().unwrap();
     if UPDATE_UI_VERSION.load(std::sync::atomic::Ordering::SeqCst) != expected_version
-        || matches!(*state, UpdateUiState::Checking | UpdateUiState::Downloading {..} | UpdateUiState::Installing {..} | UpdateUiState::Restarting {..}) { return false; }
+        || matches!(*state, UpdateUiState::Checking | UpdateUiState::Downloading {..} | UpdateUiState::Ready {..} | UpdateUiState::Installing {..} | UpdateUiState::Restarting {..}) { return false; }
     *state = next;
     UPDATE_UI_VERSION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     true
@@ -95,6 +96,7 @@ pub fn trigger_check_async() {
             *state,
             UpdateUiState::Checking
                 | UpdateUiState::Downloading { .. }
+                | UpdateUiState::Ready { .. }
                 | UpdateUiState::Installing { .. }
                 | UpdateUiState::Restarting { .. }
         ) {
@@ -117,47 +119,62 @@ pub fn trigger_check_async() {
     });
 }
 
-/// 触发一键更新：后台下载新版本（带实时进度与 SHA-256 校验），安装完成后自动拉起新版本并退出当前进程。
-/// - 标准安装版/解压版：下载 ZIP 事务式替换后直接拉起新版本 `taskbar-lyrics-rs.exe`；若目录无写权限则自动回退下载并打开 `Setup.exe` 安装器。
-/// - 单文件便携版（`*-Portable.exe`）：下载新版便携 EXE 替换或落盘后自动拉起并退出旧进程。
+/// Download first; replacing files and restarting requires the separate Ready action.
 pub fn trigger_update_async() {
-    let info = {
+    let (info, prepared) = {
         let mut state = UPDATE_UI_STATE.lock().unwrap();
-        let candidate = match &*state {
-            UpdateUiState::Available(info) => Some(info.clone()),
-            UpdateUiState::Error {
-                available: Some(info),
-                ..
-            } => Some(info.clone()),
-            _ => None,
+        let (info, prepared) = match &*state {
+            UpdateUiState::Available(info) | UpdateUiState::Error { available: Some(info), .. } => (info.clone(), None),
+            UpdateUiState::Ready { info, package } => (info.clone(), Some(package.clone())),
+            _ => return,
         };
-        let Some(info) = candidate else {
-            return;
-        };
-        let total = preferred_download_size(&info);
-        *state = UpdateUiState::Downloading {
-            info: info.clone(),
-            downloaded: 0,
-            total,
-        };
+        *state = if prepared.is_some() { UpdateUiState::Installing { info: info.clone() } }
+            else { UpdateUiState::Downloading { info: info.clone(), downloaded: 0, total: preferred_download_size(&info) } };
         UPDATE_UI_VERSION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        info
+        (info, prepared)
     };
-
-    let failed_info = info.clone();
-    if let Err(error) = std::thread::Builder::new()
-        .name("update-installer".into())
-        .spawn(move || {
-            if let Err(err) = run_one_click_update(&info) {
-                crate::log_error!("one-click update failed: {err:#}");
-                set_ui_state(UpdateUiState::Error {
-                    message: format!("更新失败：{err}"),
-                    available: Some(info),
-                });
-            }
-        }) {
-        set_ui_state(UpdateUiState::Error {message: format!("无法启动更新任务：{error}"), available: Some(failed_info)});
+    let failure = info.clone();
+    if let Err(error) = std::thread::Builder::new().name("update-installer".into()).spawn(move || {
+        let result = if let Some(package) = prepared { install_prepared_update(&info, &package) }
+            else { prepare_update(&info) };
+        if let Err(error) = result {
+            crate::log_error!("update failed: {error:#}");
+            set_ui_state(UpdateUiState::Error { message: format!("更新失败：{error}"), available: Some(info) });
+        }
+    }) {
+        set_ui_state(UpdateUiState::Error { message: format!("无法启动更新任务：{error}"), available: Some(failure) });
     }
+}
+
+#[derive(Serialize, Deserialize)]
+struct PreparedDownload { info: UpdateInfo, package: PathBuf, digest: String, executable: PathBuf }
+
+fn prepared_manifest() -> Result<PathBuf> { Ok(updates_base_dir()?.join("prepared-update.json")) }
+
+fn prepared_package_valid(pending: &PreparedDownload, downloads: &Path, current: &str, executable: &Path) -> Result<()> {
+    if pending.executable != executable { bail!("cached update belongs to another installation"); }
+    if !is_newer_version(&pending.info.version, current) { bail!("cached version is already installed"); }
+    let package = fs::canonicalize(&pending.package).context("cached package missing")?;
+    let downloads = fs::canonicalize(downloads).context("download directory missing")?;
+    if !package.starts_with(downloads) { bail!("cached package is outside download directory"); }
+    verify_file_sha256(&package, &pending.digest)
+}
+
+/// Restore only a verified newer download, on a worker so hashing cannot stall startup.
+pub fn restore_prepared_update() {
+    let version = ui_state_version();
+    std::thread::spawn(move || {
+        let read = || -> Result<PreparedDownload> {
+            let path = prepared_manifest()?;
+            if fs::metadata(&path)?.len() > 64 * 1024 { bail!("cached update metadata is too large"); }
+            let pending: PreparedDownload = serde_json::from_slice(&fs::read(path)?)?;
+            prepared_package_valid(&pending, &updates_base_dir()?.join("downloads"), &current_version(), &std::env::current_exe()?)?;
+            Ok(pending)
+        };
+        if let Ok(pending) = read() {
+            publish_check_result(version, UpdateUiState::Ready { info: pending.info, package: pending.package });
+        }
+    });
 }
 
 fn is_portable_executable(path: &Path) -> bool {
@@ -172,9 +189,9 @@ fn preferred_download_size(info: &UpdateInfo) -> u64 {
         .is_some_and(|exe| is_portable_executable(&exe));
     if portable && info.portable_size > 0 {
         info.portable_size
-    } else {
-        info.size
-    }
+    } else if installed_executable(&std::env::current_exe().unwrap_or_default()) && info.installer_asset_name.is_some() {
+        info.installer_size
+    } else { info.size }
 }
 
 /// 格式化下载进度文案（用于设置「关于」页展示）。
@@ -191,68 +208,63 @@ pub fn format_download_progress(tag: &str, downloaded: u64, total: u64) -> Strin
     }
 }
 
-fn run_one_click_update(info: &UpdateInfo) -> Result<()> {
-    let current_exe = std::env::current_exe().context("locate running executable")?;
-    let report_progress = {
-        let info = info.clone();
-        move |downloaded: u64, total: u64| {
-            set_ui_state(UpdateUiState::Downloading {
-                info: info.clone(),
-                downloaded,
-                total,
-            });
-        }
-    };
+fn installed_executable(executable: &Path) -> bool {
+    executable.parent().is_some_and(|root| root.join("Uninstall.exe").is_file())
+}
 
-    // 单文件便携版：直接下载新版 Portable.exe，优先原地替换并自动打开新版本。
-    if is_portable_executable(&current_exe) {
-        if let (Some(name), Some(url)) = (&info.portable_asset_name, &info.portable_download_url) {
-            let downloaded_exe = download_asset_with_progress(
-                &info.version,
-                &info.current_version,
-                name,
-                url,
-                info.portable_digest.as_deref(),
-                info.portable_size,
-                false,
-                &report_progress,
-            )?;
-            set_ui_state(UpdateUiState::Installing { info: info.clone() });
-            let launch_target = replace_running_portable(&current_exe, &downloaded_exe)
-                .unwrap_or(downloaded_exe);
-            launch_and_exit(&launch_target, &info.tag)?;
-            return Ok(());
-        }
-    }
+fn prepare_update(info: &UpdateInfo) -> Result<()> {
+    let executable = std::env::current_exe().context("locate executable")?;
+    let report = |downloaded, total| set_ui_state(UpdateUiState::Downloading { info: info.clone(), downloaded, total });
+    let package = if installed_executable(&executable) {
+        let (Some(name), Some(url)) = (&info.installer_asset_name, &info.installer_download_url)
+            else { bail!("此版本未提供安装包，请打开发布页手动更新"); };
+        download_asset_with_progress(&info.version, &info.current_version, name, url,
+            info.installer_digest.as_deref(), info.installer_size, true, &report)?
+    } else if is_portable_executable(&executable) && info.portable_asset_name.is_some() {
+        let (Some(name), Some(url)) = (&info.portable_asset_name, &info.portable_download_url)
+            else { bail!("portable asset is incomplete"); };
+        download_asset_with_progress(&info.version, &info.current_version, name, url,
+            info.portable_digest.as_deref(), info.portable_size, true, &report)?
+    } else { download_update_with_progress(info, &report)? };
+    let digest = digest_from_listing(&fs::read_to_string(sidecar_path(&package))?, package.file_name().and_then(|n| n.to_str()))
+        .context("download has no verified digest")?;
+    let pending = PreparedDownload { info: info.clone(), package: package.clone(), digest, executable };
+    let manifest = prepared_manifest()?;
+    let temporary = manifest.with_extension("json.tmp");
+    let mut file = File::create(&temporary)?;
+    serde_json::to_writer(&mut file, &pending)?;
+    file.sync_all()?; drop(file);
+    if manifest.exists() { fs::remove_file(&manifest)?; }
+    fs::rename(temporary, manifest)?;
+    set_ui_state(UpdateUiState::Ready { info: info.clone(), package });
+    Ok(())
+}
 
-    // 标准版：优先走 ZIP 事务式原位更新，失败时若存在 Setup.exe 安装器则自动下载并拉起安装器。
-    let zip_path = download_update_with_progress(info, &report_progress)?;
-    set_ui_state(UpdateUiState::Installing { info: info.clone() });
-    match install_update(&zip_path) {
-        Ok(()) => {
-            launch_and_exit(&current_exe, &info.tag)?;
-            Ok(())
-        }
-        Err(install_err) => {
-            if let (Some(name), Some(url)) = (&info.installer_asset_name, &info.installer_download_url) {
-                crate::log_warn!("in-place zip update failed ({install_err}); falling back to installer {name}");
-                let setup_path = download_asset_with_progress(
-                    &info.version,
-                    &info.current_version,
-                    name,
-                    url,
-                    info.installer_digest.as_deref(),
-                    info.installer_size,
-                    false,
-                    &report_progress,
-                )?;
-                launch_and_exit(&setup_path, &info.tag)?;
-                Ok(())
-            } else {
-                Err(install_err)
-            }
-        }
+fn install_prepared_update(info: &UpdateInfo, package: &Path) -> Result<()> {
+    let pending: PreparedDownload = serde_json::from_slice(&fs::read(prepared_manifest()?)?)?;
+    if pending.package != package || pending.info.version != info.version { bail!("prepared update changed"); }
+    let executable = std::env::current_exe()?;
+    prepared_package_valid(&pending, &updates_base_dir()?.join("downloads"), &current_version(), &executable)?;
+    if package.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.to_ascii_lowercase().ends_with("-setup.exe")) {
+        let root = executable.parent().context("installation directory missing")?;
+        let mut command = installer_command(package, root);
+        launch_command_and_exit(&mut command, &info.tag)
+    } else if package.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("exe")) {
+        let target = replace_running_portable(&executable, package)?;
+        launch_and_exit(&target, &info.tag)
+    } else {
+        install_update(package)?;
+        launch_and_exit(&executable, &info.tag)
     }
+}
+
+fn installer_command(installer: &Path, root: &Path) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    let mut command = std::process::Command::new(installer);
+    command.args(["/P", "/UPDATE", "/R"]);
+    // NSIS owns everything after /D=, including spaces. It must be last and unquoted.
+    command.raw_arg(format!("/D={}", root.display()));
+    command
 }
 
 fn replace_running_portable(current_exe: &Path, downloaded: &Path) -> Result<PathBuf> {
@@ -267,15 +279,19 @@ fn replace_running_portable(current_exe: &Path, downloaded: &Path) -> Result<Pat
 }
 
 fn launch_and_exit(executable: &Path, tag: &str) -> Result<()> {
+    launch_command_and_exit(&mut std::process::Command::new(executable), tag)
+}
+
+fn launch_command_and_exit(command: &mut std::process::Command, tag: &str) -> Result<()> {
     crate::config::flush().context("save settings before restart")?;
     set_ui_state(UpdateUiState::Restarting {
         tag: tag.to_string(),
     });
     // 必须先释放单实例锁文件句柄，确保新拉起的进程能立即成为主实例而不退出。
     crate::single_instance::release();
-    if let Err(error) = std::process::Command::new(executable).spawn() {
+    if let Err(error) = command.spawn() {
         crate::single_instance::restore_lock().context("restore single instance after launch failure")?;
-        return Err(error).with_context(|| format!("launch updated executable {}", executable.display()));
+        return Err(error).with_context(|| "launch verified update");
     }
     std::thread::sleep(Duration::from_millis(150));
     std::process::exit(0);
@@ -349,7 +365,7 @@ pub struct UpdateInfo {
     pub size: u64,
     /// `version > current_version`。
     pub has_update: bool,
-    /// 可选安装器资产（`*-Setup.exe`），原位 ZIP 替换无写权限时自动回退下载并打开。
+    /// 安装版优先使用同一安装器显示更新进度，并保留原安装位置。
     #[serde(default)]
     pub installer_asset_name: Option<String>,
     #[serde(default)]
@@ -1670,6 +1686,64 @@ mod tests {
         ));
         fs::create_dir_all(&path).expect("create temp dir");
         path
+    }
+
+    fn prepared_fixture(package: PathBuf, executable: PathBuf) -> PreparedDownload {
+        PreparedDownload {
+            info: serde_json::from_value(serde_json::json!({
+                "version": "9.9.9", "tag": "v9.9.9", "current_version": "0.4.0",
+                "release_url": "https://example.com/release", "asset_name": "update.zip",
+                "download_url": "https://example.com/update.zip", "digest": null,
+                "size": 3, "has_update": true
+            })).unwrap(),
+            package, executable, digest: sha256_hex(b"abc"),
+        }
+    }
+
+    #[test]
+    fn prepared_updates_recheck_hash_version_and_installation_before_install() {
+        let root = temp_dir("prepared");
+        let downloads = root.join("downloads");
+        fs::create_dir(&downloads).unwrap();
+        let package = downloads.join("update.exe");
+        fs::write(&package, b"abc").unwrap();
+        let executable = root.join("app with spaces").join("taskbar-lyrics-rs.exe");
+        let pending = prepared_fixture(package.clone(), executable.clone());
+        prepared_package_valid(&pending, &downloads, "0.4.0", &executable).unwrap();
+        assert!(prepared_package_valid(&pending, &downloads, "9.9.9", &executable).is_err());
+        assert!(prepared_package_valid(&pending, &downloads, "0.4.0", &root.join("other.exe")).is_err());
+        fs::write(&package, b"tampered").unwrap();
+        assert!(prepared_package_valid(&pending, &downloads, "0.4.0", &executable).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn prepared_updates_cannot_run_a_package_outside_the_download_cache() {
+        let root = temp_dir("prepared-path");
+        let downloads = root.join("downloads");
+        fs::create_dir(&downloads).unwrap();
+        let package = root.join("outside.exe");
+        fs::write(&package, b"abc").unwrap();
+        let executable = root.join("app.exe");
+        let pending = prepared_fixture(package, executable.clone());
+        assert!(prepared_package_valid(&pending, &downloads, "0.4.0", &executable).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn installed_updates_select_the_installer_and_pass_update_relaunch_flags() {
+        let root = temp_dir("installed-kind");
+        let executable = root.join("taskbar-lyrics-rs.exe");
+        assert!(!installed_executable(&executable));
+        fs::write(root.join("Uninstall.exe"), b"uninstaller").unwrap();
+        assert!(installed_executable(&executable));
+        let command = installer_command(Path::new("setup.exe"), &root.join("folder with spaces"));
+        assert_eq!(command.get_program(), "setup.exe");
+        let args: Vec<_> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        assert_eq!(&args[..3], ["/P", "/UPDATE", "/R"]);
+        assert!(args.last().unwrap().starts_with("/D="));
+        assert!(args.last().unwrap().ends_with("folder with spaces"));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

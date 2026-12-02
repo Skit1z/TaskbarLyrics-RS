@@ -158,7 +158,7 @@ pub struct LyricOverlay {
     placement: Option<Placement>,
     placement_revision: u64,
     placement_target_gen: u64,
-    frame_pending: bool,
+    frame_generation: u64,
     config_revision: u64,
     /// 任务栏/显示器变化代数；变化时强制重新定位。
     taskbar_gen: u64,
@@ -231,6 +231,20 @@ impl Placement {
 impl LyricOverlay {
     /// Exercise the real prewarmed GPUI/native panel without changing settings.
     pub fn smoke_panel(&mut self, cx: &mut Context<Self>) {
+        // Production creates the panel lazily on hover/click. Prepare it before
+        // recording the HWND whose reuse this diagnostic verifies.
+        self.prepare_panel(cx);
+        if let Some(handle) = self.panel {
+            let _ = handle.update(cx, |panel, window, _| {
+                let hidden = overlay::own_window(crate::PANEL_TITLE).is_some_and(|hwnd|
+                    !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd) }.as_bool());
+                let viewport = window.viewport_size();
+                let laid_out = (f32::from(viewport.width) - crate::PANEL_W_PX as f32).abs() <= 1.0
+                    && (f32::from(viewport.height) - crate::PANEL_H_PX as f32).abs() <= 1.0;
+                eprintln!("[smoke] prewarm_hidden={hidden} viewport={viewport:?}");
+                if !hidden || !laid_out || panel.native_visible { std::process::exit(1); }
+            });
+        }
         cx.spawn(async move |this, cx| {
             // Give the real media path a chance to supply album art; the earlier
             // smoke test ended before its first upload and never checked fade completion.
@@ -353,7 +367,7 @@ impl LyricOverlay {
             placement: None,
             placement_revision: 0,
             placement_target_gen: 0,
-            frame_pending: false,
+            frame_generation: 0,
             config_revision: config::revision(),
             taskbar_gen: overlay::taskbar_generation(),
             cover_hovered: false,
@@ -391,6 +405,7 @@ impl LyricOverlay {
                 ..Default::default()
             }),
             focus: false,
+            show: false,
             kind: WindowKind::PopUp,
             is_movable: false,
             is_resizable: false,
@@ -398,7 +413,13 @@ impl LyricOverlay {
             ..Default::default()
         };
         let handle = cx.open_window(options, |_window, cx| cx.new(|_| state)).ok()?;
-        let _ = handle.update(cx, |overlay, window, cx| overlay.start(window, cx));
+        let _ = handle.update(cx, |overlay, window, cx| {
+            overlay.start(window, cx);
+            // Native placement sends synchronous resize callbacks while this
+            // window is borrowed, so explicitly refresh GPUI's cached viewport.
+            window.bounds_changed(cx);
+            overlay.notify_visible(cx);
+        });
         Some(handle)
     }
 
@@ -645,16 +666,30 @@ impl LyricOverlay {
     }
 
     fn schedule_frame(&mut self, delay: Duration, cx: &mut Context<Self>) {
-        if self.frame_pending { return; }
-        self.frame_pending = true;
+        let generation = self.frame_generation;
         cx.spawn(async move |entity, cx| {
             cx.background_executor().timer(delay).await;
-            let _ = entity.update(cx, |view, cx| { view.frame_pending = false; view.notify_visible(cx); });
+            loop {
+                let retry = entity.update(cx, |view, cx| {
+                    if view.frame_generation != generation || !view.overlay_shown { return false; }
+                    view.notify_visible(cx);
+                    true
+                });
+                if !matches!(retry, Ok(true)) { break; }
+                // Retry an unserved frame; a successful render cancels this
+                // generation and schedules its next actual lyric deadline.
+                cx.background_executor().timer(delay.min(Duration::from_millis(100))).await;
+            }
         }).detach();
     }
 
     fn notify_visible(&self, cx: &mut Context<Self>) {
-        if self.overlay_shown { cx.notify(); }
+        if self.overlay_shown {
+            cx.notify();
+            // Games can stall the shared VSync wakeup even while this taskbar
+            // child remains visible. Deliver demand-driven frames independently.
+            overlay::request_overlay_frame();
+        }
     }
 
     fn sync_visibility(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -676,7 +711,7 @@ impl LyricOverlay {
                 self.device_scale = window.scale_factor();
                 let _ = self.position_overlay_native();
                 overlay::set_visible(crate::OVERLAY_TITLE, true);
-                cx.notify(); // Restart frame demand after restoring the taskbar.
+                self.notify_visible(cx); // Restart frame demand after restoring the taskbar.
             } else {
                 crate::spectrum::set_display_demand(false);
                 overlay::set_visible(crate::OVERLAY_TITLE, false);
@@ -1263,11 +1298,10 @@ impl LyricOverlay {
             self.panel = Some(handle);
 
             overlay::apply_window_rect(crate::PANEL_TITLE, x, y, w, h);
-            let _ = handle.update(cx, |panel, window, cx| panel.prepare_material(window.scale_factor(), cx));
-            // 预热窗口尚未请求打开时必须立即隐藏，避免首帧未绘制前在任务栏上方残留透明空框。
-            if !self.panel_open {
-                overlay::set_visible(crate::PANEL_TITLE, false);
-            }
+            let _ = handle.update(cx, |panel, window, cx| {
+                window.bounds_changed(cx);
+                panel.prepare_material(window.scale_factor(), cx);
+            });
         }
     }
 
@@ -1295,7 +1329,10 @@ impl LyricOverlay {
             self.panel_opened_at = None;
         }
         if let Some(handle) = self.panel {
-            match handle.update(cx, |panel, _, cx| panel.set_open(wanted, cx)) {
+            match handle.update(cx, |panel, window, cx| {
+                window.bounds_changed(cx);
+                panel.set_open(wanted, cx);
+            }) {
                 Ok(()) => self.panel_open = wanted,
                 Err(_) => { self.panel = None; self.panel_open = false; self.panel_opened_at = None; }
             }
@@ -1381,6 +1418,7 @@ impl LyricOverlay {
 impl Render for LyricOverlay {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::performance::record_frame();
+        self.frame_generation = self.frame_generation.wrapping_add(1);
         self.release_retired_covers(window);
         self.device_scale = window.scale_factor();
         let floating = FLOATING_MODE.load(Ordering::SeqCst);
