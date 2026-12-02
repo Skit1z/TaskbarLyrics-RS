@@ -7,6 +7,10 @@
   #error PayloadDir must be supplied by publish-release.ps1
 #endif
 
+#ifndef OutputSuffix
+  #define OutputSuffix ""
+#endif
+
 #define MyAppName "TaskbarLyrics RS"
 #define MyExe "taskbar-lyrics-rs.exe"
 
@@ -31,8 +35,8 @@ CloseApplications=yes
 CloseApplicationsFilter=*.exe
 UninstallDisplayIcon={app}\{#MyExe}
 VersionInfoVersion={#AppVersion}
-OutputBaseFilename=taskbar-lyrics-rs-{#AppVersion}-Setup
-Compression=lzma2/fast
+OutputBaseFilename=taskbar-lyrics-rs-{#AppVersion}{#OutputSuffix}-Setup
+Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
 
@@ -49,9 +53,10 @@ zhcn.CloseTaskbarLyricsRS=无法自动关闭正在运行的 TaskbarLyrics RS，�
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
-; 发布包顶层即 release exe + assets 字体资产
+; 发布包顶层即 release exe + assets（演示动画 + 可选字体资产）
 Source: "{#PayloadDir}\{#MyExe}"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#PayloadDir}\assets\fonts\*"; DestDir: "{app}\assets\fonts"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#PayloadDir}\assets\demos\*"; DestDir: "{app}\assets\demos"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
+Source: "{#PayloadDir}\assets\fonts\*"; DestDir: "{app}\assets\fonts"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
 Source: "{#PayloadDir}\README.md"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 
 [Icons]

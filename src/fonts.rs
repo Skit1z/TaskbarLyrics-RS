@@ -175,13 +175,36 @@ pub fn font_weight() -> FontWeight {
 
 static REGISTERED_FACES: AtomicU8 = AtomicU8::new(0);
 
+/// Locate an external asset under `<exe_dir>/assets/<rel>`, falling back to
+/// `<cwd>/assets/<rel>` and `CARGO_MANIFEST_DIR/assets/<rel>` (for `cargo run`/`test`).
+pub fn find_asset(rel: &str) -> Option<std::path::PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let p = dir.join("assets").join(rel);
+            if p.is_file() { return Some(p); }
+        }
+    }
+    let cwd = std::path::Path::new("assets").join(rel);
+    if cwd.is_file() { return Some(cwd); }
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets").join(rel);
+    if manifest.is_file() { return Some(manifest); }
+    None
+}
+
 pub fn ensure_weight(cx: &gpui_kit::App, weight: FontWeight) -> anyhow::Result<()> {
     let bold = matches!(weight, FontWeight::Bold | FontWeight::SemiBold);
     let bit = if bold { 2 } else { 1 };
     if REGISTERED_FACES.load(Ordering::Relaxed) & bit != 0 { return Ok(()); }
-    let data: &'static [u8] = if bold { include_bytes!("../assets/fonts/SourceHanSansSC-Bold.otf") }
-        else { include_bytes!("../assets/fonts/SourceHanSansSC-Regular.otf") };
-    cx.text_system().add_fonts(vec![Cow::Borrowed(data)])?;
+    let rel = if bold { "fonts/SourceHanSansSC-Bold.otf" } else { "fonts/SourceHanSansSC-Regular.otf" };
+    let Some(path) = find_asset(rel) else {
+        // Without-font build or missing bundled font: fall back to system UI font cleanly.
+        if family() == FAMILY {
+            let _ = set_family("Microsoft YaHei UI");
+        }
+        return Ok(());
+    };
+    let data = std::fs::read(&path)?;
+    cx.text_system().add_fonts(vec![Cow::Owned(data)])?;
     REGISTERED_FACES.fetch_or(bit, Ordering::Relaxed);
     Ok(())
 }

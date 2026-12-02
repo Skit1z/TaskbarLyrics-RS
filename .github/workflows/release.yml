@@ -122,46 +122,47 @@ jobs:
             }
           }
 
-          # 组装 Release 说明文件
-          $releaseNotes = "## TaskbarLyrics RS $tag`n`n"
+          # 组装 Release 说明文件（不再重复输出顶部标题，GitHub Release 标题已显示版本号）
+          $releaseNotes = ""
           if ($notesBody) {
             $releaseNotes += "$notesBody`n`n---`n`n"
           }
           $releaseNotes += "### 发布包说明`n`n"
-          $releaseNotes += "- **安装器版** ``taskbar-lyrics-rs-$version-Setup.exe``：Inno Setup 每用户安装，默认目录 ``%LOCALAPPDATA%\Programs\TaskbarLyrics RS``。`n"
-          $releaseNotes += "- **便携版** ``taskbar-lyrics-rs-$version-Portable.exe``：单个 EXE，字体与图标已内嵌，无需安装。`n"
-          $releaseNotes += "- **ZIP 版** ``taskbar-lyrics-rs-$version.zip``：供应用内更新器使用，附带 ``.sha256`` 和 ``manifest.json``。`n"
+          $releaseNotes += "- **安装器版（含字体）** ``taskbar-lyrics-rs-$version-Setup.exe``：现代单页安装器，包含外置思源黑体与演示动画。`n"
+          $releaseNotes += "- **安装器版（精简无字体）** ``taskbar-lyrics-rs-$version-without-font-Setup.exe``：不含 33 MB 思源黑体，默认使用系统字体，体积最小。`n"
+          $releaseNotes += "- **便携版** ``taskbar-lyrics-rs-$version-Portable.exe``：单个轻量 EXE，无需安装，默认使用系统字体。`n"
+          $releaseNotes += "- **ZIP 版** ``taskbar-lyrics-rs-$version.zip`` / ``taskbar-lyrics-rs-$version-without-font.zip``：解压即用，附带 ``.sha256`` 校验文件。`n"
           [System.IO.File]::WriteAllText((Join-Path (Get-Location) "release-notes.md"), $releaseNotes, [System.Text.UTF8Encoding]::new($false))
 
           "version=$version" >> $env:GITHUB_ENV
           "tag=$tag" >> $env:GITHUB_ENV
           Write-Host "准备发布版本：$current -> $version（bump=$bump，构建成功后才推送回 main）"
 
-      - name: Locate or install Inno Setup
+      - name: Locate or install NSIS
         shell: pwsh
         run: |
           $candidates = @(
-            'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
-            'C:\Program Files\Inno Setup 6\ISCC.exe'
+            'C:\Program Files (x86)\NSIS\makensis.exe',
+            'C:\Program Files\NSIS\makensis.exe'
           )
-          $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
-          if (-not $iscc) {
-            $cmd = Get-Command ISCC.exe -ErrorAction SilentlyContinue
-            if ($cmd) { $iscc = $cmd.Source }
+          $makensis = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $makensis) {
+            $cmd = Get-Command makensis.exe -ErrorAction SilentlyContinue
+            if ($cmd) { $makensis = $cmd.Source }
           }
-          if (-not $iscc) {
-            choco install innosetup -y --no-progress
-            $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $makensis) {
+            choco install nsis -y --no-progress
+            $makensis = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
           }
-          if (-not $iscc) { throw '未找到 ISCC.exe，安装器构建失败。' }
-          "ISCC=$iscc" >> $env:GITHUB_ENV
-          Write-Host "ISCC: $iscc"
+          if (-not $makensis) { throw '未找到 makensis.exe，安装器构建失败。' }
+          "MAKENSIS=$makensis" >> $env:GITHUB_ENV
+          Write-Host "MAKENSIS: $makensis"
 
       - name: Build ZIP / portable / installer
         shell: pwsh
         run: |
           & pwsh -ExecutionPolicy Bypass -File ./scripts/publish-release.ps1 `
-            -Version $env:version -Force -InnoSetupCompiler $env:ISCC
+            -Version $env:version -Force -NsisCompiler $env:MAKENSIS
           if ($LASTEXITCODE -ne 0) { throw "publish-release.ps1 失败：$LASTEXITCODE" }
           Get-ChildItem ./publish | Select-Object Name,Length
 
@@ -189,7 +190,6 @@ jobs:
           files: |
             publish/*.zip
             publish/*.sha256
-            publish/manifest.json
             publish/*-Portable.exe
             publish/*-Setup.exe
           fail_on_unmatched_files: true

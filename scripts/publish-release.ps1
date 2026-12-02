@@ -3,17 +3,18 @@ param(
     [string]$Version,
     [switch]$Force,
     [switch]$Installer,
-    [string]$InnoSetupCompiler
+    [string]$NsisCompiler
 )
 
-# 发布 taskbar-lyrics-rs：构建 release → 汇总字体资产 → 打包 zip →
-# 生成 manifest.json 与 .sha256 伴随文件 → （可选）构建 Inno Setup 安装器。
+# 发布 taskbar-lyrics-rs：构建 release → 汇总资产 → 打包完整版与 without-font 版 zip →
+# 生成 .sha256 伴随文件 → （可选）构建 Argus 风格 NSIS 安装器。
 $ErrorActionPreference = "Stop"
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $cargoToml = Join-Path $repoRoot "Cargo.toml"
 $publishRoot = Join-Path $repoRoot "publish"
-$installerScript = Join-Path $repoRoot "installer\taskbar-lyrics-rs.iss"
+$installerScript = Join-Path $repoRoot "installer\taskbar-lyrics-rs.nsi"
+$installerIcon = Join-Path $repoRoot "assets\player-icons\app-icon.ico"
 
 if ([string]::IsNullOrWhiteSpace($Version)) {
     $Version = Read-Host "Release version (for example 1.2.0)"
@@ -24,49 +25,58 @@ if ($Version -notmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$') {
 }
 
 $packageName = "taskbar-lyrics-rs-$Version"
+$withoutFontPackageName = "$packageName-without-font"
 $archiveName = "$packageName.zip"
+$withoutFontArchiveName = "$withoutFontPackageName.zip"
 $portableName = "$packageName-Portable.exe"
 $installerName = "$packageName-Setup.exe"
+$withoutFontInstallerName = "$withoutFontPackageName-Setup.exe"
 $outputDirectory = Join-Path $publishRoot $packageName
 $archivePath = Join-Path $publishRoot $archiveName
+$withoutFontArchivePath = Join-Path $publishRoot $withoutFontArchiveName
 $portablePath = Join-Path $publishRoot $portableName
 $sidecarPath = "$archivePath.sha256"
 $manifestPath = Join-Path $publishRoot "manifest.json"
 $installerPath = Join-Path $publishRoot $installerName
-$buildInstaller = $Installer.IsPresent -or -not [string]::IsNullOrWhiteSpace($InnoSetupCompiler)
+$withoutFontInstallerPath = Join-Path $publishRoot $withoutFontInstallerName
+$buildInstaller = $Installer.IsPresent -or -not [string]::IsNullOrWhiteSpace($NsisCompiler)
 
-# 三种发布形态：ZIP 更新包（含清单）、单文件便携版 EXE、可选安装器。
-$releaseTargets = @($outputDirectory, $archivePath, $portablePath, $sidecarPath, $manifestPath)
-if ($buildInstaller) { $releaseTargets += $installerPath }
+# 发布形态：完整版（含思源黑体）、精简版（without-font，不含内置字体）、单文件便携版 EXE。
+$releaseTargets = @($outputDirectory, $archivePath, $withoutFontArchivePath, $portablePath, $sidecarPath, $manifestPath)
+if ($buildInstaller) { $releaseTargets += @($installerPath, $withoutFontInstallerPath) }
 if (-not $Force -and ($releaseTargets | Where-Object { Test-Path -LiteralPath $_ })) {
     throw "Release artifacts for version $Version already exist. Use -Force to replace them."
 }
 
 if ($buildInstaller) {
-    if ([string]::IsNullOrWhiteSpace($InnoSetupCompiler)) {
-        $InnoSetupCompiler = (Get-Command ISCC.exe -CommandType Application -ErrorAction SilentlyContinue |
+    if ([string]::IsNullOrWhiteSpace($NsisCompiler)) {
+        $NsisCompiler = (Get-Command makensis.exe -CommandType Application -ErrorAction SilentlyContinue |
             Select-Object -First 1).Source
-        if (-not $InnoSetupCompiler) {
-            $InnoSetupCompiler = @($env:ProgramFiles, ${env:ProgramFiles(x86)}) | Where-Object { $_ } |
-                ForEach-Object { Join-Path $_ "Inno Setup 7\ISCC.exe" } |
+        if (-not $NsisCompiler) {
+            $NsisCompiler = @(${env:ProgramFiles(x86)}, $env:ProgramFiles) | Where-Object { $_ } |
+                ForEach-Object { Join-Path $_ "NSIS\makensis.exe" } |
                 Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
         }
     }
-    if (-not $InnoSetupCompiler -or -not (Test-Path -LiteralPath $InnoSetupCompiler -PathType Leaf)) {
-        throw "Inno Setup 7 ISCC.exe is required. Install it or specify -InnoSetupCompiler."
+    if (-not $NsisCompiler -or -not (Test-Path -LiteralPath $NsisCompiler -PathType Leaf)) {
+        throw "NSIS makensis.exe is required. Install NSIS or specify -NsisCompiler."
     }
-    $InnoSetupCompiler = (Resolve-Path -LiteralPath $InnoSetupCompiler).ProviderPath
+    $NsisCompiler = (Resolve-Path -LiteralPath $NsisCompiler).ProviderPath
 }
 
 $stagingRoot = Join-Path ([IO.Path]::GetTempPath()) ("taskbar-lyrics-rs-release-" + [Guid]::NewGuid().ToString("N"))
 $stagingPackage = Join-Path $stagingRoot $packageName
+$stagingWithoutFontPackage = Join-Path $stagingRoot $withoutFontPackageName
 $stagingArchive = Join-Path $stagingRoot $archiveName
+$stagingWithoutFontArchive = Join-Path $stagingRoot $withoutFontArchiveName
 $stagingPortable = Join-Path $stagingRoot $portableName
 $stagingSidecar = "$stagingArchive.sha256"
 $stagingManifest = Join-Path $stagingRoot "manifest.json"
 $stagingInstaller = Join-Path $stagingRoot $installerName
+$stagingWithoutFontInstaller = Join-Path $stagingRoot $withoutFontInstallerName
 
 New-Item -ItemType Directory -Path $stagingPackage -Force | Out-Null
+New-Item -ItemType Directory -Path $stagingWithoutFontPackage -Force | Out-Null
 
 try {
     Write-Host "Building taskbar-lyrics-rs $Version (release)..." -ForegroundColor Cyan
@@ -79,9 +89,15 @@ try {
         throw "Missing release executable: $builtExecutable"
     }
     Copy-Item -LiteralPath $builtExecutable -Destination (Join-Path $stagingPackage "taskbar-lyrics-rs.exe")
-    # 便携版：单个 EXE 即可运行，字体与图标已内嵌，无需任何附带目录。
+    Copy-Item -LiteralPath $builtExecutable -Destination (Join-Path $stagingWithoutFontPackage "taskbar-lyrics-rs.exe")
+    # 便携版：单个 EXE 即可运行（缺省外置字体时自动回退系统字体）。
     Copy-Item -LiteralPath $builtExecutable -Destination $stagingPortable
 
+    $demosSource = Join-Path $repoRoot "assets\demos"
+    if (Test-Path -LiteralPath $demosSource -PathType Container) {
+        Copy-Item -LiteralPath $demosSource -Destination (Join-Path $stagingPackage "assets\demos") -Recurse -Force
+        Copy-Item -LiteralPath $demosSource -Destination (Join-Path $stagingWithoutFontPackage "assets\demos") -Recurse -Force
+    }
     $fontsSource = Join-Path $repoRoot "assets\fonts"
     if (Test-Path -LiteralPath $fontsSource -PathType Container) {
         Copy-Item -LiteralPath $fontsSource -Destination (Join-Path $stagingPackage "assets\fonts") -Recurse -Force
@@ -93,6 +109,7 @@ try {
     $readmeSource = Join-Path $repoRoot "README.md"
     if (Test-Path -LiteralPath $readmeSource -PathType Leaf) {
         Copy-Item -LiteralPath $readmeSource -Destination (Join-Path $stagingPackage "README.md") -Force
+        Copy-Item -LiteralPath $readmeSource -Destination (Join-Path $stagingWithoutFontPackage "README.md") -Force
     }
 
     # 每个 payload 文件的 SHA-256，随 manifest 一起发布，便于安装端做整包校验。
@@ -102,8 +119,9 @@ try {
         $fileHashes[$relative] = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
     }
 
-    Write-Host "Creating ZIP archive..." -ForegroundColor Cyan
+    Write-Host "Creating ZIP archives..." -ForegroundColor Cyan
     Compress-Archive -Path $stagingPackage -DestinationPath $stagingArchive -CompressionLevel Optimal
+    Compress-Archive -Path $stagingWithoutFontPackage -DestinationPath $stagingWithoutFontArchive -CompressionLevel Optimal
     $archiveHash = (Get-FileHash -LiteralPath $stagingArchive -Algorithm SHA256).Hash.ToLowerInvariant()
     Set-Content -LiteralPath $stagingSidecar -Value "sha256:$archiveHash  $archiveName" -Encoding UTF8
 
@@ -139,10 +157,14 @@ try {
     $manifest | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $stagingManifest -Encoding UTF8
 
     if ($buildInstaller) {
-        Write-Host "Building the Windows installer..." -ForegroundColor Cyan
-        & $InnoSetupCompiler "/DAppVersion=$Version" "/DPayloadDir=$stagingPackage" "/O$stagingRoot" $installerScript
+        Write-Host "Building the Windows NSIS installers..." -ForegroundColor Cyan
+        & $NsisCompiler "/DAppVersion=$Version" "/DPayloadDir=$stagingPackage" "/DIconPath=$installerIcon" "/DOutFile=$stagingInstaller" $installerScript
         if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $stagingInstaller -PathType Leaf)) {
             throw "Installer build failed: $LASTEXITCODE. Expected $stagingInstaller."
+        }
+        & $NsisCompiler "/DAppVersion=$Version" "/DPayloadDir=$stagingWithoutFontPackage" "/DIconPath=$installerIcon" "/DOutFile=$stagingWithoutFontInstaller" $installerScript
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $stagingWithoutFontInstaller -PathType Leaf)) {
+            throw "Without-font installer build failed: $LASTEXITCODE. Expected $stagingWithoutFontInstaller."
         }
     }
 
@@ -154,21 +176,27 @@ try {
                 throw "Unsafe release replacement path: $resolvedTarget"
             }
         }
-        foreach ($target in @($outputDirectory, $archivePath, $portablePath, $sidecarPath, $manifestPath)) {
+        foreach ($target in @($outputDirectory, $archivePath, $withoutFontArchivePath, $portablePath, $sidecarPath, $manifestPath)) {
             if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
         }
-        if ($buildInstaller -and (Test-Path -LiteralPath $installerPath)) {
-            Remove-Item -LiteralPath $installerPath -Force
+        if ($buildInstaller) {
+            foreach ($target in @($installerPath, $withoutFontInstallerPath)) {
+                if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Force }
+            }
         }
     }
 
     New-Item -ItemType Directory -Path $publishRoot -Force | Out-Null
     Move-Item -LiteralPath $stagingPackage -Destination $outputDirectory
     Move-Item -LiteralPath $stagingArchive -Destination $archivePath
+    Move-Item -LiteralPath $stagingWithoutFontArchive -Destination $withoutFontArchivePath
     Move-Item -LiteralPath $stagingPortable -Destination $portablePath
     Move-Item -LiteralPath $stagingSidecar -Destination $sidecarPath
     Move-Item -LiteralPath $stagingManifest -Destination $manifestPath
-    if ($buildInstaller) { Move-Item -LiteralPath $stagingInstaller -Destination $installerPath }
+    if ($buildInstaller) {
+        Move-Item -LiteralPath $stagingInstaller -Destination $installerPath
+        Move-Item -LiteralPath $stagingWithoutFontInstaller -Destination $withoutFontInstallerPath
+    }
 
     # 发布版本号与源码版本保持一致（只改 [package] 下的第一个 version 字段）。
     $lines = [IO.File]::ReadAllLines($cargoToml)
