@@ -52,6 +52,10 @@ const FONT: &str = crate::fonts::FAMILY;
 const POLL_MS: u64 = 300;
 const REPOSITION_EVERY_TICKS: u32 = 8;
 
+fn retain_during_media_gap(gap: &mut Option<Instant>, now: Instant) -> bool {
+    now.saturating_duration_since(*gap.get_or_insert(now)) < Duration::from_secs(5)
+}
+
 /// 解析设置页的 ARGB/RGB 十六进制颜色；返回 0xRRGGBB 供 Colors 使用。
 fn parse_hex_color(s: &str) -> Option<u32> {
     let s = s.trim().trim_start_matches('#');
@@ -99,6 +103,7 @@ struct FetchRequest {
     title: String,
     artist: String,
     song_id: Option<u64>,
+    source: String,
 }
 
 #[allow(clippy::enum_variant_names)]
@@ -132,6 +137,7 @@ pub struct LyricOverlay {
     retired_covers: Vec<Arc<gpui::RenderImage>>,
     cover_changed: Option<Instant>,
     lyrics_key: String,
+    lyric_source: String,
     cover_key: String,
     cover_spec: Option<CoverSpec>,
     fetching: bool,
@@ -324,6 +330,7 @@ impl LyricOverlay {
         Self {
             track: None,
             lyrics: None,
+            lyric_source: String::new(),
             cover: None,
             previous_cover: None,
             retired_covers: Vec::new(),
@@ -411,6 +418,7 @@ impl LyricOverlay {
         let mut next = Self::new();
         next.track = self.track.clone();
         next.lyrics = self.lyrics.clone();
+        next.lyric_source = self.lyric_source.clone();
         next.pure_music = self.pure_music;
         next.lyrics_key = self.lyrics_key.clone();
         next.track_offset_ms = self.track_offset_ms;
@@ -551,18 +559,18 @@ impl LyricOverlay {
                         if let Some(track) = state.track.clone() {
                             state.lyrics = None;
                             state.fetching = true;
-                            state.lyrics_key = track.key();
+                            state.lyrics_key = format!("{}|{}|{}", track.key(), track.source, config::revision());
                             cx.notify();
-                            Some((track.key(), track.title, track.artist, track.song_id))
+                            Some((state.lyrics_key.clone(), track.title, track.artist, track.song_id, track.source))
                         } else {
                             None
                         }
                     });
-                    if let Ok(Some((key, title, artist, song_id))) = target {
+                    if let Ok(Some((key, title, artist, song_id, source))) = target {
                         let lyrics = cx
                             .background_executor()
                             .spawn(async move {
-                                netease::fetch_lyrics_blocking(&title, &artist, song_id)
+                                netease::fetch_lyrics_for_source(&title, &artist, song_id, &source)
                             })
                             .await;
                         let _ = this.update(cx, |state, cx| state.set_lyrics(&key, lyrics, cx));
@@ -580,7 +588,7 @@ impl LyricOverlay {
                         let lyrics = cx
                             .background_executor()
                             .spawn(async move {
-                                netease::fetch_lyrics_blocking(&req.title, &req.artist, req.song_id)
+                                netease::fetch_lyrics_for_source(&req.title, &req.artist, req.song_id, &req.source)
                             })
                             .await;
                         let _ = this.update(cx, |state, cx| {
@@ -596,7 +604,7 @@ impl LyricOverlay {
                             bytes.and_then(|bytes| decode_cover(&bytes, spec))
                         }).await;
                         let _ = this.update(cx, |state, cx| {
-                            if state.lyrics_key != key || state.cover_spec != Some(spec) { return; }
+                            if state.track.as_ref().map(|t| t.key()).as_deref() != Some(key.as_str()) || state.cover_spec != Some(spec) { return; }
                             state.cover_changed = state.previous_cover.as_ref().map(|_| Instant::now());
                             if let Some(old) = state.cover.take() { state.retired_covers.push(old); }
                             state.cover = img.clone();
@@ -618,7 +626,7 @@ impl LyricOverlay {
                             bytes.and_then(|bytes| decode_cover(&bytes, spec))
                         }).await;
                         let _ = this.update(cx, |state, cx| {
-                            if state.lyrics_key != key || state.cover_spec != Some(spec) { return; }
+                            if state.track.as_ref().map(|t| t.key()).as_deref() != Some(key.as_str()) || state.cover_spec != Some(spec) { return; }
                             state.cover_changed = state.previous_cover.as_ref().map(|_| Instant::now());
                             if let Some(old) = state.cover.take() { state.retired_covers.push(old); }
                             state.cover = img.clone();
@@ -758,6 +766,10 @@ impl LyricOverlay {
                 settings::toggle_window(cx);
             }
             tray::CMD_EXIT => {
+                if let Err(error) = config::flush() {
+                    tray::notify_info("设置尚未保存，未退出", &format!("请检查配置目录权限后重试：{error}"));
+                    return;
+                }
                 tray::shutdown();
                 std::process::exit(0);
             }
@@ -774,32 +786,25 @@ impl LyricOverlay {
             }
             code if (10..=14).contains(&code) => {
                 let delta: i64 = match code {
-                    10 => -500,
-                    11 => -100,
-                    12 => 100,
-                    13 => 500,
+                    10 => 500,
+                    11 => 100,
+                    12 => -100,
+                    13 => -500,
                     _ => 0,
                 };
-                let now = if delta == 0 {
-                    0
-                } else {
-                    (TRACK_OFFSET_MS.load(Ordering::SeqCst) + delta).clamp(-5000, 5000)
-                };
-                TRACK_OFFSET_MS.store(now, Ordering::SeqCst);
-                config::with(true, |c| c.offset_ms = now);
-                self.track_offset_ms = now;
-                // 偏移按钮的语义对齐原版：落到当前曲目，而不是只改全局值。
-                if delta != 0 {
-                    if let Some(track) = &self.track {
+                if let Some(track) = &self.track {
+                        let source = self.lyric_source.clone();
+                        let offset = config::track_offset_for_lyrics(&track.title, &track.artist, &track.source, &source);
+                        let now = if delta == 0 { 0 } else { (offset + delta).clamp(-5000, 5000) };
+                        self.track_offset_ms = config::player_offset_for(&track.source) + now;
                         config::set_track_offset(
                             &track.title,
                             &track.artist,
                             &track.source,
-                            if self.lyrics.is_some() { "Netease" } else { "None" },
+                            &source,
                             track.duration_ms.unwrap_or(0) as f64 / 1000.0,
                             now,
                         );
-                    }
                 }
             }
             code if (20..=23).contains(&code) => {
@@ -837,7 +842,9 @@ impl LyricOverlay {
 
         // 托盘通知队列：本版本无原生气泡 API，写入日志供诊断。
         while let Some(notification) = tray::take_notification() {
-            crate::log_info!("tray notify: {} - {}", notification.title, notification.message);
+            if !tray::show_balloon(&notification.title, &notification.message) {
+                crate::log_warn!("notification unavailable: {} - {}", notification.title, notification.message);
+            }
         }
 
         // 菜单勾选态回写 + Win11 任务栏子窗口 Z 序自愈
@@ -886,6 +893,10 @@ impl LyricOverlay {
         let revision = config::revision();
         if revision != self.config_revision {
             self.config_revision = revision;
+            if let Some(track) = &self.track {
+                let source = self.lyric_source.clone();
+                self.track_offset_ms = config::effective_offset_for_lyrics(&track.title, &track.artist, &track.source, &source);
+            }
             if self.lyrics.is_none() && !self.fetching && config::peek(|c| c.lyric_policy.is_some_and(|p| p.primary == 0)) {
                 REFETCH.store(true, Ordering::SeqCst);
             }
@@ -984,8 +995,13 @@ impl LyricOverlay {
         match snapshot {
             Some(track) => {
                 self.gap_since = None;
-                let key = track.key();
-                let song_changed = self.track.as_ref().map(|t| t.key()).as_ref() != Some(&key);
+                *smtc::ACTIVE_TRACK.lock().unwrap() = Some(smtc::ActiveTrack {
+                    title: track.title.clone(), artist: track.artist.clone(), source: track.source.clone(),
+                    duration_ms: track.duration_ms.unwrap_or(0),
+                    lyric_source: self.lyric_source.clone(),
+                });
+                let song_changed = self.track.as_ref().is_none_or(|old| old.key() != track.key() || old.source != track.source);
+                let key = format!("{}|{}|{}", track.key(), track.source, config::revision());
                 {
                     let mut shared = self.panel_state.lock().unwrap();
                     shared.title = track.title.clone();
@@ -1004,6 +1020,7 @@ impl LyricOverlay {
 
                 if song_changed {
                     self.lyrics = None;
+                    self.lyric_source.clear();
                     self.pure_music = false;
                     if let Some(old) = self.previous_cover.take() { self.retired_covers.push(old); }
                     self.previous_cover = if self.track.as_ref().is_some_and(|t| t.thumb.is_some()) {
@@ -1018,9 +1035,7 @@ impl LyricOverlay {
                     self.sync_cover_demand();
                     let track = self.track.as_ref().expect("just set").clone();
                     // 按曲偏移优先于全局值（原版 TrackLyricOffsetStore 语义）。
-                    self.track_offset_ms = config::track_offset_for(&config::Config::track_key(
-                        &track.title, &track.artist, &track.source,
-                    )).unwrap_or_else(|| TRACK_OFFSET_MS.load(Ordering::SeqCst));
+                    self.track_offset_ms = config::effective_offset_for_lyrics(&track.title, &track.artist, &track.source, "");
                     if config::peek(|c| c.lyric_policy.is_some_and(|p| p.primary != 0)) {
                         self.fetching = false;
                         self.notify_visible(cx);
@@ -1031,6 +1046,7 @@ impl LyricOverlay {
                         title: track.title,
                         artist: track.artist,
                         song_id: track.song_id,
+                        source: track.source,
                     }));
                 }
                 if let Some((thumb, key)) = self.pending_cover.take() {
@@ -1043,18 +1059,9 @@ impl LyricOverlay {
             None => {
                 // 切歌间隙宽限：SMTC 瞬间无会话/无标题时保留最后内容 5 秒，
                 // 避免"点击任务栏时歌词闪没"的观感
-                match self.gap_since {
-                    None => {
-                        self.gap_since = Some(std::time::Instant::now());
-                    }
-                    Some(t0) => {
-                        if t0.elapsed() < Duration::from_secs(5) {
-                            self.notify_visible(cx);
-                            return None;
-                        }
-                    }
-                }
+                if retain_during_media_gap(&mut self.gap_since, Instant::now()) {return None;}
                 self.track = None;
+                *smtc::ACTIVE_TRACK.lock().unwrap() = None;
                 self.lyrics = None;
                 if let Some(old) = self.cover.take() { self.retired_covers.push(old); }
                 if let Some(old) = self.previous_cover.take() { self.retired_covers.push(old); }
@@ -1085,7 +1092,7 @@ impl LyricOverlay {
     }
 
     fn set_lyrics(&mut self, key: &str, lyrics: Option<Arc<Lyrics>>, cx: &mut Context<Self>) {
-        if self.lyrics_key != key || !self.fetching {
+        if self.lyrics_key != key || !self.fetching || REFETCH.load(Ordering::SeqCst) {
             return;
         }
         // 搜索中状态最短展示 320ms，避免网络极快时“正在检索歌词…”一闪而过
@@ -1112,6 +1119,12 @@ impl LyricOverlay {
             .map(|l| l.is_pure_music())
             .unwrap_or(false);
         self.lyrics = lyrics;
+        self.lyric_source = self.lyrics.as_ref().map(netease::source_for).unwrap_or_default();
+        if let Some(track) = &self.track {
+            let source = self.lyric_source.clone();
+            self.track_offset_ms = config::effective_offset_for_lyrics(&track.title, &track.artist, &track.source, &source);
+            if let Some(active) = smtc::ACTIVE_TRACK.lock().unwrap().as_mut() {active.lyric_source = source;}
+        }
         self.fetching = false;
         self.fetching_since = None;
         self.notify_visible(cx);
@@ -1139,9 +1152,15 @@ impl LyricOverlay {
 
     fn sync_cover_demand(&mut self) {
         let desired = self.desired_cover_spec();
-        if self.cover_spec == desired && (desired.is_some()
-            || (self.cover.is_none() && self.previous_cover.is_none()
-                && self.pending_cover.is_none() && self.pending_local_cover.is_none())) { return; }
+        let late_thumb_arrived = desired.is_some()
+            && self.cover.is_none()
+            && self.pending_cover.is_none()
+            && self.track.as_ref().is_some_and(|t| t.thumb.is_some());
+        if !late_thumb_arrived
+            && self.cover_spec == desired
+            && (desired.is_some()
+                || (self.cover.is_none() && self.previous_cover.is_none()
+                    && self.pending_cover.is_none() && self.pending_local_cover.is_none())) { return; }
         self.cover_spec = desired;
         self.pending_cover = None;
         self.pending_local_cover = None;
@@ -1416,6 +1435,8 @@ impl Render for LyricOverlay {
             )
         });
         let cover_px = px(cover_base * scale);
+        let content_height = f32::from(window.viewport_size().height);
+        let lyric_height = if floating_controls { (content_height - 100.0 * scale).max(36.0) } else { content_height };
         let gap_px = gap_base * scale;
         let radius_px = radius_base.min(cover_base / 2.0) * scale;
         let now = Instant::now();
@@ -1443,7 +1464,7 @@ impl Render for LyricOverlay {
             .flex_none()
             .w(cover_px)
             .h(cover_px)
-            .mt(px(6.0 * scale))
+            .mt(px(overlay::cover_vertical_offset(lyric_height, cover_base * scale)))
             .ml(px(6.0 * scale))
             .mr(px(gap_px))
             .rounded(px(radius_px))
@@ -1676,8 +1697,6 @@ impl Render for LyricOverlay {
                 ));
         }
 
-        let content_height = f32::from(window.viewport_size().height);
-        let lyric_height = if floating_controls { (content_height - 100.0 * scale).max(36.0) } else { content_height };
         let mut root = gpui::div()
             .on_mouse_up(MouseButton::Right, |_, _, _| overlay::show_taskbar_context_menu())
             .flex()
@@ -2404,6 +2423,15 @@ fn seek_position(x: f32, width: f32, duration_ms: u64) -> Option<u64> {
 #[cfg(test)]
 mod panel_tests {
     use super::*;
+    #[test]
+    fn first_missing_snapshot_and_short_interruptions_retain_content() {
+        let now = Instant::now(); let mut gap = None;
+        assert!(retain_during_media_gap(&mut gap, now));
+        assert!(retain_during_media_gap(&mut gap, now + Duration::from_millis(4999)));
+        assert!(!retain_during_media_gap(&mut gap, now + Duration::from_secs(5)));
+        gap = None;
+        assert!(retain_during_media_gap(&mut gap, now + Duration::from_secs(8)));
+    }
 
     #[test]
     fn cover_decode_bounds_upload_size_and_keeps_bgra_channels() {

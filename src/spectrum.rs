@@ -654,7 +654,7 @@ fn slider_row(label: &str, slider: &Entity<SliderState>, value_text: String) -> 
                 .w(px(88.0))
                 .flex_none()
                 .text_size(px(12.0))
-                .child(label.to_string()),
+                .child(crate::i18n::text(label)),
         )
         .child(gpui::div().flex_1().min_w(px(96.0)).child(gpui_kit::component::slider::Slider::new(slider).w_full()))
         .child(
@@ -670,7 +670,8 @@ fn slider_row(label: &str, slider: &Entity<SliderState>, value_text: String) -> 
 
 impl Render for SpectrumDebug {
     fn render(&mut self, _window: &mut gpui::Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        crate::icons::apply_native_icon("频谱调试");
+        _window.set_window_title(&crate::i18n::text("频谱调试"));
+        crate::icons::apply_native_icon(&crate::i18n::text("频谱调试"));
         use crate::config;
         let cfg = config::peek(|c| c.clone());
         let tuned = config::spectrum_params();
@@ -692,11 +693,11 @@ impl Render for SpectrumDebug {
             gpui::div()
                 .text_size(px(14.0))
                 .text_color(rgb(0x34D399))
-                .child(format!(
+                .child(crate::i18n::text(format!(
                     "频谱调试 · {} 条 / {} Hz - {} Hz / {:.0}ms",
                     tuned.bar_count, tuned.min_frequency as u32,
                     tuned.max_frequency as u32, tuned.update_interval_ms
-                )),
+                ))),
         );
         col = col.child(
             gpui::div()
@@ -776,13 +777,13 @@ impl Render for SpectrumDebug {
                     .child(
                         gpui::div()
                             .w(px(90.0))
-                            .child(format!("平滑 {:.3}", v)),
+                            .child(crate::i18n::text(format!("平滑 {:.3}", v))),
                     )
                     .child(
                         gpui::div()
                             .w(px(90.0))
                             .text_color(rgb(0x94A3B8))
-                            .child(format!("原始 {:.3}", r)),
+                            .child(crate::i18n::text(format!("原始 {:.3}", r))),
                     ),
             );
         }

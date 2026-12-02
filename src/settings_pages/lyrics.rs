@@ -2,13 +2,14 @@
 //! 深色卡片 + 分段单选 + 开关 + 预览缩略；所有开关即时写回 config 并推进原子量。
 //! 主显示模式与无歌词替代规则共用 `ui::SPECTRUM_MODE` / `config.spectrum_mode`：
 
+use gpui_kit::StatefulInteractiveElement;
 use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 
 use gpui_kit as gpui;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    px, rgb, rgba, Context, IntoElement, InteractiveElement, MouseButton, ParentElement, Styled,
+    px, rgb, rgba, Context, IntoElement, InteractiveElement, ParentElement, Styled,
 };
 
 use crate::settings::{card_title, colors, SettingsWindow};
@@ -41,6 +42,7 @@ struct FallbackRule {
 }
 
 #[derive(Clone, Copy)]
+#[derive(Debug)]
 enum Slot {
     Searching,
     Instrumental,
@@ -276,8 +278,7 @@ fn mode_card(
         })
         .when(selected, |card| card.bg(rgba(colors().selected_bg)))
         .hover(|card| card.bg(rgba(colors().sidebar_item_hover)))
-        .on_mouse_down(
-            MouseButton::Left,
+        .id(gpui_kit::SharedString::new(format!("lyrics-mode-{title}"))).tab_index(0).focus_visible(|s| s.border_1().border_color(crate::settings::focus_color())).on_click(
             cx.listener(move |_, _, _, cx| {
                 on_click();
                 cx.notify();
@@ -308,7 +309,7 @@ fn mode_card(
                     gpui::div()
                         .text_size(px(10.5))
                         .text_color(rgb(colors().text_sub))
-                        .child(desc),
+                        .child(crate::i18n::text(desc)),
                 ),
         )
         .child(radio_dot(selected))
@@ -340,14 +341,13 @@ fn chip(
         } else {
             rgb(colors().text_sub)
         })
-        .on_mouse_down(
-            MouseButton::Left,
+        .id(gpui_kit::SharedString::new(format!("lyrics-command-342-{}", label))).tab_index(0).focus_visible(|s| s.border_1().border_color(crate::settings::focus_color())).on_click(
             cx.listener(move |_, _, _, cx| {
                 on_click();
                 cx.notify();
             }),
         )
-        .child(label)
+        .child(crate::i18n::text(label))
         .into_any_element()
 }
 
@@ -377,7 +377,7 @@ fn switch_row(
                     gpui::div()
                         .text_size(px(11.0))
                         .text_color(rgb(colors().text_sub))
-                        .child(desc),
+                        .child(crate::i18n::text(desc)),
                 ),
         )
         .child(
@@ -392,14 +392,13 @@ fn switch_row(
                 .text_size(px(10.5))
                 .text_color(rgb(0xFFFFFF))
                 .bg(if on { rgb(0x2B7BD3) } else { rgb(0xB9B9B9) })
-                .on_mouse_down(
-                    MouseButton::Left,
+                .id(gpui_kit::SharedString::new(format!("lyrics-switch-{title}"))).tab_index(0).focus_visible(|s| s.border_1().border_color(crate::settings::focus_color())).on_click(
                     cx.listener(move |_, _, _, cx| {
                         on_click();
                         cx.notify();
                     }),
                 )
-                .child(if on { "开启" } else { "关闭" }),
+                .child(crate::i18n::text(if on { "开启" } else { "关闭" })),
         )
         .into_any_element()
 }
@@ -453,19 +452,19 @@ fn preview_thumb(kind: FallbackKind, narrow: bool) -> gpui::AnyElement {
             gpui::div()
                 .text_size(px(10.0))
                 .text_color(rgb(colors().text_main))
-                .child("示例文字"),
+                .child(crate::i18n::text("示例文字")),
         ),
         FallbackKind::Metadata => thumb.child(
             gpui::div()
                 .text_size(px(9.5))
                 .text_color(rgb(colors().text_main))
-                .child("示例歌曲 - 示例歌手"),
+                .child(crate::i18n::text("示例歌曲 - 示例歌手")),
         ),
         FallbackKind::Hidden => thumb.child(
             gpui::div()
                 .text_size(px(10.0))
                 .text_color(rgb(colors().text_sub))
-                .child("未显示文字"),
+                .child(crate::i18n::text("未显示文字")),
         ),
     };
     thumb.into_any_element()
@@ -478,7 +477,7 @@ fn fallback_row(
     narrow: bool,
 ) -> gpui::AnyElement {
     let rule = *slot.get(&state);
-    let mut row = gpui::div()
+    let mut row = gpui::div().id(gpui::SharedString::new(format!("fallback-row-{slot:?}")))
         .flex()
         .flex_col()
         .gap_2()
@@ -493,7 +492,7 @@ fn fallback_row(
         .when(!narrow, |d| d.flex_row().items_center())
         .justify_between()
         .gap_2()
-        .child(gpui::div().text_size(px(12.5)).child(slot.title()))
+        .child(gpui::div().text_size(px(12.5)).child(crate::i18n::text(slot.title())))
         .child(preview_thumb(rule.kind, narrow));
 
     if matches!(slot, Slot::Searching) {
@@ -507,7 +506,7 @@ fn fallback_row(
                 .border_color(border_color())
                 .text_size(px(11.0))
                 .text_color(rgb(colors().text_sub))
-                .child("仅文字"),
+                .child(crate::i18n::text("仅文字")),
         );
     } else {
         let mut modes = gpui::div().flex().flex_row().gap_1();
@@ -558,15 +557,14 @@ fn fallback_row(
                     .rounded(px(6.0))
                     .border_1()
                     .border_color(border_color())
-                    .on_mouse_down(
-                        MouseButton::Left,
+                    .id(gpui_kit::SharedString::new(format!("lyrics-fallback-{s:?}-{kind:?}"))).tab_index(0).focus_visible(|s| s.border_1().border_color(crate::settings::focus_color())).on_click(
                         cx.listener(move |_, _, _, cx| {
                             apply_ui_state(|st| s.get_mut(st).kind = kind);
                             cx.notify();
                         }),
                     )
                     .child(radio_dot(rule.kind == kind))
-                    .child(gpui::div().text_size(px(11.5)).child(label))
+                    .child(gpui::div().text_size(px(11.5)).child(crate::i18n::text(label)))
                     .child(
                         gpui::div()
                             .text_size(px(10.5))
@@ -663,12 +661,12 @@ pub(crate) fn lyrics_page(narrow: bool, cx: &mut Context<SettingsWindow>) -> gpu
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .child(gpui::div().text_size(px(12.5)).child("没有歌词时显示"))
+                .child(gpui::div().text_size(px(12.5)).child(crate::i18n::text("没有歌词时显示")))
                 .child(
                     gpui::div()
                         .text_size(px(11.0))
                         .text_color(rgb(colors().text_sub))
-                        .child("检索中、纯音乐或未找到歌词时的替代内容"),
+                        .child(crate::i18n::text("检索中、纯音乐或未找到歌词时的替代内容")),
                 ),
         )
         .child(fallback_row(cx, Slot::Searching, state, narrow))
@@ -739,11 +737,11 @@ pub(crate) fn lyrics_page(narrow: bool, cx: &mut Context<SettingsWindow>) -> gpu
                         gpui::div()
                             .text_size(px(11.5))
                             .text_color(rgb(colors().text_sub))
-                            .child(if spectrum_on {
+                            .child(crate::i18n::text(if spectrum_on {
                                 "频谱默认关闭；启用后仅在需要显示时读取扬声器或耳机当前播放的声音。"
                             } else {
                                 "频谱已关闭，不会读取系统播放声音。"
-                            }),
+                            })),
                     )
                     .child(
                         gpui::div()
@@ -759,11 +757,11 @@ pub(crate) fn lyrics_page(narrow: bool, cx: &mut Context<SettingsWindow>) -> gpu
                             } else {
                                 rgb(colors().text_sub)
                             })
-                            .child(if spectrum_on {
+                            .child(crate::i18n::text(if spectrum_on {
                                 "已启用频谱"
                             } else {
                                 "未使用频谱"
-                            }),
+                            })),
                     ),
             );
     col = col.child(gpui::div().flex().gap_3()
@@ -894,7 +892,7 @@ pub(crate) fn matching_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElemen
                     gpui::div()
                         .text_size(px(11.5))
                         .text_color(rgb(colors().text_sub))
-                        .child("尚未查找。点击“查找歌词”查看当前歌曲的匹配结果。"),
+                        .child(crate::i18n::text("尚未查找。点击“查找歌词”查看当前歌曲的匹配结果。")),
                 ),
         );
     } else {
@@ -915,13 +913,13 @@ pub(crate) fn matching_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElemen
                     gpui::div()
                         .text_size(px(11.0))
                         .text_color(rgb(colors().text_sub))
-                        .child(format!("当前曲目：{}", current)),
+                        .child(crate::i18n::text(format!("当前曲目：{}", current))),
                 )
                 .child(
                     gpui::div()
                         .text_size(px(11.0))
                         .text_color(rgb(colors().text_sub))
-                        .child(format!("共 {} 个候选", candidates.len())),
+                        .child(crate::i18n::text(format!("共 {} 个候选", candidates.len()))),
                 ),
         );
 
@@ -959,7 +957,7 @@ pub(crate) fn matching_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElemen
                             .flex_col()
                             .gap_0p5()
                             .flex_1()
-                            .child(gpui::div().text_size(px(12.0)).child(label))
+                            .child(gpui::div().text_size(px(12.0)).child(crate::i18n::text(label)))
                             .child(
                                 gpui::div()
                                     .flex()
@@ -974,7 +972,7 @@ pub(crate) fn matching_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElemen
                                             .bg(rgba(colors().selected_bg))
                                             .text_size(px(10.0))
                                             .text_color(rgb(0x22C55E))
-                                            .child(format!("{} 分", cand.score)),
+                                            .child(crate::i18n::text(format!("{} 分", cand.score))),
                                     )
                                     .child(
                                         gpui::div()
@@ -993,7 +991,7 @@ pub(crate) fn matching_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElemen
                 gpui::div()
                     .text_size(px(10.5))
                     .text_color(rgb(colors().text_sub))
-                    .child(format!("最终结果：{}", d.source)),
+                    .child(crate::i18n::text(format!("最终结果：{}", d.source))),
             );
         }
     }
@@ -1003,7 +1001,7 @@ pub(crate) fn matching_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElemen
         gpui::div()
             .text_size(px(10.5))
             .text_color(rgb(colors().text_sub))
-            .child("本次匹配使用当前捕获的 SMTC 元数据，不会自动修改歌词缓存或设置；“使用并记住”会创建指定记录，清除歌词缓存时会一并删除。"),
+            .child(crate::i18n::text("本次匹配使用当前捕获的 SMTC 元数据，不会自动修改歌词缓存或设置；“使用并记住”会创建指定记录，清除歌词缓存时会一并删除。")),
     );
 
     // 已记住的匹配：与歌词自动匹配共用同一份 config 记录。

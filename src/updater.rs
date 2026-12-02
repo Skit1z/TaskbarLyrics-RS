@@ -68,6 +68,15 @@ fn set_ui_state(next: UpdateUiState) {
     UPDATE_UI_VERSION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
+fn publish_check_result(expected_version: u64, next: UpdateUiState) -> bool {
+    let mut state = UPDATE_UI_STATE.lock().unwrap();
+    if UPDATE_UI_VERSION.load(std::sync::atomic::Ordering::SeqCst) != expected_version
+        || matches!(*state, UpdateUiState::Checking | UpdateUiState::Downloading {..} | UpdateUiState::Installing {..} | UpdateUiState::Restarting {..}) { return false; }
+    *state = next;
+    UPDATE_UI_VERSION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    true
+}
+
 /// 界面状态变更代次：设置「关于」页用于按变化刷新进度，空闲时零重绘。
 pub fn ui_state_version() -> u64 {
     UPDATE_UI_VERSION.load(std::sync::atomic::Ordering::SeqCst)
@@ -135,7 +144,8 @@ pub fn trigger_update_async() {
         info
     };
 
-    std::thread::Builder::new()
+    let failed_info = info.clone();
+    if let Err(error) = std::thread::Builder::new()
         .name("update-installer".into())
         .spawn(move || {
             if let Err(err) = run_one_click_update(&info) {
@@ -145,8 +155,9 @@ pub fn trigger_update_async() {
                     available: Some(info),
                 });
             }
-        })
-        .ok();
+        }) {
+        set_ui_state(UpdateUiState::Error {message: format!("无法启动更新任务：{error}"), available: Some(failed_info)});
+    }
 }
 
 fn is_portable_executable(path: &Path) -> bool {
@@ -256,14 +267,16 @@ fn replace_running_portable(current_exe: &Path, downloaded: &Path) -> Result<Pat
 }
 
 fn launch_and_exit(executable: &Path, tag: &str) -> Result<()> {
+    crate::config::flush().context("save settings before restart")?;
     set_ui_state(UpdateUiState::Restarting {
         tag: tag.to_string(),
     });
     // 必须先释放单实例锁文件句柄，确保新拉起的进程能立即成为主实例而不退出。
     crate::single_instance::release();
-    std::process::Command::new(executable)
-        .spawn()
-        .with_context(|| format!("launch updated executable {}", executable.display()))?;
+    if let Err(error) = std::process::Command::new(executable).spawn() {
+        crate::single_instance::restore_lock().context("restore single instance after launch failure")?;
+        return Err(error).with_context(|| format!("launch updated executable {}", executable.display()));
+    }
     std::thread::sleep(Duration::from_millis(150));
     std::process::exit(0);
 }
@@ -286,19 +299,12 @@ pub fn start_auto_check_scheduler(initial_delay_secs: u64, interval_secs: u64) {
             let mut last_notified_tag = String::new();
             std::thread::sleep(Duration::from_secs(initial_delay_secs));
             loop {
+                let expected_version = ui_state_version();
                 match check_latest() {
                     Ok(Some(info)) if info.has_update => {
                         let tag = info.tag.clone();
-                        let busy = matches!(
-                            *UPDATE_UI_STATE.lock().unwrap(),
-                            UpdateUiState::Downloading { .. }
-                                | UpdateUiState::Installing { .. }
-                                | UpdateUiState::Restarting { .. }
-                        );
-                        if !busy {
-                            set_ui_state(UpdateUiState::Available(info));
-                        }
-                        if last_notified_tag != tag {
+                        let published = publish_check_result(expected_version, UpdateUiState::Available(info));
+                        if published && last_notified_tag != tag {
                             last_notified_tag = tag.clone();
                             crate::tray::notify_info(
                                 "发现新版本",
@@ -307,10 +313,10 @@ pub fn start_auto_check_scheduler(initial_delay_secs: u64, interval_secs: u64) {
                         }
                     }
                     Ok(Some(info)) => {
-                        set_ui_state(UpdateUiState::UpToDate(info.current_version));
+                        publish_check_result(expected_version, UpdateUiState::UpToDate(info.current_version));
                     }
                     Ok(None) => {
-                        set_ui_state(UpdateUiState::UpToDate(current_version()));
+                        publish_check_result(expected_version, UpdateUiState::UpToDate(current_version()));
                     }
                     Err(err) => {
                         crate::log_warn!("auto update check failed: {err}");
@@ -1638,6 +1644,18 @@ fn lexical_clean(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scheduled_checks_cannot_replace_restart_or_newer_manual_state() {
+        let original = latest_ui_state();
+        set_ui_state(UpdateUiState::Restarting {tag: "test".into()});
+        let busy_version = ui_state_version();
+        assert!(!publish_check_result(busy_version, UpdateUiState::UpToDate("old".into())));
+        assert!(matches!(latest_ui_state(), UpdateUiState::Restarting {..}));
+        set_ui_state(UpdateUiState::Idle);
+        assert!(!publish_check_result(busy_version, UpdateUiState::UpToDate("old".into())));
+        assert!(publish_check_result(ui_state_version(), UpdateUiState::UpToDate("current".into())));
+        set_ui_state(original);
+    }
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
     static COUNTER: AtomicUsize = AtomicUsize::new(0);

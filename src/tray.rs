@@ -67,7 +67,11 @@ pub fn notify_info(title: &str, message: &str) {
 
 /// 托盘图标的稳定身份：菜单由 tray-icon 创建，气泡由我们用同一 GUID
 /// 调 `Shell_NotifyIconW(NIM_MODIFY)`，两者指向同一个系统托盘图标。
-const TRAY_GUID: u128 = 0x9E4B_8C6F_1D2A_4E7B_8C0D_3E5F_6071_8293;
+// A fresh identity for each process avoids Windows pinning a fixed GUID to an old executable path.
+static TRAY_GUID: std::sync::LazyLock<u128> = std::sync::LazyLock::new(|| {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()
+        ^ ((std::process::id() as u128) << 96)
+});
 
 fn copy_wide(dst: &mut [u16], text: &str) {
     let units: Vec<u16> = text.encode_utf16().take(dst.len().saturating_sub(1)).collect();
@@ -134,21 +138,17 @@ pub fn show_balloon(title: &str, message: &str) -> bool {
         if let Some(hwnd) = tray_window_handle() {
             data.hWnd = hwnd;
         }
-        data.guidItem = GUID::from_u128(TRAY_GUID);
+        data.guidItem = GUID::from_u128(*TRAY_GUID);
         data.dwInfoFlags = NIIF_INFO;
         data.Anonymous = NOTIFYICONDATAW_0 { uTimeout: 5_000 };
-        copy_wide(&mut data.szInfoTitle, title);
-        copy_wide(&mut data.szInfo, message);
+        copy_wide(&mut data.szInfoTitle, &crate::i18n::text(title));
+        copy_wide(&mut data.szInfo, &crate::i18n::text(message));
         let ok = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool();
-        if !ok {
-            notify_info(title, message);
-        }
         ok
     }
     #[cfg(not(target_os = "windows"))]
     {
         let _ = (title, message);
-        notify_info(title, message);
         false
     }
 }
@@ -247,6 +247,12 @@ pub fn retain(tray: TrayIcon) {
     });
 }
 
+pub fn reload_language() {
+    if !TRAY_HANDLE.with(|cell| cell.borrow().is_some()) { return; }
+    shutdown();
+    match init() {Ok(tray) => retain(tray), Err(error) => crate::log_error!("tray language reload: {error}")}
+}
+
 /// gpui 轮询循环调用（主线程）：把开关原子量的真值回写到菜单勾选态。
 pub fn sync_checks() {
     use crate::ui;
@@ -311,33 +317,33 @@ pub fn init() -> anyhow::Result<TrayIcon> {
     let icon = tray_icon::Icon::from_rgba(icon_rgba(), 32, 32)?;
 
     let floating0 = ui::FLOATING_MODE.load(Ordering::SeqCst);
-    let mi_taskbar = CheckMenuItem::with_id("mode-taskbar", "任务栏模式", true, !floating0, None);
-    let mi_floating = CheckMenuItem::with_id("mode-floating", "浮窗模式", true, floating0, None);
-    let mi_smtc_mon = MenuItem::with_id("smtc-monitor", "SMTC 监视器", true, None);
-    let mi_spectrum_dbg = MenuItem::with_id("spectrum-debug", "频谱调试", true, None);
+    let mi_taskbar = CheckMenuItem::with_id("mode-taskbar", crate::i18n::text("任务栏模式"), true, !floating0, None);
+    let mi_floating = CheckMenuItem::with_id("mode-floating", crate::i18n::text("浮窗模式"), true, floating0, None);
+    let mi_smtc_mon = MenuItem::with_id("smtc-monitor", crate::i18n::text("SMTC 监视器"), true, None);
+    let mi_spectrum_dbg = MenuItem::with_id("spectrum-debug", crate::i18n::text("频谱调试"), true, None);
     let mi_show_hide = MenuItem::with_id(
         "show-hide",
-        "显示/隐藏歌词\tAlt+Shift+D",
+        crate::i18n::text("显示/隐藏歌词\tAlt+Shift+D"),
         true,
         None,
     );
     let mi_translation = CheckMenuItem::with_id(
         "toggle-translation",
-        "开启/关闭翻译\tAlt+Shift+T",
+        crate::i18n::text("开启/关闭翻译\tAlt+Shift+T"),
         true,
         ui::SHOW_TRANSLATION.load(Ordering::SeqCst),
         None,
     );
     let mi_word_scan = CheckMenuItem::with_id(
         "toggle-word-scan",
-        "开启/关闭逐字扫描\tAlt+Shift+S",
+        crate::i18n::text("开启/关闭逐字扫描\tAlt+Shift+S"),
         true,
         ui::WORD_SCAN_ON.load(Ordering::SeqCst),
         None,
     );
     let spectrum_mode0 = ui::SPECTRUM_MODE.load(Ordering::SeqCst);
     let mut spectrum_items = Vec::new();
-    let spectrum_sub = Submenu::with_id("show-spectrum", "显示频谱", true);
+    let spectrum_sub = Submenu::with_id("show-spectrum", crate::i18n::text("显示频谱"), true);
     for (i, (id, label)) in [
         ("spectrum-off", "无"),
         ("spectrum-pure", "仅纯音乐时"),
@@ -347,11 +353,11 @@ pub fn init() -> anyhow::Result<TrayIcon> {
     .into_iter()
     .enumerate()
     {
-        let item = CheckMenuItem::with_id(id, label, true, i as u8 == spectrum_mode0, None);
+        let item = CheckMenuItem::with_id(id, crate::i18n::text(label), true, i as u8 == spectrum_mode0, None);
         spectrum_sub.append(&item)?;
         spectrum_items.push(item);
     }
-    let offset_sub = Submenu::with_id("offset", "调整当前歌曲偏移", true);
+    let offset_sub = Submenu::with_id("offset", crate::i18n::text("调整当前歌曲偏移"), true);
     for (id, label) in [
         ("offset--500", "提前 0.5 秒"),
         ("offset--100", "提前 0.1 秒"),
@@ -359,11 +365,11 @@ pub fn init() -> anyhow::Result<TrayIcon> {
         ("offset+100", "延后 0.1 秒"),
         ("offset+500", "延后 0.5 秒"),
     ] {
-        let item = MenuItem::with_id(id, label, true, None);
+        let item = MenuItem::with_id(id, crate::i18n::text(label), true, None);
         offset_sub.append(&item)?;
     }
-    let mi_settings = MenuItem::with_id("settings", "设置", true, None);
-    let mi_exit = MenuItem::with_id("exit", "退出", true, None);
+    let mi_settings = MenuItem::with_id("settings", crate::i18n::text("设置"), true, None);
+    let mi_exit = MenuItem::with_id("exit", crate::i18n::text("退出"), true, None);
 
     ITEMS.with(|cell| {
         *cell.borrow_mut() = Some(Items {
@@ -453,6 +459,7 @@ pub fn init() -> anyhow::Result<TrayIcon> {
     for attempt in 0..5 {
         let menu_box = Box::new(menu.clone());
         match TrayIconBuilder::new()
+            .with_guid(*TRAY_GUID)
             .with_icon(icon.clone())
             .with_tooltip("TaskbarLyrics · 桌面歌词工具")
             .with_menu(menu_box)

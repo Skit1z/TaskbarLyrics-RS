@@ -29,6 +29,16 @@ pub enum MediaCmd {
 /// 设置页来源优先级展示用：当前会话 AppId 快照（SettingsWindow 每 2s 刷新）
 pub static APP_IDS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+#[derive(Clone, Default)]
+pub struct ActiveTrack {
+    pub title: String,
+    pub artist: String,
+    pub source: String,
+    pub duration_ms: u64,
+    pub lyric_source: String,
+}
+pub static ACTIVE_TRACK: Mutex<Option<ActiveTrack>> = Mutex::new(None);
+
 #[derive(Clone)]
 pub struct TrackSnapshot {
     pub title: String,
@@ -232,13 +242,7 @@ pub fn choose_session_index(candidates: &[SessionCandidate], order: &[String]) -
     fn rank(app_id: &str, order: &[String]) -> Option<usize> {
         let lower = app_id.to_ascii_lowercase();
         if order.is_empty() {
-            let source = normalize_source(app_id).to_ascii_lowercase();
-            Some(
-                BUILT_IN_SOURCES
-                    .iter()
-                    .position(|known| source == known.to_ascii_lowercase())
-                    .unwrap_or(BUILT_IN_SOURCES.len()),
-            )
+            None
         } else {
             let source = normalize_source(app_id).to_ascii_lowercase();
             order.iter().position(|keyword| {
@@ -248,11 +252,11 @@ pub fn choose_session_index(candidates: &[SessionCandidate], order: &[String]) -
         }
     }
 
-    fn generic(app_id: &str, order: &[String]) -> bool {
+    fn generic(app_id: &str, _order: &[String]) -> bool {
         let source = normalize_source(app_id);
         let known = BUILT_IN_SOURCES.iter().any(|k| k.eq_ignore_ascii_case(&source));
         // 已知来源被配置列表排除时不再作为「通用」兜底。
-        !known || order.is_empty()
+        !known
     }
 
     let usable = |candidate: &SessionCandidate| {
@@ -961,7 +965,7 @@ impl Smtc {
     /// 轮询一次。四级优先级挑选会话（只读取 config.source_order）；
     /// 无匹配时退回第一个可用的非系统会话。选中会话保存供 send_command 使用。
     pub async fn poll(&self) -> Option<TrackSnapshot> {
-        let order = crate::config::peek(|c| c.source_order.clone());
+        let (order, disabled_custom) = crate::config::peek(|c| (c.effective_source_order(), c.custom_sources.keys().filter(|key| !c.source_is_enabled(key)).cloned().collect::<Vec<_>>()));
         let sessions = self.manager.GetSessions().ok()?;
         let count = sessions.Size().unwrap_or(0);
         let mut candidates = Vec::with_capacity(count as usize);
@@ -974,6 +978,7 @@ impl Smtc {
             if is_blocked_system_source(&app_id) {
                 continue;
             }
+            if disabled_custom.iter().any(|key| key.eq_ignore_ascii_case(&app_id)) {continue;}
             let playing = session
                 .GetPlaybackInfo()
                 .ok()
@@ -1339,7 +1344,7 @@ mod tests {
             SessionCandidate { app_id: "spotify".into(), playing: true },
             SessionCandidate { app_id: "cloudmusic".into(), playing: true },
         ];
-        assert_eq!(choose_session_index(&sessions, &[]), Some(1));
+        assert_eq!(choose_session_index(&sessions, &crate::config::Config::default().effective_source_order()), Some(1));
         assert_eq!(player_display_name("app!cloudmusic.exe"), "cloudmusic");
         assert_eq!(normalize_source("NeteaseCloudMusic"), "Netease");
     }

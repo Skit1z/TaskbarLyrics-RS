@@ -301,9 +301,16 @@ fn handle_action(action: MediaHotkeyAction) {
     }
 }
 
+pub fn binding_enabled(labels: &std::collections::BTreeMap<String, String>, id: i32) -> bool {
+    labels.get("__global_enabled__").is_none_or(|v| v != "0")
+        && labels.get(&format!("__enabled_{id}__")).is_none_or(|v| v != "0")
+}
+
 pub fn install() -> anyhow::Result<()> {
-    let bindings = active_bindings();
     let labels = crate::config::peek(|c| c.hotkey_bindings.clone());
+    let bindings: Vec<_> = active_bindings().into_iter()
+        .filter(|(a, _, label)| binding_enabled(&labels, a.id()) && parse_binding(label).is_some())
+        .collect();
     let invalid: Vec<MediaHotkeyAction> = MediaHotkeyAction::ALL
         .into_iter()
         .filter(|action| {
@@ -325,9 +332,6 @@ pub fn install() -> anyhow::Result<()> {
         } else {
             HotkeyRegistrationStatus::Occupied
         });
-    }
-    if !blocked.is_empty() {
-        anyhow::bail!("hotkey bindings are invalid or conflict: {blocked:?}");
     }
 
     // 消息窗口复用：重注册只 UnregisterHotKey + RegisterHotKey，不重复建窗口。
@@ -371,6 +375,7 @@ pub fn install() -> anyhow::Result<()> {
             let _ = UnregisterHotKey(Some(hwnd), action.id());
         }
         for (action, binding, label) in bindings {
+            if blocked.contains(&action) { continue; }
             match register(hwnd, action, binding) {
                 Ok(()) => set_status(action, HotkeyRegistrationStatus::Registered),
                 Err(error) => {

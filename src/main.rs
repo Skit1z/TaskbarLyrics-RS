@@ -7,6 +7,7 @@
 //! 启动后由 overlay.rs 用 Win32 物理像素贴到任务栏左侧并设为点击穿透。
 
 mod config;
+mod i18n;
 mod performance;
 mod demo;
 mod sticky;
@@ -119,6 +120,7 @@ fn main() {
         // 原子量的初值来自 %APPDATA%\taskbar-lyrics-rs\config.json
         config_migration::migrate();
         config::load();
+        cx.on_app_quit(|_| async {if let Err(error) = config::flush() {crate::log_error!("save on quit: {error}");}}).detach();
         if let Err(error) = fonts::register(cx) { crate::log_error!("font registration: {error}"); }
         // Standalone, isolated UI preview for visual regression checks.
         if std::env::args().any(|a| a == "--preview-settings") {

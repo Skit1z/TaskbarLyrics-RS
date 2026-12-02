@@ -58,7 +58,8 @@ impl MonitorWindow {
 
 impl Render for MonitorWindow {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        crate::icons::apply_native_icon("SMTC Monitor");
+        _window.set_window_title(&crate::i18n::text("SMTC Monitor"));
+        crate::icons::apply_native_icon(&crate::i18n::text("SMTC Monitor"));
         const FG: u32 = 0xF8FAFC;
         const DIM: u32 = 0x94A3B8;
         const ACCENT: u32 = 0x34D399;
@@ -134,7 +135,7 @@ fn row(label: &str, value: &str, color: u32) -> gpui::AnyElement {
                 .w(px(72.0))
                 .flex_none()
                 .text_color(rgb(0x64748B))
-                .child(label.to_string()),
+                .child(crate::i18n::text(label)),
         )
         .child(gpui::div().text_color(rgb(color)).child(value.to_string()))
         .into_any_element()

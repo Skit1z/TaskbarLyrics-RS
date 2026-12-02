@@ -1891,6 +1891,10 @@ const SINGLE_LINE_FONT_MULTIPLIER: f32 = 1.4;
 /// 单行字号 x1.4、文本高度 x1.15；双行文本高度 x2.15；加 12*scale 行距，
 /// 再与 36*scale 最小高度、封面+10*scale 间距取最大并向上取整。
 /// `line_count <= 1` 视为单行，`cover_size <= 0` 视为不显示封面。
+pub fn cover_vertical_offset(content_height: f32, cover_size: f32) -> f32 {
+    ((content_height - cover_size) / 2.0).max(0.0)
+}
+
 pub fn desired_overlay_height(line_count: usize, font_size: f32, scale_percent: u32, cover_size: f32) -> i32 {
     let scale = (scale_percent as f32).clamp(25.0, 300.0) / 100.0;
     let single = line_count <= 1;
@@ -2017,6 +2021,13 @@ pub fn fullscreen_app_active() -> bool {
 #[cfg(test)]
 mod overlay_strategy_tests {
     use super::*;
+    #[test]
+    fn cover_and_native_hit_target_center_at_every_taskbar_height() {
+        assert_eq!(cover_vertical_offset(48.0, 34.0), 7.0);
+        assert_eq!(cover_vertical_offset(58.0, 34.0), 12.0);
+        assert_eq!(cover_vertical_offset(87.0, 51.0), 18.0);
+        assert_eq!(cover_vertical_offset(40.0, 100.0), 0.0);
+    }
 
     fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
         RECT { left, top, right, bottom }

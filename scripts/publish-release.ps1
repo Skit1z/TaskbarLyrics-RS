@@ -107,6 +107,9 @@ try {
         Copy-Item -LiteralPath $licenseSource -Destination (Join-Path $stagingPackage "OFL.txt") -Force
     }
     $readmeSource = Join-Path $repoRoot "README.md"
+    $originalLicense = Join-Path $repoRoot 'assets\locales\LICENSE.TaskbarLyrics.txt'
+    Copy-Item -LiteralPath $originalLicense -Destination (Join-Path $stagingPackage 'LICENSE.TaskbarLyrics.txt')
+    Copy-Item -LiteralPath $originalLicense -Destination (Join-Path $stagingWithoutFontPackage 'LICENSE.TaskbarLyrics.txt')
     if (Test-Path -LiteralPath $readmeSource -PathType Leaf) {
         Copy-Item -LiteralPath $readmeSource -Destination (Join-Path $stagingPackage "README.md") -Force
         Copy-Item -LiteralPath $readmeSource -Destination (Join-Path $stagingWithoutFontPackage "README.md") -Force
@@ -158,6 +161,7 @@ try {
 
     if ($buildInstaller) {
         Write-Host "Building the Windows NSIS installers..." -ForegroundColor Cyan
+        & (Join-Path $PSScriptRoot 'build-installer-controls.ps1')
         & $NsisCompiler "/INPUTCHARSET" "UTF8" "/DAppVersion=$Version" "/DPayloadDir=$stagingPackage" "/DIconPath=$installerIcon" "/DOutFile=$stagingInstaller" $installerScript
         if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $stagingInstaller -PathType Leaf)) {
             throw "Installer build failed: $LASTEXITCODE. Expected $stagingInstaller."

@@ -103,6 +103,7 @@ pub enum ResolutionDecision {
 
 #[derive(Debug, Default)]
 pub struct ResolutionState {
+    trust_order: Option<Vec<LyricSource>>,
     pub best: Option<SourceHit>,
     pub attempts: Vec<SourceAttempt>,
     pub early_stop: bool,
@@ -114,6 +115,13 @@ pub struct ResolutionState {
 }
 
 impl ResolutionState {
+    pub fn with_order(order: &[LyricSource]) -> Self {
+        Self {trust_order: Some(order.to_vec()), ..Self::default()}
+    }
+    fn preference(&self, hit: &SourceHit) -> (bool, std::cmp::Reverse<usize>, i32) {
+        let rank = self.trust_order.as_ref().and_then(|order| order.iter().position(|s| *s == hit.source())).unwrap_or(0);
+        (hit.score() >= EARLY_ACCEPT_SCORE, std::cmp::Reverse(rank), hit.score())
+    }
     pub fn apply(&mut self, event: ResolutionEvent) -> ResolutionDecision {
         match event {
             ResolutionEvent::Hits {
@@ -134,19 +142,11 @@ impl ResolutionState {
                     let replace = self
                         .best
                         .as_ref()
-                        .map(|old| hit.score() > old.score())
+                        .map(|old| self.preference(&hit) > self.preference(old))
                         .unwrap_or(true);
                     if replace {
                         self.best = Some(hit);
                     }
-                }
-                if self
-                    .best
-                    .as_ref()
-                    .is_some_and(|hit| hit.score() >= EARLY_ACCEPT_SCORE)
-                {
-                    self.early_stop = true;
-                    return ResolutionDecision::CancelAll;
                 }
             }
             ResolutionEvent::Failed {
@@ -171,6 +171,15 @@ impl ResolutionState {
                     outcome,
                 });
             }
+        }
+        if self.best.as_ref().is_some_and(|hit| {
+            hit.score() >= EARLY_ACCEPT_SCORE && self.trust_order.as_ref().is_none_or(|order| {
+                order.iter().take_while(|source| **source != hit.source())
+                    .all(|source| self.attempts.iter().any(|attempt| attempt.source == *source))
+            })
+        }) {
+            self.early_stop = true;
+            return ResolutionDecision::CancelAll;
         }
         ResolutionDecision::Continue
     }
@@ -309,7 +318,7 @@ pub async fn resolve_online(query: SearchQuery, sources: &[LyricSource]) -> Reso
         owners.insert(id.id(), source);
     }
 
-    let mut state = ResolutionState::default();
+    let mut state = ResolutionState::with_order(sources);
     while let Some(joined) = tasks.join_next_with_id().await {
         match joined {
             Ok((id, event)) => {
@@ -369,6 +378,27 @@ mod tests {
     use super::*;
     use crate::lyrics::{Line, Lyrics, Word};
     use crate::online_sources::SourceTrack;
+
+    #[test]
+    fn trust_order_waits_for_higher_sources_and_prefers_high_confidence_then_trust() {
+        let mut state = ResolutionState::with_order(&[LyricSource::QqMusic, LyricSource::Kugou, LyricSource::Netease]);
+        assert_eq!(state.apply(event_hits(LyricSource::Netease, &[100])), ResolutionDecision::Continue);
+        assert_eq!(state.apply(event_hits(LyricSource::Kugou, &[96])), ResolutionDecision::Continue);
+        assert_eq!(state.apply(event_hits(LyricSource::QqMusic, &[84])), ResolutionDecision::CancelAll);
+        assert_eq!(state.best.as_ref().unwrap().source(), LyricSource::Kugou);
+        let mut fallback = ResolutionState::with_order(&[LyricSource::QqMusic, LyricSource::Kugou]);
+        fallback.apply(event_hits(LyricSource::Kugou, &[94]));
+        fallback.apply(event_hits(LyricSource::QqMusic, &[81]));
+        assert_eq!(fallback.best.as_ref().unwrap().source(), LyricSource::QqMusic);
+    }
+
+    #[test]
+    fn reordered_trust_and_higher_source_failure_do_not_select_by_response_speed() {
+        let mut state = ResolutionState::with_order(&[LyricSource::Lrclib, LyricSource::QqMusic]);
+        assert_eq!(state.apply(event_hits(LyricSource::QqMusic, &[100])), ResolutionDecision::Continue);
+        assert_eq!(state.apply(failed(LyricSource::Lrclib, true)), ResolutionDecision::CancelAll);
+        assert_eq!(state.best.unwrap().source(), LyricSource::QqMusic);
+    }
 
     fn hit(source: LyricSource, score: i32) -> SourceHit {
         let mut track = SourceTrack::new(source, format!("{score}"), "t", "a", 0);

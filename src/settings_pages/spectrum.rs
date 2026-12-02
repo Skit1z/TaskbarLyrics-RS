@@ -2,6 +2,7 @@
 //! 深色卡片式布局：预设 / 暂停预览 / 默认对比 / 全部重置 + 23 项参数 + 实时柱状预览。
 //! 所有改动直接写回 config（自动落盘 + 推进 revision），频谱引擎下一帧自动读取。
 
+use gpui_kit::StatefulInteractiveElement;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
@@ -215,7 +216,7 @@ fn tool_button(
     label: String,
     active: bool,
     cx: &mut Context<SettingsWindow>,
-    on_click: impl Fn(&mut SettingsWindow, &gpui::MouseDownEvent, &mut gpui::Window, &mut Context<SettingsWindow>) + 'static,
+    on_click: impl Fn(&mut SettingsWindow, &gpui::ClickEvent, &mut gpui::Window, &mut Context<SettingsWindow>) + 'static,
 ) -> gpui::AnyElement {
     gpui::div()
         .flex_none()
@@ -228,8 +229,8 @@ fn tool_button(
         .text_size(px(11.0))
         .text_color(if active { rgb(0xFFCC66) } else { rgb(TEXT_MAIN) })
         .hover(|s| s.bg(rgb(0x3F3F3F)))
-        .on_mouse_down(gpui::MouseButton::Left, cx.listener(on_click))
-        .child(label)
+        .id(gpui_kit::SharedString::new(format!("spectrum-command-231-{}", label))).tab_index(0).focus_visible(|s| s.border_1().border_color(crate::settings::focus_color())).on_click( cx.listener(on_click))
+        .child(crate::i18n::text(label))
         .into_any_element()
 }
 
@@ -264,7 +265,7 @@ pub(crate) fn spectrum_tuning_page(
     let tuned = crate::config::spectrum_params();
     let paused = PREVIEW_PAUSED.load(Ordering::Relaxed);
     let comparing = COMPARE_DEFAULT.load(Ordering::Relaxed);
-    let menu_open = PRESET_MENU_OPEN.load(Ordering::Relaxed);
+
     let preset = current_preset(&cfg);
 
     let mut col = gpui::div()
@@ -285,19 +286,19 @@ pub(crate) fn spectrum_tuning_page(
                 gpui::div()
                     .text_size(px(13.0))
                     .text_color(rgb(TEXT_MAIN))
-                    .child("频谱调参（23 项）"),
+                    .child(crate::i18n::text("频谱调参（23 项）")),
             )
             .child(
                 gpui::div()
                     .text_size(px(11.0))
                     .text_color(rgb(TEXT_SUB))
-                    .child(format!(
+                    .child(crate::i18n::text(format!(
                         "当前 {} 条 / {} - {} Hz / 刷新 {:.0}ms；改动自动保存，采集线程下一帧生效。",
                         tuned.bar_count,
                         tuned.min_frequency as u32,
                         tuned.max_frequency as u32,
                         tuned.update_interval_ms
-                    )),
+                    ))),
             ),
     );
 
@@ -310,28 +311,16 @@ pub(crate) fn spectrum_tuning_page(
         .items_center()
         .flex_wrap()
         .gap_2();
-    toolbar = toolbar.child(
-        gpui::div()
-            .flex_none()
-            .px_2()
-            .py_1()
-            .rounded(px(6.0))
-            .border_1()
-            .border_color(rgba((CARD_BORDER << 8) | 0xFF))
-            .bg(rgb(0x2C2C2C))
-            .text_size(px(11.0))
-            .text_color(rgb(TEXT_MAIN))
-            .hover(|s| s.bg(rgb(0x3F3F3F)))
-            .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(move |_, _, _, cx| {
-                    let open = !PRESET_MENU_OPEN.load(Ordering::Relaxed);
-                    PRESET_MENU_OPEN.store(open, Ordering::Relaxed);
-                    cx.notify();
-                }),
-            )
-            .child(format!("预设：{preset_label}  ▾")),
-    );
+    use gpui_kit::component::{button::Button, menu::{DropdownMenu, PopupMenuItem}};
+    let weak = cx.entity().downgrade();
+    toolbar = toolbar.child(Button::new("spectrum-presets").label(crate::i18n::text(preset_label)).dropdown_menu(move |mut menu, _, _| {
+        for (index, (name, _)) in PRESETS.iter().enumerate() {
+            let weak = weak.clone();
+            menu = menu.item(PopupMenuItem::new(crate::i18n::text(name)).on_click(move |_, _, cx| {
+                let _ = weak.update_in(cx, |state, window, cx| apply_preset(index, state, window, cx));
+            }));
+        } menu
+    }));
     toolbar = toolbar.child(tool_button(
         if paused { "▶ 继续预览" } else { "⏸ 暂停预览" }.to_string(),
         paused,
@@ -372,33 +361,10 @@ pub(crate) fn spectrum_tuning_page(
             .text_align(TextAlign::Right)
             .text_size(px(10.5))
             .text_color(rgb(TEXT_SUB))
-            .child("提示：悬停标签可查看参数说明，点击“重置”只恢复该项。"),
+            .child(crate::i18n::text("提示：悬停标签可查看参数说明，点击“重置”只恢复该项。")),
     );
     header = header.child(toolbar);
-    if menu_open {
-        let mut menu = gpui::div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .border_1()
-            .border_color(rgba((CARD_BORDER << 8) | 0xFF))
-            .rounded(px(6.0))
-            .p_1();
-        for (i, (name, _)) in PRESETS.iter().enumerate() {
-            let selected = preset == Some(i);
-            menu = menu.child(tool_button(
-                if selected {
-                    format!("✓ {name}")
-                } else {
-                    (*name).to_string()
-                },
-                selected,
-                cx,
-                move |this, _, window, cx| apply_preset(i, this, window, cx),
-            ));
-        }
-        header = header.child(menu);
-    }
+
     col = col.child(header);
 
     // ===== 实时柱状预览（暂停时冻结，对比时使用默认外观参数） =====
@@ -484,11 +450,11 @@ pub(crate) fn spectrum_tuning_page(
                         gpui::div()
                             .text_size(px(10.5))
                             .text_color(rgb(TEXT_SUB))
-                            .child(format!(
+                            .child(crate::i18n::text(format!(
                                 "{} 条 · 峰值 {:.2}",
                                 bars.len(),
                                 bars.iter().copied().fold(0.0f32, f32::max)
-                            )),
+                            ))),
                     ),
             )
             .child(preview),
@@ -577,13 +543,12 @@ pub(crate) fn spectrum_tuning_page(
                     .text_size(px(10.0))
                     .text_color(rgb(TEXT_SUB))
                     .hover(|s| s.bg(rgb(0x3F3F3F)).text_color(rgb(TEXT_MAIN)))
-                    .on_mouse_down(
-                        gpui::MouseButton::Left,
+                    .id(gpui_kit::SharedString::new(format!("spectrum-reset-{p:?}"))).tab_index(0).focus_visible(|s| s.border_1().border_color(crate::settings::focus_color())).on_click(
                         cx.listener(move |this, _, window, cx| {
                             reset_one(p, this, window, cx)
                         }),
                     )
-                    .child("重置"),
+                    .child(crate::i18n::text("重置")),
             )
         } else {
             row.child(gpui::div().w(px(36.0)).flex_none())

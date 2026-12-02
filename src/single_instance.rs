@@ -28,6 +28,17 @@ pub fn release() {
     }
 }
 
+/// Restore ownership if starting the replacement process failed. Keep the existing pipe server.
+pub fn restore_lock() -> anyhow::Result<()> {
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::GENERIC_WRITE;
+    use windows::Win32::Storage::FileSystem::{CreateFileW, FILE_SHARE_NONE, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL};
+    let path = HSTRING::from(lock_path().as_os_str());
+    let handle = unsafe {CreateFileW(&path, GENERIC_WRITE.0, FILE_SHARE_NONE, None, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, None)}?;
+    LOCK_HANDLE.store(handle.0 as isize, Ordering::SeqCst);
+    Ok(())
+}
+
 const LOCK_DIRECTORY: &str = "TaskbarLyrics-RS";
 const LOCK_FILE: &str = "TaskbarLyrics.lock";
 const PIPE_PATH: &str = r"\\.\pipe\taskbar-lyrics-rs-activation-v1";

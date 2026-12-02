@@ -2,6 +2,8 @@
 //!
 //! 外观选项写回持久配置并推进 revision；仅折叠、下拉与演示状态保留在会话内。
 
+use gpui_kit::StatefulInteractiveElement;
+use gpui_kit::component::{button::{Button, ButtonVariants}, switch::Switch};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui_kit::AppContext;
@@ -175,12 +177,12 @@ fn section_head(title: &'static str, desc: &'static str) -> gpui_kit::AnyElement
         .flex()
         .flex_col()
         .gap_0p5()
-        .child(div().text_size(px(12.5)).child(title.to_string()))
+        .child(div().text_size(px(12.5)).child(crate::i18n::text(title)))
         .child(
             div()
                 .text_size(px(10.5))
                 .text_color(rgb(settings::colors().text_sub))
-                .child(desc.to_string()),
+                .child(crate::i18n::text(desc)),
         )
         .into_any_element()
 }
@@ -204,127 +206,37 @@ fn setting_row(
                 .flex_col()
                 .gap_0p5()
                 .min_w_0()
-                .child(div().text_size(px(12.0)).child(label.to_string()))
+                .child(div().text_size(px(12.0)).child(crate::i18n::text(label)))
                 .child(
                     div()
                         .text_size(px(10.5))
                         .text_color(rgb(settings::colors().text_sub))
-                        .child(desc.to_string()),
+                        .child(crate::i18n::text(desc)),
                 ),
         )
         .child(control)
         .into_any_element()
 }
 
-fn ghost_button(
-    label: &'static str,
-    cx: &mut Context<SettingsWindow>,
-    on_click: Arc<dyn Fn() + Send + Sync>,
-) -> gpui_kit::AnyElement {
-    let c = settings::colors();
-    div()
-        .flex_none()
-        .px_2()
-        .py_1()
-        .rounded(px(6.0))
-        .border_1()
-        .border_color(rgba(c.card_border << 8 | 0xFF))
-        .text_size(px(11.0))
-        .text_color(rgb(c.text_main))
-        .hover(|s| s.bg(rgba(c.sidebar_item_hover)))
-        .on_mouse_down(
-            gpui_kit::MouseButton::Left,
-            cx.listener(move |_, _, _, cx| {
-                on_click();
-                cx.notify();
-            }),
-        )
-        .child(label.to_string())
-        .into_any_element()
+#[track_caller]
+fn ghost_button(label: &'static str, cx: &mut Context<SettingsWindow>, on_click: Arc<dyn Fn() + Send + Sync>) -> gpui_kit::AnyElement {
+    let location = std::panic::Location::caller();
+    Button::new(gpui_kit::SharedString::new(format!("appearance-{}-{label}", location.line()))).label(crate::i18n::text(label)).ghost()
+        .on_click(cx.listener(move |_, _, _, cx| {on_click(); cx.notify();})).into_any_element()
 }
 
-fn primary_button(
-    label: &'static str,
-    cx: &mut Context<SettingsWindow>,
-    on_click: Arc<dyn Fn() + Send + Sync>,
-) -> gpui_kit::AnyElement {
-    div()
-        .flex_none()
-        .px_3()
-        .py_1()
-        .rounded(px(6.0))
-        .bg(rgb(0x2B7BD3))
-        .text_size(px(11.5))
-        .text_color(rgb(0xFFFFFF))
-        .hover(|s| s.bg(rgb(0x3D8BE3)))
-        .on_mouse_down(
-            gpui_kit::MouseButton::Left,
-            cx.listener(move |_, _, _, cx| {
-                on_click();
-                cx.notify();
-            }),
-        )
-        .child(label.to_string())
-        .into_any_element()
+#[track_caller]
+fn primary_button(label: &'static str, cx: &mut Context<SettingsWindow>, on_click: Arc<dyn Fn() + Send + Sync>) -> gpui_kit::AnyElement {
+    let location = std::panic::Location::caller();
+    Button::new(gpui_kit::SharedString::new(format!("appearance-{}-{label}", location.line()))).label(crate::i18n::text(label)).primary()
+        .on_click(cx.listener(move |_, _, _, cx| {on_click(); cx.notify();})).into_any_element()
 }
 
-fn switch_row(
-    label: &'static str,
-    desc: &'static str,
-    on: bool,
-    cx: &mut Context<SettingsWindow>,
-    on_toggle: Arc<dyn Fn() + Send + Sync>,
-) -> gpui_kit::AnyElement {
-    let c = settings::colors();
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap_3()
-        .py_2()
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_0p5()
-                .min_w_0()
-                .child(div().text_size(px(12.0)).child(label.to_string()))
-                .child(
-                    div()
-                        .text_size(px(10.5))
-                        .text_color(rgb(c.text_sub))
-                        .child(desc.to_string()),
-                ),
-        )
-        .child(
-            div()
-                .flex_none()
-                .w(px(38.0))
-                .h(px(22.0))
-                .rounded_full()
-                .flex()
-                .items_center()
-                .p(px(2.0))
-                .when(on, |s| s.justify_end().bg(rgb(0x2B7BD3)))
-                .when(!on, |s| s.justify_start().bg(rgba(c.card_border << 8 | 0xFF)))
-                .hover(|s| s.opacity(0.9))
-                .on_mouse_down(
-                    gpui_kit::MouseButton::Left,
-                    cx.listener(move |_, _, _, cx| {
-                        on_toggle();
-                        cx.notify();
-                    }),
-                )
-                .child(
-                    div()
-                        .w(px(18.0))
-                        .h(px(18.0))
-                        .rounded_full()
-                        .bg(rgb(0xFFFFFF)),
-                ),
-        )
-        .into_any_element()
+fn switch_row(label: &'static str, desc: &'static str, on: bool, cx: &mut Context<SettingsWindow>, on_toggle: Arc<dyn Fn() + Send + Sync>) -> gpui_kit::AnyElement {
+    div().flex().items_center().justify_between().gap_3().py_2()
+        .child(div().flex().flex_col().gap_1().flex_1().child(crate::i18n::text(label)).child(crate::i18n::text(desc)))
+        .child(Switch::new(gpui_kit::SharedString::new(format!("appearance-switch-{label}"))).checked(on).accessibility_label(crate::i18n::text(label))
+            .on_change(cx.listener(move |_, _, _, cx| {on_toggle(); cx.notify();}))).into_any_element()
 }
 
 fn segmented_row<T>(
@@ -365,54 +277,35 @@ where
                 })
                 .when(!selected, |s| s.text_color(rgb(c.text_sub)))
                 .hover(|s| s.text_color(rgb(c.text_main)))
-                .on_mouse_down(
-                    gpui_kit::MouseButton::Left,
+                .id(gpui_kit::SharedString::new(format!("appearance-segment-{label}-{display}"))).tab_index(0).focus_visible(|s| s.border_1().border_color(crate::settings::focus_color())).on_click(
                     cx.listener(move |_, _, _, cx| {
                         on_select(value.clone());
                         cx.notify();
                     }),
                 )
-                .child(display.to_string()),
+                .child(crate::i18n::text(display)),
         );
     }
     setting_row(label, desc, group.into_any_element())
 }
 
 /// 可展开选项列表；选择后即时生效并收起。
-fn dropdown_row(
-    label: &'static str,
-    options: Vec<(String, String)>,
-    current: &str,
-    cx: &mut Context<SettingsWindow>,
-    on_select: Arc<dyn Fn(String) + Send + Sync>,
-) -> gpui_kit::AnyElement {
-    let c = settings::colors();
-    let display = options
-        .iter()
-        .find(|(_, value)| value == current)
-        .map(|(name, _)| name.clone())
-        .unwrap_or_else(|| current.to_string());
-    let expanded = local_read().open_dropdown == Some(label);
-    let mut control = div().flex().flex_col().w(px(230.0)).gap_1()
-        .child(div().px_2().py_1().rounded(px(6.0)).border_1()
-            .border_color(rgba(c.card_border << 8 | 0xFF)).text_size(px(11.5))
-            .cursor_pointer().child(format!("{}  ⌄", display))
-            .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |_, _, _, cx| {
-                local_state().lock().unwrap().open_dropdown = if expanded { None } else { Some(label) }; cx.notify();
-            })));
-    if expanded {
-        for (name, value) in options {
-            let selected = value == current;
-            let apply = on_select.clone();
-            control = control.child(div().px_2().py_1().rounded(px(4.0)).text_size(px(11.5))
-                .when(selected, |d| d.bg(rgba(c.selected_bg)))
-                .hover(|d| d.bg(rgba(c.sidebar_item_hover))).cursor_pointer().child(name)
-                .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |_, _, _, cx| {
-                    apply(value.clone()); local_state().lock().unwrap().open_dropdown = None; cx.notify();
-                })));
-        }
-    }
-    setting_row(label, "选择即时生效", control.into_any_element())
+fn dropdown_row(label: &'static str, options: Vec<(String, String)>, current: &str,
+    cx: &mut Context<SettingsWindow>, on_select: Arc<dyn Fn(String) + Send + Sync>) -> gpui_kit::AnyElement {
+    use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+    let selected = current.to_string();
+    let display = options.iter().find(|(_, value)| value == current).map(|(name, _)| name.clone()).unwrap_or_else(|| current.to_string());
+    let weak = cx.entity().downgrade();
+    let control = Button::new(gpui_kit::SharedString::new(format!("appearance-choice-{label}")))
+        .label(crate::i18n::text(display)).dropdown_menu(move |mut menu, _, _| {
+            for (name, value) in options.iter().cloned() {
+                let apply = on_select.clone(); let weak = weak.clone();
+                menu = menu.item(PopupMenuItem::new(crate::i18n::text(name)).checked(value == selected).on_click(move |_, _, cx| {
+                    apply(value.clone()); let _ = weak.update(cx, |_, cx| cx.notify());
+                }));
+            } menu
+        }).into_any_element();
+    setting_row(label, "选择即时生效", control)
 }
 
 fn slider_row(
@@ -461,8 +354,7 @@ fn collapsed_header(
         .items_center()
         .justify_between()
         .cursor_pointer()
-        .on_mouse_down(
-            gpui_kit::MouseButton::Left,
+        .id(gpui_kit::SharedString::new(format!("appearance-section-{title}"))).tab_index(0).focus_visible(|s| s.border_1().border_color(crate::settings::focus_color())).on_click(
             cx.listener(move |_, _, _, cx| {
                 on_toggle();
                 cx.notify();
@@ -473,7 +365,7 @@ fn collapsed_header(
                 .flex()
                 .flex_col()
                 .gap_0p5()
-                .child(div().text_size(px(12.0)).child(title.to_string()))
+                .child(div().text_size(px(12.0)).child(crate::i18n::text(title)))
                 .child(
                     div()
                         .text_size(px(10.5))
@@ -539,13 +431,13 @@ pub(crate) fn appearance_page(
                         div()
                             .text_size(px(12.5))
                             .text_color(rgb(c.text_main))
-                            .child("设置即时生效"),
+                            .child(crate::i18n::text("设置即时生效")),
                     )
                     .child(
                         div()
                             .text_size(px(11.0))
                             .text_color(rgb(c.text_sub))
-                            .child("请直接查看歌词窗口，真实效果会随参数同步更新。"),
+                            .child(crate::i18n::text("请直接查看歌词窗口，真实效果会随参数同步更新。")),
                     ),
             )
             .child(primary_button(
@@ -579,8 +471,7 @@ pub(crate) fn appearance_page(
             } else {
                 rgba(c.card_border << 8 | 0xFF)
             })
-            .on_mouse_down(
-                gpui_kit::MouseButton::Left,
+            .id(gpui_kit::SharedString::new(format!("appearance-mode-{title}"))).tab_index(0).focus_visible(|s| s.border_1().border_color(crate::settings::focus_color())).on_click(
                 cx.listener(move |_, _, _, cx| {
                     on_select();
                     cx.notify();
@@ -609,12 +500,12 @@ pub(crate) fn appearance_page(
                     .gap_0p5()
                     .flex_1()
                     .min_w_0()
-                    .child(div().text_size(px(12.0)).child(title.to_string()))
+                    .child(div().text_size(px(12.0)).child(crate::i18n::text(title)))
                     .child(
                         div()
                             .text_size(px(10.5))
                             .text_color(rgb(c.text_sub))
-                            .child(desc.to_string()),
+                            .child(crate::i18n::text(desc)),
                     ),
             )
             .child(
@@ -667,7 +558,7 @@ pub(crate) fn appearance_page(
                             div()
                                 .text_size(px(10.5))
                                 .text_color(rgb(c.text_sub))
-                                .child("模式设置分别保留"),
+                                .child(crate::i18n::text("模式设置分别保留")),
                         )
                         .child(ghost_button(
                             "恢复此模式默认",
@@ -725,7 +616,7 @@ pub(crate) fn appearance_page(
     let mut size_card = card_base().flex().flex_col().gap_2().child(
         div()
             .text_size(px(12.5))
-            .child("尺寸".to_string()),
+            .child(crate::i18n::text("尺寸")),
     );
     size_card = size_card.child(
         div()
@@ -740,12 +631,12 @@ pub(crate) fn appearance_page(
                     .flex()
                     .flex_col()
                     .gap_0p5()
-                    .child(div().text_size(px(12.0)).child("窗口长度"))
+                    .child(div().text_size(px(12.0)).child(crate::i18n::text("窗口长度")))
                     .child(
                         div()
                             .text_size(px(10.5))
                             .text_color(rgb(c.text_sub))
-                            .child("横向任务栏调整宽度"),
+                            .child(crate::i18n::text("横向任务栏调整宽度")),
                     ),
             )
             .child(
@@ -789,17 +680,17 @@ pub(crate) fn appearance_page(
                     .flex()
                     .flex_col()
                     .gap_0p5()
-                    .child(div().text_size(px(12.0)).child("整体缩放"))
+                    .child(div().text_size(px(12.0)).child(crate::i18n::text("整体缩放")))
                     .child(
                         div()
                             .text_size(px(10.5))
                             .text_color(rgb(c.text_sub))
-                            .child(format!(
+                            .child(crate::i18n::text(format!(
                                 "字号 {:.0} · 封面 {:.0} · 间距 {:.0}",
                                 cfg.font_size * scale_f,
                                 cfg.cover_size * scale_f,
                                 cfg.cover_gap * scale_f
-                            )),
+                            ))),
                     ),
             )
             .child(
@@ -843,12 +734,12 @@ pub(crate) fn appearance_page(
                     .flex()
                     .flex_col()
                     .gap_0p5()
-                    .child(div().text_size(px(11.5)).child("高级尺寸微调"))
+                    .child(div().text_size(px(11.5)).child(crate::i18n::text("高级尺寸微调")))
                     .child(
                         div()
                             .text_size(px(10.5))
                             .text_color(rgb(c.text_sub))
-                            .child("字号 14 / 封面 34 / 间距 8；在整体缩放前生效"),
+                            .child(crate::i18n::text("字号 14 / 封面 34 / 间距 8；在整体缩放前生效")),
                     ),
             )
             .child(ghost_button(
@@ -890,12 +781,12 @@ pub(crate) fn appearance_page(
                             .flex()
                             .flex_col()
                             .gap_0p5()
-                            .child(div().text_size(px(12.0)).child("基础封面圆角"))
+                            .child(div().text_size(px(12.0)).child(crate::i18n::text("基础封面圆角")))
                             .child(
                                 div()
                                     .text_size(px(10.5))
                                     .text_color(rgb(c.text_sub))
-                                    .child("不超过封面大小的一半"),
+                                    .child(crate::i18n::text("不超过封面大小的一半")),
                             ),
                     )
                     .child(
@@ -938,7 +829,7 @@ pub(crate) fn appearance_page(
         .flex()
         .flex_col()
         .gap_1()
-        .child(div().text_size(px(12.5)).child("位置".to_string()));
+        .child(div().text_size(px(12.5)).child(crate::i18n::text("位置")));
     position_card = position_card.child(switch_row(
         "自动避让任务栏图标",
         "歌词自动避开任务栏已占用区域",
@@ -967,7 +858,7 @@ pub(crate) fn appearance_page(
             div()
                 .text_size(px(10.5))
                 .text_color(rgb(c.text_sub))
-                .child("悬浮窗口按住歌词区拖动摆放，位置自动记住。"),
+                .child(crate::i18n::text("悬浮窗口按住歌词区拖动摆放，位置自动记住。")),
         );
     }
     left_col = left_col.child(position_card);
@@ -977,7 +868,7 @@ pub(crate) fn appearance_page(
         .flex()
         .flex_col()
         .gap_1()
-        .child(div().text_size(px(12.5)).child("播放控制面板".to_string()));
+        .child(div().text_size(px(12.5)).child(crate::i18n::text("播放控制面板")));
     panel_card = panel_card.child(switch_row(
         "启用播放控制面板",
         "点击或悬停歌词时展开播放控制",
@@ -1033,8 +924,7 @@ pub(crate) fn appearance_page(
                     rgb(c.text_sub)
                 })
                 .cursor_pointer()
-                .on_mouse_down(
-                    gpui_kit::MouseButton::Left,
+                .id(gpui_kit::SharedString::new(format!("panel-trigger-{is_cover}"))).tab_index(0).focus_visible(|s| s.border_1().border_color(crate::settings::focus_color())).on_click(
                     cx.listener(move |_, _, _, cx| {
                         crate::config::with(false, |cfg| {
                             if is_cover {
@@ -1125,16 +1015,16 @@ pub(crate) fn appearance_page(
         .when(!narrow, |d| d.w(px(330.0)))
         .when(narrow, |d| d.w_full())
         .flex_none()
-        .child(div().text_size(px(13.0)).child("模式演示"))
+        .child(div().text_size(px(13.0)).child(crate::i18n::text("模式演示")))
         .child(div().w_full().aspect_ratio(aspect).rounded(px(7.0)).overflow_hidden()
             .bg(rgb(0x101013)).child(demo))
         .child(div().flex().flex_wrap().justify_between().gap_2()
-            .child(div().text_size(px(12.0)).child(if cfg.floating_mode { "悬浮窗口" } else { "任务栏嵌入" }))
+            .child(div().text_size(px(12.0)).child(crate::i18n::text(if cfg.floating_mode { "悬浮窗口" } else { "任务栏嵌入" })))
             .child(div().id("demo-replay").cursor_pointer().px_2().py_1().rounded(px(6.0)).border_1()
-                .border_color(rgba(c.card_border << 8 | 0xFF)).text_size(px(11.0)).child("⟳ 重播演示")
-                .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|this, _, window, cx| { this.demo.update(cx, |demo, cx| demo.replay(window, cx)); }))))
+                .border_color(rgba(c.card_border << 8 | 0xFF)).text_size(px(11.0)).child(crate::i18n::text("⟳ 重播演示"))
+                .tab_index(0).focus_visible(|s| s.border_1().border_color(crate::settings::focus_color())).on_click( cx.listener(|this, _, window, cx| { this.demo.update(cx, |demo, cx| demo.replay(window, cx)); }))))
         .child(div().text_size(px(11.0)).text_color(rgb(c.text_sub))
-            .child("打开页面或切换模式时播放一次；演示使用固定示例，实际效果请查看歌词窗口。"));
+            .child(crate::i18n::text("打开页面或切换模式时播放一次；演示使用固定示例，实际效果请查看歌词窗口。")));
     let section = std::rc::Rc::new(std::cell::Cell::new(None));
     let measure = section.clone();
     let preview = if narrow { preview.into_any_element() } else {
@@ -1286,7 +1176,7 @@ pub(crate) fn appearance_page(
                     div()
                         .text_size(px(10.5))
                         .text_color(rgb(c.text_sub))
-                        .child(format!(
+                        .child(crate::i18n::text(format!(
                             "{} {}",
                             typed_color,
                             if crate::config::normalize_hex_color(&typed_color).is_some() {
@@ -1294,7 +1184,7 @@ pub(crate) fn appearance_page(
                             } else {
                                 "（格式无效）"
                             }
-                        )),
+                        ))),
                 )
                 .into_any_element(),
         ),
@@ -1456,8 +1346,7 @@ pub(crate) fn typography_page(
                 .bg(settings::parse_hex_rgb(&value))
                 .cursor_pointer()
                 .hover(|s| s.border_color(rgb(c.text_main)))
-                .on_mouse_down(
-                    gpui_kit::MouseButton::Left,
+                .id(gpui_kit::SharedString::new(format!("appearance-color-{value}"))).tab_index(0).focus_visible(|s| s.border_1().border_color(crate::settings::focus_color())).on_click(
                     cx.listener(move |_, _, _, cx| {
                         crate::config::with(false, |cfg| {
                             cfg.foreground_color_mode = "Custom".into();
@@ -1482,7 +1371,7 @@ pub(crate) fn typography_page(
                 div()
                     .text_size(px(10.5))
                     .text_color(rgb(c.text_sub))
-                    .child(format!("当前前景色：{}", cfg.foreground_color)),
+                    .child(crate::i18n::text(format!("当前前景色：{}", cfg.foreground_color))),
             ),
     );
     col.into_any_element()
@@ -1523,8 +1412,7 @@ pub(crate) fn theme_page(cx: &mut Context<SettingsWindow>) -> gpui_kit::AnyEleme
                 .w(px(150.0))
                 .cursor_pointer()
                 .when(selected, |s| s.border_color(rgba(c.text_main << 8 | 0xFF)))
-                .on_mouse_down(
-                    gpui_kit::MouseButton::Left,
+                .id(gpui_kit::SharedString::new(format!("appearance-theme-{v}"))).tab_index(0).focus_visible(|s| s.border_1().border_color(crate::settings::focus_color())).on_click(
                     cx.listener(move |_, _, _, cx| {
                         crate::config::with(false, |cfg| cfg.tool_window_theme = v.clone());
                         cx.notify();
@@ -1559,7 +1447,7 @@ pub(crate) fn theme_page(cx: &mut Context<SettingsWindow>) -> gpui_kit::AnyEleme
                         } else {
                             rgb(c.text_sub)
                         })
-                        .child(label.to_string()),
+                        .child(crate::i18n::text(label)),
                 ),
         );
     }
@@ -1622,11 +1510,11 @@ pub(crate) fn theme_page(cx: &mut Context<SettingsWindow>) -> gpui_kit::AnyEleme
                         div()
                             .text_size(px(10.5))
                             .text_color(rgb(c.text_sub))
-                            .child(if selected {
+                            .child(crate::i18n::text(if selected {
                                 "当前色板".to_string()
                             } else {
                                 format!("{} 色", list.len())
-                            }),
+                            })),
                     ),
             );
         let mut swatch_row = div().flex().flex_row().gap_1();
@@ -1717,12 +1605,12 @@ pub(crate) fn display_page(cx: &mut Context<SettingsWindow>) -> gpui_kit::AnyEle
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .child(div().text_size(px(12.5)).child("已连接显示器"))
+                    .child(div().text_size(px(12.5)).child(crate::i18n::text("已连接显示器")))
                     .child(
                         div()
                             .text_size(px(10.5))
                             .text_color(rgb(c.text_sub))
-                            .child(if all_mode {
+                            .child(crate::i18n::text(if all_mode {
                                 format!(
                                     "已连接 {} 台显示器，歌词将在全部显示器显示。",
                                     displays.len()
@@ -1733,7 +1621,7 @@ pub(crate) fn display_page(cx: &mut Context<SettingsWindow>) -> gpui_kit::AnyEle
                                     selected.len(),
                                     displays.len()
                                 )
-                            }),
+                            })),
                     ),
             )
             .when(displays.is_empty(), |card| {
@@ -1741,7 +1629,7 @@ pub(crate) fn display_page(cx: &mut Context<SettingsWindow>) -> gpui_kit::AnyEle
                     div()
                         .text_size(px(11.0))
                         .text_color(rgb(c.text_sub))
-                        .child("未能枚举显示器，可稍后重试或直接编辑配置中的 selected_display_ids。"),
+                        .child(crate::i18n::text("未能枚举显示器，可稍后重试或直接编辑配置中的 selected_display_ids。")),
                 )
             }),
     );
@@ -1759,8 +1647,7 @@ pub(crate) fn display_page(cx: &mut Context<SettingsWindow>) -> gpui_kit::AnyEle
                 .gap_3()
                 .cursor_pointer()
                 .when(checked, |card| card.border_color(rgba(c.text_main << 8 | 0xFF)))
-                .on_mouse_down(
-                    gpui_kit::MouseButton::Left,
+                .id(gpui_kit::SharedString::new(format!("appearance-monitor-{value}"))).tab_index(0).focus_visible(|s| s.border_1().border_color(crate::settings::focus_color())).on_click(
                     cx.listener(move |_, _, _, cx| {
                         crate::config::with(true, |cfg| {
                             if let Some(pos) =
@@ -1782,18 +1669,18 @@ pub(crate) fn display_page(cx: &mut Context<SettingsWindow>) -> gpui_kit::AnyEle
                         .child(
                             div()
                                 .text_size(px(12.0))
-                                .child(format!("显示器 {} · {}", index + 1, id)),
+                                .child(crate::i18n::text(format!("显示器 {} · {}", index + 1, id))),
                         )
                         .child(
                             div()
                                 .text_size(px(10.5))
                                 .text_color(rgb(c.text_sub))
-                                .child(if primary {
+                                .child(crate::i18n::text(if primary {
                                     "主显示器 · 系统默认"
                                 } else {
                                     if checked { "已启用" } else { "未启用" }
                                 }
-                                .to_string()),
+                                .to_string())),
                         ),
                 )
                 .child(

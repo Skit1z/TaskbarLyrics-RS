@@ -4,6 +4,8 @@
 //! 以及版本信息 + 更新状态 + 开源技术的关于页。播放器选中状态只用于切换说明文案，
 //! 不写入 config，不改变实际的播放源设置。
 
+use gpui_kit::StatefulInteractiveElement;
+use gpui_kit::component::{button::{Button, ButtonVariants}, Disableable};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use gpui_kit as gpui;
@@ -45,52 +47,22 @@ const AMBER: u32 = 0xFBBF24;
 
 /// 幽灵按钮（次要操作）：描边 + 悬停高亮 + 真实点击动作。
 fn ghost_button(
-    label: &'static str,
-    cx: &mut Context<SettingsWindow>,
+    label: &'static str, cx: &mut Context<SettingsWindow>,
     action: impl Fn(&mut SettingsWindow, &mut Context<SettingsWindow>) + 'static,
 ) -> gpui::AnyElement {
-    gpui::div()
-        .id(SharedString::new(format!("ghost-{label}")))
-        .flex_none()
-        .px_3()
-        .py_1()
-        .rounded(px(6.0))
-        .border_1()
-        .border_color(rgba(colors().card_border << 8 | 0xFF))
-        .bg(rgb(colors().card_bg))
-        .cursor_pointer()
-        .hover(|s| s.bg(rgba(colors().sidebar_item_hover)))
-        .text_size(px(11.5))
-        .text_color(rgb(colors().text_main))
-        .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _, _, cx| {
-            action(this, cx);
-        }))
-        .child(label)
-        .into_any_element()
+    Button::new(SharedString::new(format!("ghost_button-{label}"))).label(crate::i18n::text(label)).ghost()
+        .disabled(matches!(label, "检查中…" | "下载中…" | "安装中…" | "重启中…" | "处理中…"))
+        .on_click(cx.listener(move |state, _, _, cx| action(state, cx))).into_any_element()
 }
 
 /// 主操作按钮（蓝色实心）+ 真实点击动作。
 fn primary_button(
-    label: &'static str,
-    cx: &mut Context<SettingsWindow>,
+    label: &'static str, cx: &mut Context<SettingsWindow>,
     action: impl Fn(&mut SettingsWindow, &mut Context<SettingsWindow>) + 'static,
 ) -> gpui::AnyElement {
-    gpui::div()
-        .id(SharedString::new(format!("primary-{label}")))
-        .flex_none()
-        .px_3()
-        .py_1()
-        .rounded(px(6.0))
-        .bg(rgb(0x2B7BD3))
-        .cursor_pointer()
-        .hover(|s| s.bg(rgb(0x3D8BE3)))
-        .text_size(px(11.0))
-        .text_color(rgb(0xFFFFFF))
-        .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _, _, cx| {
-            action(this, cx);
-        }))
-        .child(label)
-        .into_any_element()
+    Button::new(SharedString::new(format!("primary_button-{label}"))).label(crate::i18n::text(label)).primary()
+        .disabled(matches!(label, "检查中…" | "下载中…" | "安装中…" | "重启中…" | "处理中…"))
+        .on_click(cx.listener(move |state, _, _, cx| action(state, cx))).into_any_element()
 }
 
 /// 圆形播放器图标：内嵌原版 PlayerIcons 资源，而不是文字首字母。
@@ -135,7 +107,7 @@ pub(crate) fn getting_started_page(narrow: bool, cx: &mut Context<SettingsWindow
                 gpui::div()
                     .text_size(px(14.0))
                     .text_color(rgb(c.text_main))
-                    .child("选择播放器"),
+                    .child(crate::i18n::text("选择播放器")),
             )
             .child(
                 gpui::div()
@@ -174,7 +146,7 @@ pub(crate) fn getting_started_page(narrow: bool, cx: &mut Context<SettingsWindow
                 gpui::div()
                     .text_size(px(11.5))
                     .text_color(rgb(c.text_sub))
-                    .child("搜索播放器…"),
+                    .child(crate::i18n::text("搜索播放器…")),
             ),
     );
 
@@ -198,7 +170,7 @@ pub(crate) fn getting_started_page(narrow: bool, cx: &mut Context<SettingsWindow
                 .rounded(px(6.0))
                 .when(active, |row| row.bg(rgba(c.selected_bg)))
                 .hover(|row| row.bg(rgba(c.sidebar_item_hover)))
-                .on_mouse_down(gpui::MouseButton::Left, move |_, window, _| {
+                .tab_index(0).focus_visible(|s| s.border_1().border_color(crate::settings::focus_color())).on_click( move |_, window, _| {
                     SELECTED_PLAYER.store(idx, Ordering::SeqCst);
                     window.refresh();
                 })
@@ -304,7 +276,7 @@ pub(crate) fn getting_started_page(narrow: bool, cx: &mut Context<SettingsWindow
                                 gpui::div()
                                     .text_size(px(10.5))
                                     .text_color(rgb(c.text_sub))
-                                    .child("选择播放器后查看对应配置说明"),
+                                    .child(crate::i18n::text("选择播放器后查看对应配置说明")),
                             ),
                     ),
             ),
@@ -333,7 +305,7 @@ pub(crate) fn getting_started_page(narrow: bool, cx: &mut Context<SettingsWindow
                     gpui::div()
                         .text_size(px(10.5))
                         .text_color(rgb(c.text_sub))
-                        .child(label),
+                        .child(crate::i18n::text(label)),
                 )
                 .child(
                     gpui::div()
@@ -351,7 +323,7 @@ pub(crate) fn getting_started_page(narrow: bool, cx: &mut Context<SettingsWindow
         gpui::div()
             .text_size(px(12.5))
             .text_color(rgb(c.text_main))
-            .child("配置步骤"),
+            .child(crate::i18n::text("配置步骤")),
     );
     let mut steps = gpui::div().flex().flex_col().gap_2();
     for (num, text) in [("1", step1), ("2", step2)] {
@@ -410,7 +382,7 @@ pub(crate) fn getting_started_page(narrow: bool, cx: &mut Context<SettingsWindow
         gpui::div()
             .text_size(px(10.5))
             .text_color(rgb(c.text_sub))
-            .child("选择仅用于查看说明，不改变播放器设置。"),
+            .child(crate::i18n::text("选择仅用于查看说明，不改变播放器设置。")),
     );
 
     gpui::div()
@@ -487,7 +459,7 @@ pub(crate) fn about_page(narrow: bool, cx: &mut Context<SettingsWindow>) -> gpui
                             gpui::div()
                                 .text_size(px(11.5))
                                 .text_color(rgb(c.text_sub))
-                                .child("任务栏歌词的 GPUI 原生重写版：单进程、低内存、逐词卡拉 OK。"),
+                                .child(crate::i18n::text("任务栏歌词的 GPUI 原生重写版：单进程、低内存、逐词卡拉 OK。")),
                         ),
                 )
                 .child(gpui::div().flex_1())
@@ -679,11 +651,11 @@ pub(crate) fn about_page(narrow: bool, cx: &mut Context<SettingsWindow>) -> gpui
                 gpui::div()
                     .text_size(px(11.5))
                     .text_color(rgb(c.text_sub))
-                    .child(if use_gh_proxy {
+                    .child(crate::i18n::text(if use_gh_proxy {
                         "下载通道：gh-proxy.org 镜像加速（失败自动回退直连）"
                     } else {
                         "下载通道：GitHub 官方直连（国内网络可开启 gh-proxy 加速）"
-                    }),
+                    })),
             )
             .child(ghost_button(
                 if use_gh_proxy { "关闭 gh-proxy 加速" } else { "开启 gh-proxy 加速" },
@@ -726,7 +698,7 @@ pub(crate) fn about_page(narrow: bool, cx: &mut Context<SettingsWindow>) -> gpui
                     gpui::div()
                         .text_size(px(10.5))
                         .text_color(rgb(c.text_sub))
-                        .child(label),
+                        .child(crate::i18n::text(label)),
                 )
                 .child(
                     gpui::div()
@@ -752,7 +724,7 @@ pub(crate) fn about_page(narrow: bool, cx: &mut Context<SettingsWindow>) -> gpui
                     gpui::div()
                         .text_size(px(10.5))
                         .text_color(rgb(c.text_sub))
-                        .child(label),
+                        .child(crate::i18n::text(label)),
                 )
                 .child(
                     gpui::div()

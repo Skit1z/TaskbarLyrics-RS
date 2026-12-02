@@ -1,18 +1,18 @@
 //! 常规 / 快捷键 / 单曲偏移 / 高级 页面（agent/general）。
 //! 视觉对齐原版 Web 设置页：深色卡片 + 行式设置 + 分段控件 + 危险按钮。
-use std::sync::atomic::{AtomicU8, Ordering};
+use gpui_kit::component::{button::{Button, ButtonVariants}, switch::Switch, menu::{DropdownMenu, PopupMenuItem}, WindowExt};
 
 use gpui_kit::component::input::Input;
 use gpui_kit::{
     div, px, rgb, rgba, AnyElement, Context, FontWeight, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, SharedString, Styled, Window, StatefulInteractiveElement,
+    ParentElement, SharedString, Styled, Window, StatefulInteractiveElement,
 };
 
 use crate::config::{TrackOffsetSort, TrackOffsetQuery};
 use crate::settings::{self, SettingsWindow};
 
 /// GPUI 的鼠标事件类型别名（保持 listener 闭包签名可读）。
-type MouseButtonEvent = gpui_kit::MouseDownEvent;
+type MouseButtonEvent = gpui_kit::ClickEvent;
 
 fn colors() -> settings::ToolColors {
     settings::colors()
@@ -45,14 +45,14 @@ fn card_with(title: &str, desc: &str, badge: Option<AnyElement>) -> gpui_kit::Di
                         .text_size(px(13.0))
                         .line_height(px(18.0))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(title.to_string()),
+                        .child(crate::i18n::text(title)),
                 )
                 .child(
                     div()
                         .text_size(px(11.0))
                         .line_height(px(15.0))
                         .text_color(rgb(c.text_sub))
-                        .child(desc.to_string()),
+                        .child(crate::i18n::text(desc)),
                 ),
         );
     if let Some(badge) = badge {
@@ -88,7 +88,7 @@ fn row(label: &str, desc: &str, control: AnyElement) -> AnyElement {
             div()
                 .text_size(px(12.0))
                 .line_height(px(16.0))
-                .child(label.to_string()),
+                .child(crate::i18n::text(label)),
         );
     if !desc.is_empty() {
         copy = copy.child(
@@ -96,7 +96,7 @@ fn row(label: &str, desc: &str, control: AnyElement) -> AnyElement {
                 .text_size(px(10.5))
                 .line_height(px(14.0))
                 .text_color(rgb(c.text_sub))
-                .child(desc.to_string()),
+                .child(crate::i18n::text(desc)),
         );
     }
     div()
@@ -129,35 +129,10 @@ fn badge(text: String, color: u32) -> AnyElement {
 }
 
 fn toggle(
-    on: bool,
-    id: impl Into<gpui_kit::ElementId>,
-    cx: &mut Context<SettingsWindow>,
-    action: impl Fn(&mut SettingsWindow, &MouseButtonEvent, &mut Window, &mut Context<SettingsWindow>) + 'static,
+    on: bool, id: impl Into<gpui_kit::ElementId>, cx: &mut Context<SettingsWindow>,
+    action: impl Fn(&mut SettingsWindow, &bool, &mut Window, &mut Context<SettingsWindow>) + 'static,
 ) -> AnyElement {
-    div()
-        .id(id)
-        .flex_none()
-        .w(px(36.0))
-        .h(px(20.0))
-        .rounded_full()
-        .flex()
-        .items_center()
-        .bg(if on {
-            rgb(colors().toggle_on)
-        } else {
-            rgb(colors().toggle_off)
-        })
-        .cursor_pointer()
-        .on_mouse_down(MouseButton::Left, cx.listener(action))
-        .child(
-            div()
-                .w(px(16.0))
-                .h(px(16.0))
-                .rounded_full()
-                .bg(rgb(0xFFFFFF))
-                .ml(if on { px(18.0) } else { px(2.0) }),
-        )
-        .into_any_element()
+    Switch::new(id).checked(on).accessibility_label(crate::i18n::text("设置开关")).on_change(cx.listener(action)).into_any_element()
 }
 
 #[derive(Clone, Copy)]
@@ -168,37 +143,12 @@ enum ButtonStyle {
 }
 
 fn button(
-    label: &str,
-    id: impl Into<gpui_kit::ElementId>,
-    style: ButtonStyle,
-    cx: &mut Context<SettingsWindow>,
+    label: &str, id: impl Into<gpui_kit::ElementId>, style: ButtonStyle, cx: &mut Context<SettingsWindow>,
     action: impl Fn(&mut SettingsWindow, &MouseButtonEvent, &mut Window, &mut Context<SettingsWindow>) + 'static,
 ) -> AnyElement {
-    let c = colors();
-    let (bg, hover, text) = match style {
-        ButtonStyle::Secondary => (rgb(0x2B7BD3), rgb(0x3D8BE3), rgb(0xFFFFFF)),
-        ButtonStyle::Ghost => (rgb(c.card_bg), rgb(0x3F3F46), rgb(c.text_main)),
-        ButtonStyle::Danger => (rgb(0x3A1E21), rgb(0x50272C), rgb(0xF87171)),
-    };
-    div()
-        .id(id)
-        .flex_none()
-        .px_3()
-        .py_1p5()
-        .rounded(px(6.0))
-        .border_1()
-        .border_color(match style {
-            ButtonStyle::Danger => rgba(0x80E5484D),
-            _ => rgba(c.card_border << 8 | 0xFF),
-        })
-        .bg(bg)
-        .text_size(px(11.0))
-        .text_color(text)
-        .cursor_pointer()
-        .hover(move |s| s.bg(hover))
-        .on_mouse_down(MouseButton::Left, cx.listener(action))
-        .child(label.to_string())
-        .into_any_element()
+    let button = Button::new(id).label(crate::i18n::text(label));
+    let button = match style {ButtonStyle::Danger => button.danger(), ButtonStyle::Ghost => button.ghost(), ButtonStyle::Secondary => button};
+    button.on_click(cx.listener(action)).into_any_element()
 }
 
 fn root() -> gpui_kit::Div {
@@ -225,7 +175,7 @@ pub(crate) fn general_page(cx: &mut Context<SettingsWindow>) -> AnyElement {
         toggle(startup, "general-startup", cx, |_, _, _, cx| {
             let now = !crate::startup::is_enabled();
             if let Err(error) = crate::startup::set_enabled(now) {
-                eprintln!("[settings] set startup failed: {error}");
+                crate::settings::feedback(format!("自启设置失败：{error}"));
             }
             cx.notify();
         }),
@@ -273,12 +223,12 @@ pub(crate) fn general_page(cx: &mut Context<SettingsWindow>) -> AnyElement {
                 })
                 .cursor_pointer()
                 .hover(|s| s.bg(rgba(colors().sidebar_item_hover)))
-                .on_mouse_down(MouseButton::Left, cx.listener(move |_, _, _, cx| {
+                .tab_index(0).focus_visible(|s| s.border_1().border_color(crate::settings::focus_color())).on_click( cx.listener(move |_, _, _, cx| {
                     crate::config::with(false, |c| c.tool_window_theme = value.to_string());
                     crate::settings::sync_component_theme(cx);
                     cx.notify();
                 }))
-                .child(label.to_string()),
+                .child(crate::i18n::text(label)),
         );
     }
     ui_card = ui_card.child(row(
@@ -287,37 +237,17 @@ pub(crate) fn general_page(cx: &mut Context<SettingsWindow>) -> AnyElement {
         segments.into_any_element(),
     ));
 
-    static LANGUAGE_INDEX: AtomicU8 = AtomicU8::new(0);
-    const LANGUAGES: [&str; 3] = ["自动检测", "简体中文", "English"];
-    let lang = LANGUAGES[(LANGUAGE_INDEX.load(Ordering::SeqCst) as usize).min(LANGUAGES.len() - 1)];
-    ui_card = ui_card.child(row(
-        "语言 Language",
-        "界面语言，默认跟随系统语言自动检测。",
-        div()
-            .id("general-language")
-            .flex_none()
-            .w(px(160.0))
-            .px_3()
-            .py_1p5()
-            .rounded(px(6.0))
-            .border_1()
-            .border_color(rgba(colors().card_border << 8 | 0xFF))
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .text_size(px(11.0))
-            .cursor_pointer()
-            .hover(|s| s.bg(rgb(0x3F3F46)))
-            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| {
-                let next = (LANGUAGE_INDEX.load(Ordering::SeqCst) + 1) % LANGUAGES.len() as u8;
-                LANGUAGE_INDEX.store(next, Ordering::SeqCst);
-                cx.notify();
-            }))
-            .child(lang.to_string())
-            .child("▾")
-            .into_any_element(),
-    ));
+    let preference = crate::config::peek(|c| c.ui_language.clone());
+    let language = crate::i18n::LANGUAGES.iter().find(|(id, _)| *id == preference).map(|(_, name)| *name).unwrap_or("自动检测");
+    ui_card = ui_card.child(row("语言 Language", "界面语言，默认跟随系统语言自动检测。",
+        Button::new("general-language").label(crate::i18n::text(language)).dropdown_menu(|mut menu, _, _| {
+            for (id, label) in crate::i18n::LANGUAGES {
+                menu = menu.item(PopupMenuItem::new(crate::i18n::text(label)).on_click(move |_, _, cx| {
+                    crate::config::with(false, |c| c.ui_language = id.to_string());
+                    crate::i18n::apply_preference(id); crate::tray::reload_language(); cx.refresh_windows();
+                }));
+            } menu
+        }).into_any_element()));
     col = col.child(ui_card);
     col.into_any_element()
 }
@@ -369,14 +299,8 @@ fn unregister_hotkey(action_id: i32) {
 }
 
 fn apply_hotkey_state() {
-    if hotkeys_enabled() {
-        if let Err(error) = crate::hotkeys::install() {
-            eprintln!("[settings] hotkey install failed: {error}");
-        }
-    } else {
-        for action in crate::hotkeys::MediaHotkeyAction::ALL {
-            unregister_hotkey(action.id());
-        }
+    if let Err(error) = crate::hotkeys::install() {
+        crate::tray::notify_info("快捷键设置失败", &error.to_string());
     }
 }
 
@@ -577,7 +501,7 @@ fn offset_cell(label: &str, value: i64) -> AnyElement {
             div()
                 .text_size(px(10.0))
                 .text_color(rgb(c.text_sub))
-                .child(label.to_string()),
+                .child(crate::i18n::text(label)),
         )
         .child(
             div()
@@ -615,9 +539,9 @@ pub(crate) fn offset_page(
     // 当前歌曲 + 三列偏移摘要
     let mut current_card = card(
         "当前歌曲",
-        "偏移按歌曲与歌词来源分别保存，播放同一首歌时优先于全局偏移。",
+        "偏移按歌曲和歌词源分别保存，修改后会立即应用。",
     );
-    let track = crate::netease::MATCH_STATE.lock().unwrap().clone();
+    let track = crate::smtc::ACTIVE_TRACK.lock().unwrap().clone().unwrap_or_default();
     if track.title.is_empty() {
         current_card = current_card.child(
             div()
@@ -630,33 +554,23 @@ pub(crate) fn offset_page(
                 .child(
                     div()
                         .text_size(px(12.0))
-                        .child("等待播放".to_string()),
+                        .child(crate::i18n::text("等待播放")),
                 )
                 .child(
                     div()
                         .text_size(px(10.5))
                         .text_color(rgb(colors().text_sub))
-                        .child("播放任意歌曲后即可在此调整它的单曲偏移。"),
+                        .child(crate::i18n::text("播放任意歌曲后即可在此调整它的单曲偏移。")),
                 )
                 .into_any_element(),
         );
     } else {
-        let source_app = crate::smtc::APP_IDS
-            .lock()
-            .unwrap()
-            .first()
-            .cloned()
-            .unwrap_or_default();
-        let duration = crate::netease::track_duration_ms();
-        let key = crate::config::Config::track_key(&track.title, &track.artist, &source_app);
-        let player_offset = crate::config::peek(|c| c.offset_ms);
-        let track_offset = crate::config::track_offset_for(&key).unwrap_or(0);
+        let source_app = track.source.clone();
+        let duration = track.duration_ms;
+        let player_offset = crate::config::player_offset_for(&source_app);
+        let track_offset = crate::config::track_offset_for_lyrics(&track.title, &track.artist, &source_app, &track.lyric_source);
         let effective = player_offset + track_offset;
-        let lyric_source = if track.candidates.is_empty() {
-            "搜索中".to_string()
-        } else {
-            "网易云".to_string()
-        };
+        let lyric_source = track.lyric_source.clone();
         let identity = div()
             .flex()
             .flex_col()
@@ -672,7 +586,7 @@ pub(crate) fn offset_page(
                 div()
                     .text_size(px(10.5))
                     .text_color(rgb(colors().text_sub))
-                    .child(format!(
+                    .child(crate::i18n::text(format!(
                         "{} · {}",
                         if track.artist.is_empty() {
                             "未知歌手"
@@ -680,7 +594,7 @@ pub(crate) fn offset_page(
                             &track.artist
                         },
                         format_duration(duration)
-                    )),
+                    ))),
             )
             .child(
                 div()
@@ -809,10 +723,13 @@ pub(crate) fn offset_page(
             0x60A5FA,
         )),
     );
-    const SOURCES: [(&str, &str); 6] = [
+    const SOURCES: [(&str, &str); 9] = [
         ("全部来源", "All"),
         ("网易云", "Netease"),
         ("本地", "Local"),
+        ("QQ 音乐", "QqMusic"),
+        ("酷狗音乐", "Kugou"),
+        ("LRCLIB", "Lrclib"),
         ("网易云播放器", "cloudmusic"),
         ("QQ 音乐播放器", "qqmusic"),
         ("Spotify", "spotify"),
@@ -832,26 +749,23 @@ pub(crate) fn offset_page(
         .find(|(_, v)| *v == this.offset_sort)
         .map(|(l, _)| *l)
         .unwrap_or("最近修改");
-    let dropdown = |id: &'static str, label: String| {
-        div()
-            .id(id)
-            .flex_none()
-            .w(px(120.0))
-            .px_2p5()
-            .py_1p5()
-            .rounded(px(6.0))
-            .border_1()
-            .border_color(rgba(colors().card_border << 8 | 0xFF))
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .text_size(px(11.0))
-            .cursor_pointer()
-            .hover(|s| s.bg(rgba(colors().sidebar_item_hover)))
-            .child(label)
-            .child("▾")
-    };
+    let weak = cx.entity().downgrade();
+    let source_menu = Button::new("offset-source-dropdown").label(crate::i18n::text(source_label)).dropdown_menu({let weak = weak.clone(); move |mut menu, _, _| {
+        for (label, value) in SOURCES {
+            let weak = weak.clone();
+            menu = menu.item(PopupMenuItem::new(crate::i18n::text(label)).on_click(move |_, _, cx| {
+                let _ = weak.update(cx, |state, cx| {state.offset_source = value.into(); state.offset_page = 1; cx.notify();});
+            }));
+        } menu
+    }});
+    let sort_menu = Button::new("offset-sort-dropdown").label(crate::i18n::text(sort_label)).dropdown_menu(move |mut menu, _, _| {
+        for (label, value) in SORTS {
+            let weak = weak.clone();
+            menu = menu.item(PopupMenuItem::new(crate::i18n::text(label)).on_click(move |_, _, cx| {
+                let _ = weak.update(cx, |state, cx| {state.offset_sort = value; state.offset_page = 1; cx.notify();});
+            }));
+        } menu
+    });
     let toolbar = div()
         .flex()
         .flex_row()
@@ -863,30 +777,7 @@ pub(crate) fn offset_page(
         .px_4()
         .py_3()
         .child(div().flex_1().min_w(px(160.0)).child(Input::new(&this.offset_search)))
-        .child(
-            dropdown("offset-source-dropdown", source_label.to_string())
-                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                    let current = SOURCES
-                        .iter()
-                        .position(|(_, v)| *v == this.offset_source)
-                        .unwrap_or(0);
-                    this.offset_source = SOURCES[(current + 1) % SOURCES.len()].1.to_string();
-                    this.offset_page = 1;
-                    cx.notify();
-                })),
-        )
-        .child(
-            dropdown("offset-sort-dropdown", sort_label.to_string())
-                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                    let current = SORTS
-                        .iter()
-                        .position(|(_, v)| *v == this.offset_sort)
-                        .unwrap_or(0);
-                    this.offset_sort = SORTS[(current + 1) % SORTS.len()].1;
-                    this.offset_page = 1;
-                    cx.notify();
-                })),
-        );
+        .child(source_menu).child(sort_menu);
     list_card = list_card.child(toolbar.into_any_element());
 
     if page.entries.is_empty() {
@@ -901,21 +792,21 @@ pub(crate) fn offset_page(
                 .child(
                     div()
                         .text_size(px(12.0))
-                        .child(if page.unfiltered_count == 0 {
+                        .child(crate::i18n::text(if page.unfiltered_count == 0 {
                             "还没有配置过单曲偏移"
                         } else {
                             "没有匹配的记录"
-                        }),
+                        })),
                 )
                 .child(
                     div()
                         .text_size(px(10.5))
                         .text_color(rgb(colors().text_sub))
-                        .child(if page.unfiltered_count == 0 {
+                        .child(crate::i18n::text(if page.unfiltered_count == 0 {
                             "在上方当前歌曲处调整，或从托盘菜单修改偏移。"
                         } else {
                             "换个关键词或来源试试。"
-                        }),
+                        })),
                 )
                 .into_any_element(),
         );
@@ -932,11 +823,11 @@ pub(crate) fn offset_page(
                 .border_color(rgba(colors().card_border << 8 | 0x80))
                 .text_size(px(10.0))
                 .text_color(rgb(colors().text_sub))
-                .child(div().flex_1().child("歌曲"))
-                .child(div().w(px(90.0)).child("歌词来源"))
-                .child(div().w(px(80.0)).child("偏移"))
-                .child(div().w(px(90.0)).child("最近修改"))
-                .child(div().w(px(150.0)).child("操作"))
+                .child(div().flex_1().child(crate::i18n::text("歌曲")))
+                .child(div().w(px(90.0)).child(crate::i18n::text("歌词来源")))
+                .child(div().w(px(80.0)).child(crate::i18n::text("偏移")))
+                .child(div().w(px(90.0)).child(crate::i18n::text("最近修改")))
+                .child(div().w(px(150.0)).child(crate::i18n::text("操作")))
                 .into_any_element(),
         );
         for entry in &page.entries {
@@ -1027,17 +918,17 @@ pub(crate) fn offset_page(
                             .child(
                                 div()
                                     .text_size(px(11.5))
-                                    .child(if title.is_empty() {
+                                    .child(crate::i18n::text(if title.is_empty() {
                                         "未知歌曲".to_string()
                                     } else {
                                         title.clone()
-                                    }),
+                                    })),
                             )
                             .child(
                                 div()
                                     .text_size(px(10.0))
                                     .text_color(rgb(colors().text_sub))
-                                    .child(format!(
+                                    .child(crate::i18n::text(format!(
                                         "{} · {} · {}",
                                         if artist.is_empty() {
                                             "未知歌手"
@@ -1046,7 +937,7 @@ pub(crate) fn offset_page(
                                         },
                                         source_name(&source_app),
                                         format_duration((duration * 1000.0) as u64)
-                                    )),
+                                    ))),
                             ),
                     )
                     .child(
@@ -1119,9 +1010,16 @@ pub(crate) fn offset_page(
                 "offset-clear-all",
                 ButtonStyle::Danger,
                 cx,
-                |_, _, _, cx| {
-                    let _ = crate::config::save_track_offsets(Vec::new());
-                    cx.notify();
+                |_, _, window, cx| {
+                    window.open_alert_dialog(cx, |dialog, _, _| dialog.confirm()
+                        .title(crate::i18n::text("清除全部单曲偏移？"))
+                        .description(crate::i18n::text("这会删除所有已保存的单曲偏移，无法撤销。播放器偏移不受影响。"))
+                        .button_props(gpui_kit::component::dialog::DialogButtonProps::default().ok_text(crate::i18n::text("清除全部偏移")).cancel_text(crate::i18n::text("取消")))
+                        .on_ok(|_, _, cx| {
+                            if crate::config::save_track_offsets(Vec::new()) {
+                                crate::settings::feedback("已清除全部单曲偏移。"); cx.refresh_windows(); true
+                            } else {crate::settings::feedback("无法保存偏移，请检查配置目录权限。"); cx.refresh_windows(); false}
+                        }));
                 },
             ))
             .into_any_element(),
@@ -1170,8 +1068,8 @@ pub(crate) fn advanced_page(cx: &mut Context<SettingsWindow>) -> AnyElement {
         "清除缓存不会删除应用设置或已保存的单曲偏移。",
     );
     maintenance = maintenance.child(row(
-        "歌词与封面缓存",
-        "清除后首次匹配歌词与封面可能稍慢。",
+        "歌词缓存",
+        "清除后首次匹配歌词可能稍慢。",
         button(
             "清除缓存",
             "advanced-clear-cache",

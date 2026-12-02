@@ -125,8 +125,44 @@ pub struct SpectrumTuningParams {
     pub bar_opacity: f64,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct ProviderPreference {
+    pub source: crate::online_sources::LyricSource,
+    pub enabled: bool,
+}
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct PlayerSettings {
+    #[serde(default)]
+    pub offset_ms: i64,
+    #[serde(default)]
+    pub providers: Vec<ProviderPreference>,
+}
+impl PlayerSettings {
+    pub fn for_player(key: &str) -> Self {
+        use crate::online_sources::LyricSource;
+        // Original PlayerSourceSettings promotes the player's own online provider.
+        let own = match key.to_ascii_lowercase().as_str() {"qqmusic" => Some(LyricSource::QqMusic), "netease" => Some(LyricSource::Netease), "kugou" => Some(LyricSource::Kugou), _ => None};
+        let mut order = vec![LyricSource::QqMusic, LyricSource::Kugou, LyricSource::Netease, LyricSource::Lrclib];
+        if let Some(own) = own {order.retain(|s| *s != own); order.insert(0, own);}
+        Self {offset_ms: 0, providers: order.into_iter().map(|source| ProviderPreference {source, enabled: true}).collect()}
+    }
+    pub fn enabled_sources(&self) -> Vec<crate::online_sources::LyricSource> {
+        self.providers.iter().filter(|p| p.enabled).map(|p| p.source).collect()
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Config {
+    #[serde(default)]
+    pub ui_language: String,
+    #[serde(default = "default_true")]
+    pub enable_local_lyrics: bool,
+    #[serde(default)]
+    pub player_settings: BTreeMap<String, PlayerSettings>,
+    #[serde(default)]
+    pub player_icons: BTreeMap<String, String>,
+    #[serde(default)]
+    pub source_enabled: BTreeMap<String, bool>,
     #[serde(default)]
     pub floating_mode: bool,
     #[serde(default)]
@@ -192,6 +228,11 @@ pub struct Config {
     /// SMTC 来源优先级（AppId 小写关键字，如 "cloudmusic"），靠前优先
     #[serde(default)]
     pub source_order: Vec<String>,
+    /// Distinguish an explicit empty selection from legacy defaults.
+    #[serde(default)]
+    pub source_order_custom: bool,
+    #[serde(default)]
+    pub custom_sources: BTreeMap<String, String>,
     /// 手动匹配记忆（歌词匹配页）
     #[serde(default)]
     pub lyric_overrides: Vec<LyricOverride>,
@@ -449,6 +490,11 @@ impl Default for Appearance {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            ui_language: String::new(),
+            enable_local_lyrics: true,
+            player_settings: BTreeMap::new(),
+            player_icons: BTreeMap::new(),
+            source_enabled: BTreeMap::new(),
             floating_mode: false,
             floating_locked: false,
             hide_when_idle: false,
@@ -474,6 +520,8 @@ impl Default for Config {
             background_opacity: default_bg_opacity(),
             show_border: false,
             source_order: Vec::new(),
+            source_order_custom: false,
+            custom_sources: BTreeMap::new(),
             lyric_overrides: Vec::new(),
             local_lyrics_dir: None,
             spectrum_mode: 0,
@@ -526,6 +574,42 @@ impl Default for Config {
 }
 
 impl Config {
+    pub fn player_key(&self, app: &str) -> String {
+        self.custom_sources.keys().find(|key| key.eq_ignore_ascii_case(app)).cloned()
+            .unwrap_or_else(|| crate::smtc::normalize_source(app))
+    }
+    pub fn player_preferences(&self, app: &str) -> PlayerSettings {
+        let key = self.player_key(app);
+        let mut settings = self.player_settings.get(&key).cloned().unwrap_or_else(|| PlayerSettings::for_player(&key));
+        if settings.providers.len() != 4 || crate::online_sources::LyricSource::ALL.iter().any(|source| settings.providers.iter().filter(|p| p.source == *source).count() != 1) {
+            settings.providers = PlayerSettings::for_player(&key).providers;
+        }
+        settings.offset_ms = settings.offset_ms.clamp(-5000, 5000);
+        settings
+    }
+    pub fn source_keys(&self) -> Vec<String> {
+        let mut keys = self.source_order.clone();
+        for key in crate::smtc::BUILT_IN_SOURCES.iter().map(|s| s.to_string()).chain(self.custom_sources.keys().cloned()) {
+            if !keys.iter().any(|v| v.eq_ignore_ascii_case(&key)) { keys.push(key); }
+        }
+        keys
+    }
+    pub fn source_is_enabled(&self, key: &str) -> bool {
+        self.source_enabled.get(key).copied().unwrap_or_else(|| {
+            if self.source_order_custom || !self.source_order.is_empty() {
+                self.source_order.iter().any(|v| v.eq_ignore_ascii_case(key))
+            } else { !key.eq_ignore_ascii_case("Browser") }
+        })
+    }
+    pub fn materialize_sources(&mut self) {
+        let keys = self.source_keys();
+        for key in &keys {let on = self.source_is_enabled(key); self.source_enabled.insert(key.clone(), on);}
+        self.source_order = keys;
+        self.source_order_custom = true;
+    }
+    pub fn effective_source_order(&self) -> Vec<String> {
+        self.source_keys().into_iter().filter(|key| self.source_is_enabled(key)).collect()
+    }
     /// 归一化匹配键：小写、把全半角/多余空白折成单空格。
     pub fn override_key(title: &str, artist: &str) -> String {
         fn norm(s: &str) -> String {
@@ -545,6 +629,11 @@ impl Config {
             s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
         }
         format!("{}|{}|{}", norm(title), norm(artist), norm(source_app))
+    }
+
+    pub fn lyric_offset_key(title: &str, artist: &str, source_app: &str, lyric_source: &str) -> String {
+        if lyric_source.is_empty() {Self::track_key(title, artist, source_app)}
+        else {format!("{}|{}", Self::track_key(title, artist, source_app), lyric_source.to_ascii_lowercase())}
     }
 
     /// 原版 NormalizeControlPanelTriggers：至少保留一个可触发区域。
@@ -615,7 +704,6 @@ pub fn resolve_tool_window_theme(theme: &str, system_light: bool) -> ToolTheme {
 pub fn hotkey_binding_label(bindings: &BTreeMap<String, String>, action_id: i32) -> String {
     bindings
         .get(&action_id.to_string())
-        .filter(|label| crate::hotkeys::parse_binding(label).is_some())
         .cloned()
         .unwrap_or_else(|| {
             crate::hotkeys::MediaHotkeyAction::from_id(action_id)
@@ -637,12 +725,13 @@ pub fn resolved_hotkey_bindings(
 ) -> Vec<(crate::hotkeys::MediaHotkeyAction, crate::hotkeys::HotkeyBinding)> {
     crate::hotkeys::MediaHotkeyAction::ALL
         .into_iter()
-        .map(|action| {
+        .filter_map(|action| {
+            if !crate::hotkeys::binding_enabled(bindings, action.id()) { return None; }
             let binding = bindings
                 .get(&action.id().to_string())
                 .and_then(|label| crate::hotkeys::parse_binding(label))
-                .unwrap_or_else(|| crate::hotkeys::default_binding(action));
-            (action, binding)
+                .or_else(|| (!bindings.contains_key(&action.id().to_string())).then(|| crate::hotkeys::default_binding(action)))?;
+            Some((action, binding))
         })
         .collect()
 }
@@ -1008,6 +1097,9 @@ pub fn paginate_track_offsets(entries: &[TrackOffsetEntry], query: TrackOffsetQu
 }
 
 fn track_offsets_dir() -> PathBuf {
+    #[cfg(test)]
+    let dir = std::env::temp_dir().join(format!("taskbar-lyrics-unit-tests-{}", std::process::id()));
+    #[cfg(not(test))]
     let dir = std::env::var("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|_| std::env::temp_dir());
@@ -1094,7 +1186,7 @@ pub fn set_track_offset(
     offset_ms: i64,
 ) -> Vec<TrackOffsetEntry> {
     upsert_track_offset(TrackOffsetEntry {
-        key: Config::track_key(title, artist, source_app),
+        key: Config::lyric_offset_key(title, artist, source_app, lyric_source),
         title: title.to_string(),
         artist: artist.to_string(),
         source_app: source_app.to_string(),
@@ -1120,6 +1212,25 @@ pub fn track_offset_for(key: &str) -> Option<i64> {
         .map(|e| e.offset_ms)
 }
 
+pub fn player_offset_for(source: &str) -> i64 {
+    peek(|c| c.player_preferences(source).offset_ms.clamp(-5000, 5000))
+}
+pub fn effective_offset_for(title: &str, artist: &str, source: &str) -> i64 {
+    player_offset_for(source) + track_offset_for(&Config::track_key(title, artist, source))
+        .unwrap_or_else(|| peek(|c| c.offset_ms))
+}
+
+pub fn track_offset_for_lyrics(title: &str, artist: &str, source: &str, lyric_source: &str) -> i64 {
+    let entries = load_track_offsets();
+    let key = Config::lyric_offset_key(title, artist, source, lyric_source);
+    let legacy = Config::track_key(title, artist, source);
+    entries.iter().find(|e| e.key == key).or_else(|| entries.iter().find(|e| e.key == legacy))
+        .map(|e| e.offset_ms).unwrap_or_else(|| peek(|c| c.offset_ms)).clamp(-5000, 5000)
+}
+pub fn effective_offset_for_lyrics(title: &str, artist: &str, source: &str, lyric_source: &str) -> i64 {
+    player_offset_for(source) + track_offset_for_lyrics(title, artist, source, lyric_source)
+}
+
 /// 供纯 IO 调用方手动推进 revision（例如只读显示不需要）。
 pub fn bump_revision() {
     REVISION.fetch_add(1, Ordering::SeqCst);
@@ -1135,6 +1246,9 @@ fn slot() -> &'static Mutex<Config> {
 }
 
 fn config_path() -> PathBuf {
+    #[cfg(test)]
+    let dir = std::env::temp_dir().join(format!("taskbar-lyrics-unit-tests-{}", std::process::id()));
+    #[cfg(not(test))]
     let dir = std::env::var("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|_| std::env::temp_dir());
@@ -1143,12 +1257,17 @@ fn config_path() -> PathBuf {
 
 /// 启动载入：读盘失败（无文件/损坏）用默认值；随后推进各运行原子量。
 pub fn load() {
-    let mut cfg = Config::default();
-    if let Ok(text) = std::fs::read_to_string(config_path()) {
-        if let Ok(parsed) = serde_json::from_str::<Config>(&text) {
-            cfg = parsed;
+    let mut cfg = load_config_from(&config_path());
+    for icon in cfg.player_icons.values_mut() {
+        if icon.starts_with("data:image/") {
+            *icon = icon.split_once(',').and_then(|(header, data)| {
+                ["data:image/png;base64", "data:image/jpeg;base64", "data:image/webp;base64"].contains(&header)
+                    .then(|| crate::online_sources::base64_decode(data)).flatten()
+            }).and_then(|bytes| crate::icons::import_player_icon(&bytes).ok()).unwrap_or_default();
         }
     }
+    cfg.player_icons.retain(|_, path| !path.is_empty());
+    crate::i18n::apply_preference(&cfg.ui_language);
     // 字体家族是全局呈现状态：启动载入后同步一次（不可用的系统字体由 fonts 回退内置）。
     crate::fonts::set_family(&cfg.font_family);
     apply_atomics(&cfg);
@@ -1197,43 +1316,66 @@ pub fn with<R>(sync_atomics: bool, f: impl FnOnce(&mut Config) -> R) -> R {
     r
 }
 
-fn schedule_save(cfg: Config) {
-    use std::sync::{Condvar, OnceLock};
-    static WRITER: OnceLock<(Mutex<Option<Config>>, Condvar)> = OnceLock::new();
-    let pair = WRITER.get_or_init(|| {
-        let pair = (Mutex::new(None::<Config>), Condvar::new());
-        std::thread::Builder::new()
-            .name("config-writer".into())
-            .spawn(|| {
-                let Some((lock, cvar)) = WRITER.get() else { return; };
-                loop {
-                    let mut pending = lock.lock().unwrap();
-                    while pending.is_none() {
-                        pending = cvar.wait(pending).unwrap();
-                    }
-                    drop(pending);
-                    // 合并 150ms 内的连续滑杆/开关改动为一次落盘
-                    std::thread::sleep(std::time::Duration::from_millis(150));
-                    if let Some(latest) = lock.lock().unwrap().take() {
-                        save(&latest);
-                    }
-                }
-            })
-            .ok();
-        pair
+// One serialized writer owns disk access. It reads the latest model after coalescing,
+// so concurrent callers cannot enqueue an older snapshot over a newer setting.
+static SAVE_SIGNAL: OnceLock<std::sync::mpsc::Sender<()>> = OnceLock::new();
+static SAVE_LOCK: Mutex<()> = Mutex::new(());
+static SAVE_ERROR: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn save_error() -> Option<String> { SAVE_ERROR.lock().unwrap().clone() }
+
+fn schedule_save(_cfg: Config) {
+    let sender = SAVE_SIGNAL.get_or_init(|| {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let started = std::thread::Builder::new().name("config-writer".into()).spawn(move || {
+            while receiver.recv().is_ok() {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                while receiver.try_recv().is_ok() {}
+                let _ = flush();
+            }
+        });
+        if let Err(error) = started { *SAVE_ERROR.lock().unwrap() = Some(error.to_string()); }
+        sender
     });
-    *pair.0.lock().unwrap() = Some(cfg);
-    pair.1.notify_one();
+    if sender.send(()).is_err() { let _ = flush(); }
 }
 
-fn save(cfg: &Config) {
-    let path = config_path();
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+/// Serialize with the background writer and persist the current model before exit.
+pub fn flush() -> anyhow::Result<()> {
+    let _guard = SAVE_LOCK.lock().unwrap();
+    let cfg = peek(Clone::clone);
+    let result = save_config_to(&config_path(), &cfg);
+    *SAVE_ERROR.lock().unwrap() = result.as_ref().err().map(ToString::to_string);
+    result
+}
+
+fn load_config_from(path: &std::path::Path) -> Config {
+    let read = |p: &std::path::Path| std::fs::read(p).ok().and_then(|bytes| serde_json::from_slice::<Config>(&bytes).ok());
+    if let Some(cfg) = read(path) { return cfg; }
+    if path.exists() {
+        // Preserve the damaged file even if the next user action writes new settings.
+        let _ = std::fs::copy(path, path.with_extension(format!("damaged-{}.json", now_millis())));
+        *SAVE_ERROR.lock().unwrap() = Some("配置文件损坏，已保留副本并尝试恢复备份。".into());
     }
-    if let Ok(text) = serde_json::to_string_pretty(cfg) {
-        let _ = std::fs::write(&path, text);
+    read(&path.with_extension("json.bak")).unwrap_or_default()
+}
+
+fn save_config_to(path: &std::path::Path, cfg: &Config) -> anyhow::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() { std::fs::create_dir_all(parent)?; }
+    let text = serde_json::to_vec_pretty(cfg)?;
+    let temporary = path.with_extension("json.tmp");
+    let mut file = std::fs::File::create(&temporary)?;
+    file.write_all(&text)?;
+    file.sync_all()?;
+    drop(file);
+    if let Ok(old) = std::fs::read(path) {
+        if serde_json::from_slice::<Config>(&old).is_ok() {
+            std::fs::write(path.with_extension("json.bak"), old)?;
+        }
     }
+    std::fs::rename(temporary, path)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1499,11 +1641,12 @@ mod tests {
             )
         );
         assert!(crate::hotkeys::conflicting_actions(&resolved_hotkey_bindings(&bindings)).is_empty());
-        // 缺失/损坏的条目在解析时回落到默认绑定。
+        // Missing entries use defaults; explicitly invalid/unassigned entries stay unregistered.
         bindings.remove("5");
         bindings.insert("6".into(), "not a binding".into());
         assert_eq!(hotkey_binding_label(&bindings, 5), "Alt+Shift+T");
-        assert_eq!(resolved_hotkey_bindings(&bindings)[5].1, crate::hotkeys::default_binding(crate::hotkeys::MediaHotkeyAction::ToggleWordScanning));
+        assert_eq!(hotkey_binding_label(&bindings, 6), "not a binding");
+        assert!(!resolved_hotkey_bindings(&bindings).iter().any(|(a, _)| *a == crate::hotkeys::MediaHotkeyAction::ToggleWordScanning));
 
         // 手工写坏的冲突表可以被"重置"逐步修复。
         let mut broken = default_hotkey_bindings();
@@ -1511,5 +1654,106 @@ mod tests {
         assert!(crate::hotkeys::conflicting_actions(&resolved_hotkey_bindings(&broken)).len() >= 2);
         assert!(set_hotkey_binding(&mut broken, 4, "Alt+Shift+D"));
         assert!(crate::hotkeys::conflicting_actions(&resolved_hotkey_bindings(&broken)).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod interaction_regressions {
+    use super::*;
+    use crate::{hotkeys::MediaHotkeyAction, online_sources::LyricSource};
+
+    #[test]
+    fn clearing_one_shortcut_preserves_other_bindings_and_disabled_flags() {
+        let mut labels = default_hotkey_bindings();
+        labels.insert("6".into(), "".into());
+        assert_eq!(hotkey_binding_label(&labels, 6), "");
+        let active = resolved_hotkey_bindings(&labels);
+        assert_eq!(active.len(), 8);
+        assert!(!active.iter().any(|(a, _)| *a == MediaHotkeyAction::ToggleWordScanning));
+        labels.insert("__enabled_1__".into(), "0".into());
+        assert_eq!(resolved_hotkey_bindings(&labels).len(), 7);
+        let loaded: BTreeMap<String, String> = serde_json::from_str(&serde_json::to_string(&labels).unwrap()).unwrap();
+        assert!(!crate::hotkeys::binding_enabled(&loaded, 1));
+        labels.insert("__global_enabled__".into(), "0".into());
+        assert!(resolved_hotkey_bindings(&labels).is_empty());
+    }
+
+    #[test]
+    fn disabling_every_player_stays_empty_and_reenabling_keeps_priority() {
+        let mut cfg = Config::default();
+        cfg.materialize_sources();
+        let priority = cfg.source_order.clone();
+        for key in cfg.source_keys() {cfg.source_enabled.insert(key, false);}
+        assert!(cfg.effective_source_order().is_empty());
+        let mut loaded: Config = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert!(loaded.effective_source_order().is_empty());
+        loaded.source_enabled.insert("Netease".into(), true);
+        assert_eq!(loaded.effective_source_order(), vec!["Netease"]);
+        assert_eq!(loaded.source_order, priority);
+        assert!(!Config::default().effective_source_order().iter().any(|k| k == "Browser"));
+    }
+
+    #[test]
+    fn adding_real_session_preserves_enabled_players_and_independent_preferences() {
+        let mut cfg = Config::default();
+        cfg.materialize_sources();
+        let previous = cfg.effective_source_order();
+        let id = "Example.MediaPlayer!App".to_string();
+        cfg.custom_sources.insert(id.clone(), "My player".into());
+        cfg.source_order.push(id.clone()); cfg.source_enabled.insert(id.clone(), false);
+        assert_eq!(cfg.effective_source_order(), previous);
+        cfg.source_enabled.insert(id.clone(), true);
+        assert_eq!(&cfg.effective_source_order()[..previous.len()], previous);
+        let mut preference = PlayerSettings::for_player("");
+        preference.offset_ms = 350; preference.providers.reverse(); preference.providers[0].enabled = false;
+        cfg.player_settings.insert(id.clone(), preference.clone());
+        cfg.ui_language = "Zh-Hant".into(); cfg.enable_local_lyrics = false;
+        let loaded: Config = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(loaded.player_key(&id), id);
+        assert_eq!(loaded.player_preferences(&id).providers, preference.providers);
+        assert_eq!(loaded.player_preferences(&id).offset_ms, 350);
+        assert_eq!(loaded.player_preferences("QQMusic.exe").offset_ms, 0);
+        assert_eq!(loaded.ui_language, "Zh-Hant"); assert!(!loaded.enable_local_lyrics);
+    }
+
+    #[test]
+    fn provider_defaults_match_original_player_source_settings() {
+        assert_eq!(PlayerSettings::for_player("Spotify").enabled_sources(), vec![LyricSource::QqMusic, LyricSource::Kugou, LyricSource::Netease, LyricSource::Lrclib]);
+        assert_eq!(PlayerSettings::for_player("Netease").enabled_sources()[0], LyricSource::Netease);
+        assert_eq!(PlayerSettings::for_player("Kugou").enabled_sources()[0], LyricSource::Kugou);
+        let mut cfg = Config::default();
+        cfg.player_settings.insert("Netease".into(), PlayerSettings {offset_ms: i64::MAX, providers: Vec::new()});
+        assert_eq!(cfg.player_preferences("cloudmusic.exe").offset_ms, 5000);
+        assert_eq!(cfg.player_preferences("cloudmusic.exe").providers.len(), 4);
+    }
+
+    #[test]
+    fn track_offsets_distinguish_player_and_lyric_provider() {
+        let key = Config::lyric_offset_key("Song", "Artist", "QQMusic", "Netease");
+        assert_ne!(key, Config::lyric_offset_key("Song", "Artist", "QQMusic", "Local"));
+        assert_ne!(key, Config::lyric_offset_key("Song", "Artist", "Spotify", "Netease"));
+        assert_eq!(key, Config::lyric_offset_key(" song ", "artist", "qqmusic", "NETEASE"));
+    }
+
+    #[test]
+    fn atomic_config_replacement_recovers_last_valid_backup() {
+        let path = config_path().with_file_name("backup-regression.json");
+        let mut cfg = Config {font_size: 17.0, ..Config::default()};
+        save_config_to(&path, &cfg).unwrap();
+        cfg.font_size = 21.0; save_config_to(&path, &cfg).unwrap();
+        assert_eq!(load_config_from(&path).font_size, 21.0);
+        std::fs::write(&path, "{interrupted").unwrap();
+        assert_eq!(load_config_from(&path).font_size, 17.0);
+        assert!(std::fs::read_dir(path.parent().unwrap()).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with("backup-regression.damaged-")));
+    }
+
+    #[test]
+    fn queued_settings_are_durable_before_exit_flush_returns() {
+        let original = peek(Clone::clone);
+        with(false, |c| c.font_size = 37.0);
+        flush().unwrap();
+        let loaded: Config = serde_json::from_slice(&std::fs::read(config_path()).unwrap()).unwrap();
+        assert_eq!(loaded.font_size, 37.0);
+        with(false, |c| *c = original); flush().unwrap();
     }
 }

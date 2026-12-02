@@ -140,7 +140,7 @@ pub fn sync(visible: bool, dpi: f32) {
         } else {
             rect.left + margin
         };
-        let y = rect.top + margin;
+        let y = rect.top + crate::overlay::cover_vertical_offset((rect.bottom - rect.top) as f32, cover as f32).round() as i32;
         let target = (x, y, cover, cover);
         let already_shown = IsWindowVisible(unlock).as_bool();
         let unchanged = LAST_TARGET_RECT.lock().ok().is_some_and(|g| *g == Some(target));

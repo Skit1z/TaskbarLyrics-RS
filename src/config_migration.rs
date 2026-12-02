@@ -24,7 +24,23 @@ pub fn migrate() {
 
     let target = config_path();
     if target.exists() {
-        return; // 新配置已存在：绝不覆盖
+        // Backfill only newly implemented features; never overwrite an existing Rust preference.
+        let Ok(bytes) = std::fs::read(&target) else {return;};
+        let Ok(mut current) = serde_json::from_slice::<Value>(&bytes) else {return;};
+        let Some(object) = current.as_object_mut() else {return;};
+        let mut changed = false;
+        for key in ["ui_language", "enable_local_lyrics", "player_settings", "custom_sources", "player_icons", "source_enabled"] {
+            if !object.contains_key(key) {
+                if let Some(value) = mapped.get(key) {object.insert(key.into(), value.clone()); changed = true;}
+            }
+        }
+        if changed {
+            if let Ok(bytes) = serde_json::to_vec_pretty(&current) {
+                let temporary = target.with_extension("json.migrate.tmp");
+                if std::fs::write(&temporary, bytes).is_ok() {let _ = std::fs::copy(&target, target.with_extension("json.bak")); let _ = std::fs::rename(temporary, target);}
+            }
+        }
+        return;
     }
     if let Some(parent) = target.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -66,7 +82,8 @@ pub fn map_legacy(root: &Value) -> Value {
     copy_bool(&mut out, root, "ShowLyricsOnStartup", "lyrics_visible");
     copy_bool(&mut out, root, "ShowLyricTranslation", "show_translation");
     copy_bool(&mut out, root, "EnableWordScanning", "word_scan");
-    copy_bool(&mut out, root, "EnableNetease", "search_fallback");
+    copy_bool(&mut out, root, "EnableLocalLyrics", "enable_local_lyrics");
+    if let Some(value) = root.get("UiLanguage").and_then(Value::as_str) {out.insert("ui_language".into(), json!(crate::i18n::normalize(value)));}
     copy_bool(&mut out, root, "ShowCover", "show_cover");
     copy_bool(&mut out, root, "SingleLineLyrics", "single_line");
     copy_bool(&mut out, root, "ShowBackground", "show_background");
@@ -87,6 +104,44 @@ pub fn map_legacy(root: &Value) -> Value {
         if !names.is_empty() {
             out.insert("source_order".into(), json!(names));
         }
+    }
+    if root.get("SourceRecognitionOrder").is_some() || root.as_object().is_some_and(|o| o.keys().any(|k| k.starts_with("Enable"))) {
+        let mut enabled = Map::new();
+        for source in crate::smtc::BUILT_IN_SOURCES {
+            let legacy = format!("Enable{source}");
+            enabled.insert(source.into(), json!(root.get(&legacy).and_then(Value::as_bool).unwrap_or(source != "Browser")));
+        }
+        if let Some(custom) = root.get("CustomPlayerSources").and_then(Value::as_array) {
+            for item in custom {if let Some(id) = item.get("SourceAppUserModelId").and_then(Value::as_str) {enabled.insert(id.into(), json!(item.get("Enabled").and_then(Value::as_bool).unwrap_or(true)));}}
+        }
+        out.insert("source_enabled".into(), enabled.into());
+    }
+    if let Some(custom) = root.get("CustomPlayerSources").and_then(Value::as_array) {
+        let mut names = Map::new(); let mut icons = Map::new();
+        for item in custom {
+            if let Some(id) = item.get("SourceAppUserModelId").and_then(Value::as_str) {
+                names.insert(id.into(), json!(item.get("DisplayName").and_then(Value::as_str).unwrap_or(id)));
+                if let Some(icon) = item.get("IconDataUrl").and_then(Value::as_str).filter(|s| !s.is_empty()) {icons.insert(id.into(), json!(icon));}
+            }
+        }
+        out.insert("custom_sources".into(), names.into()); out.insert("player_icons".into(), icons.into());
+    }
+    if let Some(players) = root.get("PlayerSources").and_then(Value::as_object) {
+        let mut preferences = Map::new();
+        for (key, settings) in players {
+            let mut prefs = crate::config::PlayerSettings::for_player(key);
+            prefs.offset_ms = settings.get("LyricOffsetMilliseconds").and_then(Value::as_i64).unwrap_or(0).clamp(-5000, 5000);
+            if let Some(list) = settings.get("LyricProviders").and_then(Value::as_array) {
+                let mapped: Vec<_> = list.iter().filter_map(|p| {
+                    use crate::online_sources::LyricSource;
+                    let source = match p.get("ProviderId")?.as_str()?.to_ascii_lowercase().as_str() {"qqmusic" => LyricSource::QqMusic, "netease" => LyricSource::Netease, "kugou" => LyricSource::Kugou, "lrclib" => LyricSource::Lrclib, _ => return None};
+                    Some(crate::config::ProviderPreference {source, enabled: p.get("Enabled").and_then(Value::as_bool).unwrap_or(true)})
+                }).collect();
+                if mapped.len() == 4 && crate::online_sources::LyricSource::ALL.iter().all(|s| mapped.iter().filter(|p| p.source == *s).count() == 1) {prefs.providers = mapped;}
+            }
+            preferences.insert(key.clone(), serde_json::to_value(prefs).unwrap());
+        }
+        out.insert("player_settings".into(), preferences.into());
     }
     if let Some(folders) = get(root, "LocalMusicFolders", "local_lyrics_dir").and_then(Value::as_array) {
         if let Some(first) = folders.iter().find_map(Value::as_str) {
@@ -187,6 +242,28 @@ fn copy_float(out: &mut Map<String, Value>, root: &Value, legacy: &str, snake: &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn maps_original_language_player_offsets_source_trust_and_custom_identity() {
+        let original = json!({
+            "UiLanguage": "Zh-Hant", "EnableLocalLyrics": false, "EnableBrowser": false,
+            "EnableNetease": false,
+            "CustomPlayerSources": [{"SourceAppUserModelId": "example!App", "DisplayName": "Example", "Enabled": false}],
+            "PlayerSources": {"QQMusic": {"LyricOffsetMilliseconds": 250, "LyricProviders": [
+                {"ProviderId":"LRCLIB", "Enabled":false}, {"ProviderId":"Netease", "Enabled":true},
+                {"ProviderId":"QQMusic", "Enabled":true}, {"ProviderId":"Kugou", "Enabled":true}
+            ]}}
+        });
+        let cfg: crate::config::Config = serde_json::from_value(map_legacy(&original)).unwrap();
+        assert_eq!(cfg.ui_language, "Zh-Hant"); assert!(!cfg.enable_local_lyrics);
+        assert!(!cfg.source_is_enabled("Netease")); assert!(!cfg.source_is_enabled("example!App"));
+        assert_eq!(cfg.custom_sources["example!App"], "Example");
+        let preferences = cfg.player_preferences("QQMusic.exe");
+        assert_eq!(preferences.offset_ms, 250);
+        assert_eq!(preferences.providers[0].source, crate::online_sources::LyricSource::Lrclib);
+        assert!(!preferences.providers[0].enabled);
+        assert!(cfg.search_fallback); // Disabling a player does not disable title matching globally.
+    }
 
     #[test]
     fn maps_legacy_keys_to_config_fields() {

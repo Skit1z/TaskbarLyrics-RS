@@ -283,6 +283,8 @@ fn disk_cache_policy() -> crate::lyric_cache::CachePolicy {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct CachedLyrics {
+    #[serde(default)]
+    source: String,
     /// 产生结果的歌曲 ID（本地歌词为 None）。
     song_id: Option<u64>,
     lyrics: Lyrics,
@@ -291,11 +293,13 @@ struct CachedLyrics {
 /// Same disk payload, borrowing the shared document instead of cloning every word.
 #[derive(Serialize)]
 struct CachedLyricsRef<'a> {
+    source: &'a str,
     song_id: Option<u64>,
     lyrics: &'a Lyrics,
 }
 
 struct MemoryEntry {
+    source: String,
     lyrics: Arc<Lyrics>,
     song_id: Option<u64>,
 }
@@ -314,7 +318,11 @@ fn insert_memory(cache: &mut HashMap<String, MemoryEntry>, key: String, entry: M
 }
 
 fn store_cache(key: &str, lyrics: Arc<Lyrics>, song_id: Option<u64>) {
+    store_cache_from(key, lyrics, song_id, "Netease");
+}
+fn store_cache_from(key: &str, lyrics: Arc<Lyrics>, song_id: Option<u64>, source: &str) {
     let entry = MemoryEntry {
+        source: source.to_string(),
         lyrics: lyrics.clone(),
         song_id,
     };
@@ -326,6 +334,7 @@ fn store_cache(key: &str, lyrics: Arc<Lyrics>, song_id: Option<u64>) {
     let policy = disk_cache_policy();
     let now = crate::lyric_cache::now_secs();
     let payload = CachedLyricsRef {
+        source,
         song_id,
         lyrics: &lyrics,
     };
@@ -367,6 +376,7 @@ pub fn cache_get(key: &str) -> Option<Arc<Lyrics>> {
         &mut cache,
         key.to_string(),
         MemoryEntry {
+            source: cached.source,
             lyrics: lyrics.clone(),
             song_id: cached.song_id,
         },
@@ -391,6 +401,7 @@ fn cache_get_checked(key: &str, remembered_id: Option<u64>) -> Option<Arc<Lyrics
         &mut cache,
         key.to_string(),
         MemoryEntry {
+            source: cached.source,
             lyrics: lyrics.clone(),
             song_id: cached.song_id,
         },
@@ -405,6 +416,11 @@ fn cache_id_conflicts(cached: Option<u64>, remembered: Option<u64>) -> bool {
     }
 }
 
+pub fn source_for(lyrics: &Arc<Lyrics>) -> String {
+    LYRICS_CACHE.lock().unwrap().values().find(|entry| Arc::ptr_eq(&entry.lyrics, lyrics))
+        .map(|entry| entry.source.clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| "Unknown".into())
+}
+
 pub fn cache_put(key: String, lyrics: Arc<Lyrics>) {
     store_cache(&key, lyrics, None);
 }
@@ -412,7 +428,11 @@ pub fn cache_put(key: String, lyrics: Arc<Lyrics>) {
 /// 高级页"清除缓存"：清空内存缓存及磁盘上的歌词缓存文件。
 pub fn clear_cache() {
     LYRICS_CACHE.lock().unwrap().clear();
-    let _ = crate::lyric_cache::clear(&disk_cache_dir());
+    let directory = disk_cache_dir();
+    let removed = crate::lyric_cache::clear(&directory);
+    let remaining = crate::lyric_cache::list_entries(&directory).len();
+    crate::settings::feedback(if remaining == 0 {format!("歌词缓存已清除（{removed} 项）。")}
+        else {format!("部分歌词缓存无法删除（剩余 {remaining} 项），请检查目录权限。")});
 }
 
 // ===== 匹配诊断（高级页"查找歌词"） =====
@@ -1303,6 +1323,7 @@ pub(crate) fn collect_candidates(
 // ===== 取词链 =====
 
 struct FetchOutcome {
+    source: String,
     song_id: Option<u64>,
     lyrics: Lyrics,
 }
@@ -1330,18 +1351,28 @@ pub fn fetch_lyrics_blocking(
     artist: &str,
     song_id: Option<u64>,
 ) -> Option<Arc<Lyrics>> {
-    let key = crate::config::Config::override_key(title, artist);
+    fetch_lyrics_for_source(title, artist, song_id, "")
+}
+
+pub fn fetch_lyrics_for_source(title: &str, artist: &str, song_id: Option<u64>, source: &str) -> Option<Arc<Lyrics>> {
+    let (preferences, local_enabled, directory) = crate::config::peek(|c| (c.player_preferences(source), c.enable_local_lyrics, c.local_lyrics_dir.clone()));
+    // Automatic cache entries are scoped by source selection, including disabled providers.
+    let key = format!("{}|{}|{}|{:?}|{}|{:?}", crate::config::Config::override_key(title, artist), source, local_enabled, preferences.providers, SEARCH_FALLBACK.load(Ordering::SeqCst), directory);
     let remembered = crate::config::peek(|c| c.override_for(title, artist).map(|o| o.song_id));
     if let Some(hit) = cache_get_checked(&key, remembered) {
         return Some(hit);
     }
-    let fetched = fetch_uncached(title, artist, song_id)?;
+    let fetched = fetch_uncached_with_sources(title, artist, song_id, &preferences.enabled_sources(), local_enabled)?;
     let lyrics = Arc::new(fetched.lyrics);
-    store_cache(&key, lyrics.clone(), fetched.song_id);
+    store_cache_from(&key, lyrics.clone(), fetched.song_id, &fetched.source);
     Some(lyrics)
 }
 
 fn fetch_uncached(title: &str, artist: &str, song_id: Option<u64>) -> Option<FetchOutcome> {
+    fetch_uncached_with_sources(title, artist, song_id, &crate::config::PlayerSettings::for_player("").enabled_sources(), crate::config::peek(|c| c.enable_local_lyrics))
+}
+
+fn fetch_uncached_with_sources(title: &str, artist: &str, song_id: Option<u64>, sources: &[crate::online_sources::LyricSource], local_enabled: bool) -> Option<FetchOutcome> {
     let duration_ms = track_duration_ms();
     let remembered = crate::config::peek(|c| c.override_for(title, artist).map(|o| o.song_id));
 
@@ -1350,21 +1381,24 @@ fn fetch_uncached(title: &str, artist: &str, song_id: Option<u64>) -> Option<Fet
         if let Some(id) = remembered {
             if let Some(lyrics) = fetch_lyric_by_id(id).await {
                 return Some(FetchOutcome {
+                    source: "Netease".into(),
                     song_id: Some(id),
                     lyrics,
                 });
             }
         }
-        if let Some(lyrics) = local_lyrics(title, artist) {
+        if let Some(lyrics) = local_enabled.then(|| local_lyrics(title, artist)).flatten() {
             return Some(FetchOutcome {
+                source: "Local".into(),
                 song_id: remembered,
                 lyrics,
             });
         }
-        if remembered.is_none() {
+        if remembered.is_none() && sources.first() == Some(&crate::online_sources::LyricSource::Netease) {
             if let Some(id) = song_id {
                 if let Some(lyrics) = fetch_lyric_by_id(id).await {
                     return Some(FetchOutcome {
+                        source: "Netease".into(),
                         song_id: Some(id),
                         lyrics,
                     });
@@ -1385,7 +1419,7 @@ fn fetch_uncached(title: &str, artist: &str, song_id: Option<u64>) -> Option<Fet
     let query = crate::online_sources::SearchQuery::new(title, artist, duration_ms);
     let report = crate::lyric_resolution::resolve_online_blocking(
         query,
-        &crate::online_sources::LyricSource::ALL,
+        sources,
     );
     let hit = report.best?;
     let source_id = if hit.source() == crate::online_sources::LyricSource::Netease {
@@ -1395,6 +1429,7 @@ fn fetch_uncached(title: &str, artist: &str, song_id: Option<u64>) -> Option<Fet
         remembered
     };
     Some(FetchOutcome {
+        source: format!("{:?}", hit.source()),
         song_id: source_id,
         lyrics: hit.lyrics,
     })
@@ -1519,6 +1554,7 @@ mod tests {
         let lyrics = crate::lyrics::build("[00:01.00]line", "", "");
         let key = "unit-test-cache-key";
         let payload = CachedLyrics {
+            source: "Netease".into(),
             song_id: Some(42),
             lyrics,
         };
