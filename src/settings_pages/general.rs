@@ -1,6 +1,6 @@
 //! 常规 / 快捷键 / 单曲偏移 / 高级 页面（agent/general）。
 //! 视觉对齐原版 Web 设置页：深色卡片 + 行式设置 + 分段控件 + 危险按钮。
-use gpui_kit::component::{button::{Button, ButtonVariants}, switch::Switch, menu::{DropdownMenu, PopupMenuItem}, WindowExt};
+use gpui_kit::component::{button::{Button, ButtonVariants}, switch::Switch, WindowExt};
 
 use gpui_kit::component::input::Input;
 use gpui_kit::prelude::FluentBuilder;
@@ -160,7 +160,7 @@ fn root() -> gpui_kit::Div {
 // 常规
 // ============================================================================
 
-pub(crate) fn general_page(cx: &mut Context<SettingsWindow>) -> AnyElement {
+pub(crate) fn general_page(window: &mut gpui_kit::Window, cx: &mut Context<SettingsWindow>) -> AnyElement {
     let startup = crate::startup::is_enabled();
     let theme = crate::config::peek(|c| c.tool_window_theme.clone());
     let mut col = root();
@@ -239,16 +239,21 @@ pub(crate) fn general_page(cx: &mut Context<SettingsWindow>) -> AnyElement {
     ));
 
     let preference = crate::config::peek(|c| c.ui_language.clone());
-    let language = crate::i18n::LANGUAGES.iter().find(|(id, _)| *id == preference).map(|(_, name)| *name).unwrap_or("自动检测");
-    ui_card = ui_card.child(row("语言 Language", "界面语言，默认跟随系统语言自动检测。",
-        Button::new("general-language").label(crate::i18n::text(language)).dropdown_menu(|mut menu, _, _| {
-            for (id, label) in crate::i18n::LANGUAGES {
-                menu = menu.item(PopupMenuItem::new(crate::i18n::text(label)).on_click(move |_, _, cx| {
-                    crate::config::with(false, |c| c.ui_language = id.to_string());
-                    crate::i18n::apply_preference(id); crate::tray::reload_language(); cx.refresh_windows();
-                }));
-            } menu
-        }).into_any_element()));
+    let language = super::choice(
+        "语言 Language",
+        crate::i18n::LANGUAGES.iter().map(|&(id, label)| (label, id.to_owned())),
+        Some(&preference),
+        160.0,
+        window,
+        cx,
+        |id, cx| {
+            crate::config::with(false, |c| c.ui_language = id.clone());
+            crate::i18n::apply_preference(&id);
+            crate::tray::reload_language();
+            cx.refresh_windows();
+        },
+    );
+    ui_card = ui_card.child(row("语言 Language", "界面语言，默认跟随系统语言自动检测。", language));
     col = col.child(ui_card);
     col.into_any_element()
 }
@@ -519,6 +524,7 @@ fn offset_cell(label: &str, value: i64) -> AnyElement {
 
 pub(crate) fn offset_page(
     this: &mut SettingsWindow,
+    window: &mut gpui_kit::Window,
     cx: &mut Context<SettingsWindow>,
 ) -> AnyElement {
     let narrow = this.content_width < 720.0;
@@ -741,32 +747,23 @@ pub(crate) fn offset_page(
         ("标题", TrackOffsetSort::Title),
         ("偏移", TrackOffsetSort::Offset),
     ];
-    let source_label = SOURCES
-        .iter()
-        .find(|(_, v)| *v == this.offset_source)
-        .map(|(l, _)| *l)
-        .unwrap_or("全部来源");
-    let sort_label = SORTS
-        .iter()
-        .find(|(_, v)| *v == this.offset_sort)
-        .map(|(l, _)| *l)
-        .unwrap_or("最近修改");
     let weak = cx.entity().downgrade();
-    let source_menu = Button::new("offset-source-dropdown").label(crate::i18n::text(source_label)).dropdown_menu({let weak = weak.clone(); move |mut menu, _, _| {
-        for (label, value) in SOURCES {
-            let weak = weak.clone();
-            menu = menu.item(PopupMenuItem::new(crate::i18n::text(label)).on_click(move |_, _, cx| {
-                let _ = weak.update(cx, |state, cx| {state.offset_source = value.into(); state.offset_page = 1; cx.notify();});
-            }));
-        } menu
-    }});
-    let sort_menu = Button::new("offset-sort-dropdown").label(crate::i18n::text(sort_label)).dropdown_menu(move |mut menu, _, _| {
-        for (label, value) in SORTS {
-            let weak = weak.clone();
-            menu = menu.item(PopupMenuItem::new(crate::i18n::text(label)).on_click(move |_, _, cx| {
-                let _ = weak.update(cx, |state, cx| {state.offset_sort = value; state.offset_page = 1; cx.notify();});
-            }));
-        } menu
+    let source_menu = super::choice("偏移来源", SOURCES.map(|(label, value)| (label, value.to_owned())), Some(&this.offset_source), 130.0, window, cx, {
+        let weak = weak.clone();
+        move |value, cx| {
+            let _ = weak.update(cx, |state, cx| {
+                state.offset_source = value;
+                state.offset_page = 1;
+                cx.notify();
+            });
+        }
+    });
+    let sort_menu = super::choice("排序", SORTS, Some(&this.offset_sort), 120.0, window, cx, move |value, cx| {
+        let _ = weak.update(cx, |state, cx| {
+            state.offset_sort = value;
+            state.offset_page = 1;
+            cx.notify();
+        });
     });
     let toolbar = div()
         .flex()

@@ -149,6 +149,16 @@ static LRESULT CALLBACK surface_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, 
         HeapFree(GetProcessHeap(), 0, surface);
         return DefSubclassProc(hwnd, msg, wp, lp);
     }
+    // The native STATIC control paints synchronously on text changes.
+    // Keep its text for NSIS, but let our buffered WM_PAINT draw it.
+    if (!surface->progress && msg == WM_SETTEXT && IsWindowVisible(hwnd)) {
+        LRESULT result;
+        DefWindowProcW(hwnd, WM_SETREDRAW, FALSE, 0);
+        result = DefSubclassProc(hwnd, msg, wp, lp);
+        DefWindowProcW(hwnd, WM_SETREDRAW, TRUE, 0);
+        InvalidateRect(hwnd, NULL, FALSE);
+        return result;
+    }
     if (msg == WM_ERASEBKGND) return 1;
     if (msg == WM_PAINT) {
         PAINTSTRUCT paint; HDC dc = BeginPaint(hwnd, &paint);

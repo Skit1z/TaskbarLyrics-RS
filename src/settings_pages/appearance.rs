@@ -289,21 +289,19 @@ where
 }
 
 /// 可展开选项列表；选择后即时生效并收起。
-fn dropdown_row(label: &'static str, options: Vec<(String, String)>, current: &str,
-    cx: &mut Context<SettingsWindow>, on_select: Arc<dyn Fn(String) + Send + Sync>) -> gpui_kit::AnyElement {
-    use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
-    let selected = current.to_string();
-    let display = options.iter().find(|(_, value)| value == current).map(|(name, _)| name.clone()).unwrap_or_else(|| current.to_string());
-    let weak = cx.entity().downgrade();
-    let control = Button::new(gpui_kit::SharedString::new(format!("appearance-choice-{label}")))
-        .label(crate::i18n::text(display)).dropdown_menu(move |mut menu, _, _| {
-            for (name, value) in options.iter().cloned() {
-                let apply = on_select.clone(); let weak = weak.clone();
-                menu = menu.item(PopupMenuItem::new(crate::i18n::text(name)).checked(value == selected).on_click(move |_, _, cx| {
-                    apply(value.clone()); let _ = weak.update(cx, |_, cx| cx.notify());
-                }));
-            } menu
-        }).into_any_element();
+fn dropdown_row(
+    label: &'static str,
+    mut options: Vec<(String, String)>,
+    current: &String,
+    window: &mut gpui_kit::Window,
+    cx: &mut Context<SettingsWindow>,
+    on_select: Arc<dyn Fn(String) + Send + Sync>,
+) -> gpui_kit::AnyElement {
+    if !options.iter().any(|(_, value)| value == current) {
+        options.push((current.clone(), current.clone()));
+    }
+    let control = super::choice(label, options, Some(current), 176.0, window, cx,
+        move |value, _| on_select(value));
     setting_row(label, "选择即时生效", control)
 }
 
@@ -402,6 +400,7 @@ fn color_swatch(value: &str, size: f32) -> gpui_kit::AnyElement {
 /// 显示与外观：模式选择、尺寸/位置/播放面板、模式演示、布局与文字样式。
 pub(crate) fn appearance_page(
     this: &mut SettingsWindow,
+    window: &mut gpui_kit::Window,
     cx: &mut Context<SettingsWindow>,
 ) -> gpui_kit::AnyElement {
     let c = settings::colors();
@@ -1119,6 +1118,7 @@ pub(crate) fn appearance_page(
             ("Consolas".to_string(), "Consolas".to_string()),
         ],
         &cfg.font_family,
+        window,
         cx,
         Arc::new(|v: String| {
             crate::fonts::set_family(&v);
@@ -1135,6 +1135,7 @@ pub(crate) fn appearance_page(
             ("粗体".to_string(), "Bold".to_string()),
         ],
         &cfg.font_weight,
+        window,
         cx,
         Arc::new(|v: String| crate::config::with(false, |cfg| cfg.font_weight = v)),
     ));
@@ -1148,6 +1149,7 @@ pub(crate) fn appearance_page(
             ("自定义".to_string(), "Custom".to_string()),
         ],
         &color_mode,
+        window,
         cx,
         Arc::new(|v: String| {
             crate::config::with(false, |cfg| {
@@ -1207,6 +1209,7 @@ pub(crate) fn appearance_page(
 /// 文字与颜色：字体家族、字重、前景色模式、自定义 hex 与预设色板。
 pub(crate) fn typography_page(
     this: &mut SettingsWindow,
+    window: &mut gpui_kit::Window,
     cx: &mut Context<SettingsWindow>,
 ) -> gpui_kit::AnyElement {
     let c = settings::colors();
@@ -1236,6 +1239,7 @@ pub(crate) fn typography_page(
                     ("Consolas".to_string(), "Consolas".to_string()),
                 ],
                 &cfg.font_family,
+                window,
                 cx,
                 Arc::new(|v: String| {
                     crate::fonts::set_family(&v);
@@ -1252,6 +1256,7 @@ pub(crate) fn typography_page(
                     ("粗体".to_string(), "Bold".to_string()),
                 ],
                 &cfg.font_weight,
+                window,
                 cx,
                 Arc::new(|v: String| crate::config::with(false, |cfg| cfg.font_weight = v)),
             ))
@@ -1283,6 +1288,7 @@ pub(crate) fn typography_page(
                     ("自定义".to_string(), "Custom".to_string()),
                 ],
                 &cfg.foreground_color_mode,
+                window,
                 cx,
                 Arc::new(|v: String| {
                     crate::config::with(false, |cfg| {

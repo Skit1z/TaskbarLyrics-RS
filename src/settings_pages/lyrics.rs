@@ -304,6 +304,7 @@ fn mode_card(
                 .flex_col()
                 .gap_0p5()
                 .flex_1()
+                .min_w_0()
                 .child(gpui::div().text_size(px(12.5)).child(title))
                 .child(
                     gpui::div()
@@ -312,7 +313,7 @@ fn mode_card(
                         .child(crate::i18n::text(desc)),
                 ),
         )
-        .child(radio_dot(selected))
+        .child(gpui::div().flex_none().child(radio_dot(selected)))
         .into_any_element()
 }
 
@@ -363,6 +364,7 @@ fn switch_row(
         .flex_row()
         .items_center()
         .justify_between()
+        .gap_2()
         .p_3()
         .rounded(px(8.0))
         .border_1()
@@ -372,7 +374,9 @@ fn switch_row(
                 .flex()
                 .flex_col()
                 .gap_0p5()
-                .child(gpui::div().text_size(px(12.5)).child(title))
+                .flex_1()
+                .min_w_0()
+                .child(gpui::div().text_size(px(12.5)).child(crate::i18n::text(title)))
                 .child(
                     gpui::div()
                         .text_size(px(11.0))
@@ -730,9 +734,9 @@ pub(crate) fn lyrics_page(narrow: bool, cx: &mut Context<SettingsWindow>) -> gpu
             .child(
                 gpui::div()
                     .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
+                    .flex_col()
+                    .items_start()
+                    .gap_2()
                     .child(
                         gpui::div()
                             .text_size(px(11.5))

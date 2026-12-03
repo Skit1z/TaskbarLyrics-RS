@@ -5,3 +5,6 @@ pub mod lyrics;
 pub mod appearance;
 pub mod general;
 pub mod spectrum;
+
+mod choice;
+use choice::choice;

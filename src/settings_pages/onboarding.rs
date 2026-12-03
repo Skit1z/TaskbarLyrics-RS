@@ -372,11 +372,8 @@ pub(crate) fn getting_started_page(narrow: bool, cx: &mut Context<SettingsWindow
                 if let Some(url) = setup_guide(key) { cx.open_url(url); }
                 else { crate::config::with(true, |c| c.lyrics_visible = true); cx.notify(); }
             }))
-            .child(ghost_button("跳过引导", cx, |this, cx| {
-                // 实际切换到「播放源」页，而不是只写日志。
-                this.page = 1;
-                cx.notify();
-            })),
+            .child(Button::new("skip-setup-guide").ghost().label(crate::i18n::text("跳过引导"))
+                .on_click(cx.listener(|this, _, window, cx| this.navigate(1, window, cx)))),
     );
     detail = detail.child(
         gpui::div()
@@ -398,7 +395,7 @@ pub(crate) fn getting_started_page(narrow: bool, cx: &mut Context<SettingsWindow
 }
 
 /// 关于：当前项目（TaskbarLyrics RS）的版本、目标与技术信息。
-pub(crate) fn about_page(narrow: bool, cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
+pub(crate) fn about_page(narrow: bool, window: &mut gpui::Window, cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
     let c = colors();
     let mut col = gpui::div().flex().flex_col().gap_3().mt_4();
 
@@ -645,31 +642,35 @@ pub(crate) fn about_page(narrow: bool, cx: &mut Context<SettingsWindow>) -> gpui
                 ),
         );
     }
-    let use_gh_proxy = crate::config::peek(|cfg| cfg.update_use_gh_proxy);
+    use crate::config::{Config, UpdateDownloadSource};
+    let source = crate::config::peek(Config::download_source);
     update_banner = update_banner.child(
         gpui::div()
             .flex()
+            .flex_wrap()
             .items_center()
             .justify_between()
             .gap_3()
             .pt_1()
-            .child(
-                gpui::div()
-                    .text_size(px(11.5))
-                    .text_color(rgb(c.text_sub))
-                    .child(crate::i18n::text(if use_gh_proxy {
-                        "下载通道：gh-proxy.org 镜像加速（失败自动回退直连）"
-                    } else {
-                        "下载通道：GitHub 官方直连（国内网络可开启 gh-proxy 加速）"
-                    })),
-            )
-            .child(ghost_button(
-                if use_gh_proxy { "关闭 gh-proxy 加速" } else { "开启 gh-proxy 加速" },
+            .child(gpui::div()
+                .text_size(px(11.5))
+                .text_color(rgb(c.text_sub))
+                .child(crate::i18n::text("下载加速")))
+            .child(super::choice(
+                "下载加速",
+                [
+                    ("无（GitHub 直连）", UpdateDownloadSource::Direct),
+                    ("gh-proxy.org", UpdateDownloadSource::GhProxy),
+                    ("GHFast (ghfast.top)", UpdateDownloadSource::GhFast),
+                ],
+                Some(&source),
+                180.0,
+                window,
                 cx,
-                move |_, cx| {
-                    crate::config::with(true, |cfg| cfg.update_use_gh_proxy = !use_gh_proxy);
-                    cx.notify();
-                },
+                |source, _| crate::config::with(false, |cfg| {
+                    cfg.update_download_source = Some(source);
+                    cfg.update_use_gh_proxy = source == UpdateDownloadSource::GhProxy;
+                }),
             )),
     );
     hero = hero.child(divider()).child(update_banner);

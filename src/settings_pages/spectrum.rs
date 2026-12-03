@@ -237,6 +237,7 @@ fn tool_button(
 /// 频谱调参页：23 个参数按原版分组，拖动/预设/单项重置全部即时写回 config。
 pub(crate) fn spectrum_tuning_page(
     this: &mut SettingsWindow,
+    window: &mut gpui::Window,
     cx: &mut Context<SettingsWindow>,
 ) -> gpui::AnyElement {
     // 预览自刷新（100ms，与调试窗口同频）；窗口关闭后自动停止，重开再拉起。
@@ -302,25 +303,24 @@ pub(crate) fn spectrum_tuning_page(
             ),
     );
 
-    let preset_label = preset
-        .map(|i| PRESETS[i].0.to_string())
-        .unwrap_or_else(|| "自定义".to_string());
     let mut toolbar = gpui::div()
         .flex()
         .flex_row()
         .items_center()
         .flex_wrap()
         .gap_2();
-    use gpui_kit::component::{button::Button, menu::{DropdownMenu, PopupMenuItem}};
     let weak = cx.entity().downgrade();
-    toolbar = toolbar.child(Button::new("spectrum-presets").label(crate::i18n::text(preset_label)).dropdown_menu(move |mut menu, _, _| {
-        for (index, (name, _)) in PRESETS.iter().enumerate() {
-            let weak = weak.clone();
-            menu = menu.item(PopupMenuItem::new(crate::i18n::text(name)).on_click(move |_, _, cx| {
-                let _ = weak.update_in(cx, |state, window, cx| apply_preset(index, state, window, cx));
-            }));
-        } menu
-    }));
+    toolbar = toolbar.child(super::choice(
+        "频谱预设",
+        PRESETS.iter().enumerate().map(|(index, (name, _))| (*name, index)),
+        preset.as_ref(),
+        150.0,
+        window,
+        cx,
+        move |index, cx| {
+            let _ = weak.update_in(cx, |state, window, cx| apply_preset(index, state, window, cx));
+        },
+    ));
     toolbar = toolbar.child(tool_button(
         if paused { "▶ 继续预览" } else { "⏸ 暂停预览" }.to_string(),
         paused,

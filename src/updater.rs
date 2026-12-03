@@ -674,17 +674,17 @@ fn download_update_with_progress(
     )
 }
 
-pub const GH_PROXY_PREFIX: &str = "https://gh-proxy.org/";
-
-/// 当启用 `gh-proxy` 加速通道时，为 GitHub 发布资产下载链接添加镜像前缀。
-pub fn apply_download_proxy(url: &str, use_gh_proxy: bool) -> String {
-    if use_gh_proxy
-        && (url.starts_with("https://github.com/")
-            || url.starts_with("https://objects.githubusercontent.com/"))
-    {
-        format!("{GH_PROXY_PREFIX}{url}")
+fn apply_download_proxy(url: &str, source: crate::config::UpdateDownloadSource) -> String {
+    use crate::config::UpdateDownloadSource;
+    let prefix = match source {
+        UpdateDownloadSource::Direct => return url.to_owned(),
+        UpdateDownloadSource::GhProxy => "https://gh-proxy.org/",
+        UpdateDownloadSource::GhFast => "https://ghfast.top/",
+    };
+    if url.starts_with("https://github.com/") || url.starts_with("https://objects.githubusercontent.com/") {
+        format!("{prefix}{url}")
     } else {
-        url.to_string()
+        url.to_owned()
     }
 }
 
@@ -707,8 +707,8 @@ fn download_asset_with_progress(
     let destination = directory.join(&asset_name);
     let part = directory.join(format!("{asset_name}.part"));
     let url = download_url.to_string();
-    let use_gh_proxy = crate::config::peek(|c| c.update_use_gh_proxy);
-    let proxied_url = apply_download_proxy(&url, use_gh_proxy);
+    let source = crate::config::peek(crate::config::Config::download_source);
+    let proxied_url = apply_download_proxy(&url, source);
     let user_agent = format!("{PRODUCT}/{current_version}");
     let part_for_download = part.clone();
     let progress_cb = std::sync::Arc::new(std::sync::Mutex::new((0u64, declared_size)));

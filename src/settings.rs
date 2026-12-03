@@ -3,6 +3,7 @@
 //! 所有控件直接写回 config 并推进 revision，`placeholder_body()` 仅作越界兜底。
 
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use gpui_kit as gpui;
 use gpui_kit::{
@@ -13,11 +14,60 @@ use gpui::prelude::FluentBuilder;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::StatefulInteractiveElement;
+use gpui_kit::base::Disableable;
 use gpui_kit::component::{button::{Button, ButtonVariants}, WindowExt};
 use crate::config::{SpectrumParam, TrackOffsetSort};
+use crate::motion::{ease_out_cubic, Easing, Motion};
 use crate::ui::{FLOATING_MODE, OVERLAY_WIDTH, SCALE_PERCENT};
 
 const SIDEBAR_W: f32 = 220.0;
+const COMPACT_SIDEBAR_W: f32 = 68.0;
+const SIDEBAR_BREAKPOINT: f32 = 800.0;
+const PAGE_ENTER: Duration = Duration::from_millis(200);
+const TITLE_OUT: Duration = Duration::from_millis(100);
+const TITLE_IN: Duration = Duration::from_millis(160);
+
+pub(crate) fn system_reduces_motion() -> bool {
+    use windows_core::BOOL;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    };
+
+    let mut enabled = BOOL(1);
+    let _ = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&mut enabled as *mut BOOL).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    !enabled.as_bool()
+}
+
+struct PageMotion {
+    started: Instant,
+    from_title: usize,
+    from_title_opacity: f32,
+    from_body_opacity: f32,
+    offset: f32,
+}
+
+impl PageMotion {
+    fn title(&self, now: Instant, page: usize) -> (usize, f32) {
+        let elapsed = now.saturating_duration_since(self.started);
+        if elapsed < TITLE_OUT {
+            (self.from_title, self.from_title_opacity * (1.0 - elapsed.as_secs_f32() / TITLE_OUT.as_secs_f32()))
+        } else {
+            (page, ease_out_cubic((elapsed - TITLE_OUT).as_secs_f32() / TITLE_IN.as_secs_f32()))
+        }
+    }
+
+    fn body(&self, now: Instant) -> (f32, f32) {
+        let progress = ease_out_cubic(now.saturating_duration_since(self.started).as_secs_f32() / PAGE_ENTER.as_secs_f32());
+        (self.offset * (1.0 - progress), self.from_body_opacity + (1.0 - self.from_body_opacity) * progress)
+    }
+}
 static FEEDBACK: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 pub fn feedback(message: impl Into<String>) { *FEEDBACK.lock().unwrap() = Some(message.into()); }
 pub(crate) fn focus_color() -> gpui::Rgba { rgb(colors().toggle_on) }
@@ -130,7 +180,12 @@ pub struct SettingsWindow {
     pub(crate) page: usize,
     pub(crate) demo: Entity<crate::demo::DemoView>,
     pub(crate) scroll: gpui::ScrollHandle,
-    pub(crate) sidebar_collapsed: bool,
+    sidebar_collapsed: bool,
+    sidebar_width: Motion,
+    sidebar_labels: Motion,
+    sidebar_auto_compact: bool,
+    page_motion: Option<PageMotion>,
+    page_heading: gpui::FocusHandle,
     pub(crate) content_narrow: bool,
     pub(crate) content_width: f32,
     pub(crate) appearance_sliders: Option<crate::settings_pages::appearance::PageSliders>,
@@ -452,6 +507,11 @@ impl SettingsWindow {
             demo: cx.new(|cx| crate::demo::DemoView::new(window, cx)),
             scroll: gpui::ScrollHandle::new(),
             sidebar_collapsed: false,
+            sidebar_width: Motion::new(SIDEBAR_W),
+            sidebar_labels: Motion::new(1.0),
+            sidebar_auto_compact: false,
+            page_motion: None,
+            page_heading: cx.focus_handle(),
             content_narrow: false,
             content_width: 900.0,
             appearance_sliders: None,
@@ -511,6 +571,30 @@ fn nav_icon(index: usize, color: u32) -> gpui::AnyElement {
         .into_any_element()
 }
 
+impl SettingsWindow {
+    pub(crate) fn navigate(&mut self, page: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page == page {
+            return;
+        }
+        let now = Instant::now();
+        self.page_motion = if cx.reduce_motion() || system_reduces_motion() {
+            None
+        } else {
+            let (from_title, from_title_opacity) = self.page_motion.as_ref()
+                .map_or((self.page, 1.0), |motion| motion.title(now, self.page));
+            let direction = if page > self.page { 1.0 } else { -1.0 };
+            let (offset, from_body_opacity) = self.page_motion.as_ref()
+                .filter(|motion| now.saturating_duration_since(motion.started) < PAGE_ENTER)
+                .map_or((18.0 * direction, 0.74), |motion| motion.body(now));
+            Some(PageMotion { started: now, from_title, from_title_opacity, from_body_opacity, offset })
+        };
+        self.page = page;
+        self.scroll.set_offset(gpui::point(px(0.0), px(0.0)));
+        self.page_heading.focus(window, cx);
+        cx.notify();
+    }
+}
+
 impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         window.set_window_title(&crate::i18n::text("TaskbarLyrics 设置"));
@@ -519,10 +603,36 @@ impl Render for SettingsWindow {
         crate::spectrum::set_settings_demand(page == 13 && window.is_visible());
         let demo_mode = (page == 3).then(|| crate::config::peek(|c| c.floating_mode));
         self.demo.update(cx, |demo, cx| demo.set_mode(demo_mode, window, cx));
-        let compact = self.sidebar_collapsed || f32::from(window.viewport_size().width) < 800.0;
-        let narrow = f32::from(window.viewport_size().width) < 900.0;
+        let now = Instant::now();
+        let viewport_width = f32::from(window.viewport_size().width);
+        let auto_compact = viewport_width < SIDEBAR_BREAKPOINT;
+        let compact = self.sidebar_collapsed || auto_compact;
+        if auto_compact != self.sidebar_auto_compact {
+            self.sidebar_auto_compact = auto_compact;
+            self.sidebar_width.target(if compact { COMPACT_SIDEBAR_W } else { SIDEBAR_W }, 0, Easing::Linear, now, true);
+            self.sidebar_labels.target(if compact { 0.0 } else { 1.0 }, 0, Easing::Linear, now, true);
+        }
+        let sidebar_width = self.sidebar_width.value(now);
+        let label_opacity = self.sidebar_labels.value(now);
+        let show_labels = label_opacity > 0.0 || !compact;
+        let compact_progress = (SIDEBAR_W - sidebar_width) / (SIDEBAR_W - COMPACT_SIDEBAR_W);
+        let narrow = viewport_width < 900.0;
         self.content_narrow = narrow;
-        self.content_width = f32::from(window.viewport_size().width) - if compact { 68.0 } else { SIDEBAR_W } - 48.0;
+        self.content_width = viewport_width - sidebar_width - 48.0;
+
+        if self.page_motion.as_ref().is_some_and(|motion| {
+            cx.reduce_motion() || now.saturating_duration_since(motion.started) >= TITLE_OUT + TITLE_IN
+        }) {
+            self.page_motion = None;
+        }
+        let (title_page, title_opacity) = self.page_motion.as_ref()
+            .map_or((page, 1.0), |motion| motion.title(now, page));
+        let (body_offset, body_opacity) = self.page_motion.as_ref()
+            .map_or((0.0, 1.0), |motion| motion.body(now));
+        if self.page_motion.is_some() || self.sidebar_width.active(now) || self.sidebar_labels.active(now) {
+            window.request_animation_frame();
+        }
+
         let mut root = gpui::div()
             .flex()
             .flex_row()
@@ -536,7 +646,8 @@ impl Render for SettingsWindow {
             .flex()
             .flex_col()
             .flex_none()
-            .w(px(if compact { 68.0 } else { SIDEBAR_W }))
+            .w(px(sidebar_width))
+            .overflow_hidden()
             .h_full()
             .bg(rgb(colors().bg))
             .border_r_1()
@@ -550,18 +661,21 @@ impl Render for SettingsWindow {
                 .flex_row()
                 .items_center()
                 .gap_2p5()
+                .whitespace_nowrap()
                 .px_2()
                 .mb_4()
                 .child(
                     gpui::img("app-icon.ico")
+                        .flex_none()
                         .w(px(30.0))
                         .h(px(30.0))
                         .rounded(px(8.0)),
                 )
-                .when(!compact, |d| d.child(
+                .when(show_labels, |d| d.child(
                     gpui::div()
                         .flex()
                         .flex_col()
+                        .opacity(label_opacity)
                         .child(
                             gpui::div()
                                 .text_size(px(13.0))
@@ -583,6 +697,7 @@ impl Render for SettingsWindow {
             let active = i == page;
             sidebar = sidebar.child(
                 Button::new(SharedString::new(format!("nav-{i}")))
+                    .accessibility_label(crate::i18n::text(label))
                     .ghost()
                     .w_full()
                     .flex()
@@ -596,24 +711,25 @@ impl Render for SettingsWindow {
                     .rounded(px(6.0))
                     .text_size(px(12.5))
                     .when(active, |item| item.bg(rgba(colors().sidebar_item_active)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.page = i;
-                        cx.notify();
-                    }))
-                    .child(nav_icon(i, if active {
+                    .on_click(cx.listener(move |this, _, window, cx| this.navigate(i, window, cx)))
+                    .child(gpui::div().flex().flex_row().items_center().w_full().gap_2p5()
+                        .pl(px(4.0 * compact_progress))
+                        .whitespace_nowrap()
+                        .child(nav_icon(i, if active {
                         colors().text_main
                     } else {
                         colors().text_sub
                     }))
-                    .when(!compact, |d| d.child(
+                    .when(show_labels, |d| d.child(
                         gpui::div()
+                            .opacity(label_opacity)
                             .text_color(if active {
                                 rgb(colors().text_main)
                             } else {
                                 rgba(colors().text_sub << 8 | 0xE6)
                             })
                             .child(crate::i18n::text(label)),
-                    )),
+                    ))),
             );
         }
 
@@ -628,7 +744,8 @@ impl Render for SettingsWindow {
                 .border_color(rgba(colors().card_border << 8 | 0xFF))
                 .flex()
                 .items_center()
-                .justify_center()
+                .when(compact, |row| row.justify_center())
+                .when(!compact, |row| row.px_2().justify_start())
                 .text_size(px(12.0))
                 .text_color(rgb(colors().text_sub))
                 .hover(|s| s.bg(rgba(colors().sidebar_item_hover)))
@@ -644,13 +761,26 @@ impl Render for SettingsWindow {
                 .child(crate::i18n::text(if compact { "⟳" } else { "⟳ 恢复默认" })),
         );
 
-        sidebar = sidebar.child(gpui::div().id("sidebar-collapse").h(px(30.0))
-            .cursor_pointer().child(if compact { "›" } else { "‹" })
-            .on_click(cx.listener(|this, _, _, cx| { this.sidebar_collapsed = !this.sidebar_collapsed; cx.notify(); })));
+        sidebar = sidebar.child(Button::new("sidebar-collapse")
+            .ghost()
+            .label(if compact { "›" } else { "‹" })
+            .h(px(30.0))
+            .disabled(auto_compact)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.sidebar_collapsed = !this.sidebar_collapsed;
+                let immediate = cx.reduce_motion() || system_reduces_motion();
+                let now = Instant::now();
+                let collapsed = this.sidebar_collapsed;
+                this.sidebar_width.target(if collapsed { COMPACT_SIDEBAR_W } else { SIDEBAR_W }, 220, Easing::EaseOut, now, immediate);
+                this.sidebar_labels.target(if collapsed { 0.0 } else { 1.0 }, 130, Easing::Linear, now, immediate);
+                cx.notify();
+            })));
 
         // ===== 顶部标题区（固定，不随内容滚动） =====
-        let page_title = PAGES.get(page).copied().unwrap_or("设置");
+        let page_title = PAGES.get(title_page).copied().unwrap_or("设置");
         let topbar = gpui::div()
+            .id("settings-page-heading")
+            .track_focus(&self.page_heading)
             .flex()
             .flex_row()
             .flex_none()
@@ -667,6 +797,7 @@ impl Render for SettingsWindow {
                     .flex()
                     .flex_col()
                     .gap_1()
+                    .opacity(title_opacity)
                     .child(
                         gpui::div()
                             .text_size(px(24.0))
@@ -678,12 +809,20 @@ impl Render for SettingsWindow {
                             .text_size(px(12.0))
                             .line_height(px(17.0))
                             .text_color(rgb(colors().text_sub))
-                            .child(crate::i18n::text(subtitle_for(page))),
+                            .child(crate::i18n::text(subtitle_for(title_page))),
                     ),
             );
 
         // ===== 内容区（p-6，可滚动） =====
-        let mut main = gpui::div()
+        let mut content = gpui::div()
+            .relative()
+            .left(px(body_offset))
+            .opacity(body_opacity)
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0();
+        let main = gpui::div()
             .id(format!("settings-main-{page}"))
             .track_scroll(&self.scroll)
             .flex()
@@ -697,26 +836,26 @@ impl Render for SettingsWindow {
             .pb_6();
 
         if let Some(message) = crate::config::save_error().or_else(|| FEEDBACK.lock().unwrap().clone()) {
-            main = main.child(gpui::div().mb_3().child(crate::i18n::text(&message)));
+            content = content.child(gpui::div().mb_3().child(crate::i18n::text(&message)));
         }
         use crate::settings_pages as pages;
         match page {
-            0 => main = main.child(pages::onboarding::getting_started_page(narrow, cx)),
-            1 => main = main.child(pages::sources::sources_page(self, cx)),
-            2 => main = main.child(pages::lyrics::lyrics_page(narrow, cx)),
-            3 => main = main.child(pages::appearance::appearance_page(self, cx)),
-            4 => main = main.child(pages::general::general_page(cx)),
-            5 => main = main.child(pages::general::hotkeys_page(self, cx)),
-            6 => main = main.child(pages::general::offset_page(self, cx)),
-            7 => main = main.child(pages::general::advanced_page(cx)),
-            8 => main = main.child(pages::lyrics::matching_page(cx)),
-            9 => main = main.child(pages::onboarding::about_page(narrow, cx)),
-            10 => main = main.child(pages::sources::player_compat_page()),
-            11 => main = main.child(pages::appearance::typography_page(self, cx)),
-            12 => main = main.child(pages::appearance::theme_page(cx)),
-            13 => main = main.child(pages::spectrum::spectrum_tuning_page(self, cx)),
-            14 => main = main.child(pages::appearance::display_page(cx)),
-            _ => main = main.child(placeholder_body()),
+            0 => content = content.child(pages::onboarding::getting_started_page(narrow, cx)),
+            1 => content = content.child(pages::sources::sources_page(self, cx)),
+            2 => content = content.child(pages::lyrics::lyrics_page(narrow, cx)),
+            3 => content = content.child(pages::appearance::appearance_page(self, window, cx)),
+            4 => content = content.child(pages::general::general_page(window, cx)),
+            5 => content = content.child(pages::general::hotkeys_page(self, cx)),
+            6 => content = content.child(pages::general::offset_page(self, window, cx)),
+            7 => content = content.child(pages::general::advanced_page(cx)),
+            8 => content = content.child(pages::lyrics::matching_page(cx)),
+            9 => content = content.child(pages::onboarding::about_page(narrow, window, cx)),
+            10 => content = content.child(pages::sources::player_compat_page()),
+            11 => content = content.child(pages::appearance::typography_page(self, window, cx)),
+            12 => content = content.child(pages::appearance::theme_page(cx)),
+            13 => content = content.child(pages::spectrum::spectrum_tuning_page(self, window, cx)),
+            14 => content = content.child(pages::appearance::display_page(cx)),
+            _ => content = content.child(placeholder_body()),
         }
 
         let workspace = gpui::div()
@@ -726,7 +865,7 @@ impl Render for SettingsWindow {
             .min_w_0()
             .h_full()
             .child(topbar)
-            .child(main);
+            .child(main.child(content));
 
         root = root
             .child(sidebar)

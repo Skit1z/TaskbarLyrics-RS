@@ -151,6 +151,24 @@ impl PlayerSettings {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateDownloadSource {
+    Direct,
+    GhProxy,
+    GhFast,
+}
+
+impl Config {
+    pub fn download_source(&self) -> UpdateDownloadSource {
+        self.update_download_source.unwrap_or(if self.update_use_gh_proxy {
+            UpdateDownloadSource::GhProxy
+        } else {
+            UpdateDownloadSource::Direct
+        })
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Config {
     #[serde(default)]
@@ -216,6 +234,8 @@ pub struct Config {
     /// 使用 gh-proxy 镜像加速 GitHub 更新包下载（失败自动回退直连）
     #[serde(default)]
     pub update_use_gh_proxy: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_download_source: Option<UpdateDownloadSource>,
     /// 歌词窗口背景（任务栏嵌入模式）
     #[serde(default)]
     pub show_background: bool,
@@ -416,7 +436,7 @@ default_fn!(default_min_bar_height, f64, 6.0);
 default_fn!(default_bar_height_range, f64, 26.0);
 default_fn!(default_bar_opacity, f64, 0.8);
 default_fn!(default_font_family, String, "Source Han Sans SC".to_string());
-default_fn!(default_font_weight, String, "Bold".to_string());
+default_fn!(default_font_weight, String, "SemiBold".to_string());
 default_fn!(default_foreground_color_mode, String, "System".to_string());
 default_fn!(default_foreground_color, String, "#FFFFFFFF".to_string());
 default_fn!(
@@ -516,6 +536,7 @@ impl Default for Config {
             show_cover: true,
             single_line: false,
             update_use_gh_proxy: false,
+            update_download_source: None,
             show_background: false,
             background_opacity: default_bg_opacity(),
             show_border: false,
@@ -1402,6 +1423,19 @@ mod tests {
     }
 
     #[test]
+    fn download_source_preserves_legacy_config_and_prefers_explicit_choice() {
+        let mut config: Config = serde_json::from_str(r#"{"update_use_gh_proxy":true}"#).unwrap();
+        assert_eq!(config.download_source(), UpdateDownloadSource::GhProxy);
+
+        for source in [UpdateDownloadSource::GhFast, UpdateDownloadSource::Direct] {
+            config.update_download_source = Some(source);
+            let saved = serde_json::to_string(&config).unwrap();
+            let reloaded: Config = serde_json::from_str(&saved).unwrap();
+            assert_eq!(reloaded.download_source(), source);
+        }
+    }
+
+    #[test]
     fn defaults_match_original() {
         let cfg: Config = serde_json::from_str("{}").unwrap();
         assert_eq!(cfg.sample_window, 2048);
@@ -1428,7 +1462,7 @@ mod tests {
         assert_eq!(cfg.bar_height_range, 26.0);
         assert_eq!(cfg.bar_opacity, 0.8);
         assert_eq!(cfg.font_family, "Source Han Sans SC");
-        assert_eq!(cfg.font_weight, "Bold");
+        assert_eq!(cfg.font_weight, "SemiBold");
         assert_eq!(cfg.foreground_color_mode, "System");
         assert_eq!(cfg.foreground_color, "#FFFFFFFF");
         assert_eq!(cfg.tool_window_theme, "Dark");

@@ -1,4 +1,9 @@
 {
+  "频谱预设": "Spectrum preset",
+  "排序": "Sort",
+  "偏移来源": "Offset source",
+  "无（GitHub 直连）": "None (GitHub direct)",
+  "下载加速": "Download acceleration",
   "上传图标…": "Upload icon…",
   "上移": "Move up",
   "下移": "Move down",

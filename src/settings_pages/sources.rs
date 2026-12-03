@@ -250,7 +250,7 @@ pub(crate) fn sources_page(this: &mut SettingsWindow, cx: &mut Context<SettingsW
             .on_change(cx.listener(|_, on, _, cx| {crate::config::with(false, |c| c.enable_local_lyrics = *on); crate::ui::REFETCH.store(true, std::sync::atomic::Ordering::SeqCst); cx.notify();})))
         .child(Switch::new("source-search-fallback").label(crate::i18n::text("启用在线标题搜索兜底")).checked(cfg.search_fallback)
             .on_change(cx.listener(|_, on, _, cx| {crate::config::with(true, |c| c.search_fallback = *on); cx.notify();})))
-        .child(Button::new("source-track-offset").label(crate::i18n::text("调整当前歌曲偏移…")).on_click(cx.listener(|state, _, _, cx| {state.page = 6; cx.notify();})))
+        .child(Button::new("source-track-offset").label(crate::i18n::text("调整当前歌曲偏移…")).on_click(cx.listener(|state, _, window, cx| state.navigate(6, window, cx))))
         .child(gpui::div().mt_4().text_lg().child(crate::i18n::text("本地歌词文件夹")))
         .child(Input::new(&this.source_dir));
     root = root.child(gpui::div().h_flex().gap_2()
