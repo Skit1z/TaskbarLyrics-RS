@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU8, O
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use crate::motion::{Easing, Motion};
+use crate::floating_displays::{self, Display};
 use gpui::StatefulInteractiveElement;
+use gpui::prelude::FluentBuilder;
 
 use gpui_kit as gpui;
 use gpui_kit::{
@@ -158,6 +160,7 @@ pub struct LyricOverlay {
     placement: Option<Placement>,
     placement_revision: u64,
     placement_target_gen: u64,
+    placement_scale: f32,
     frame_generation: u64,
     config_revision: u64,
     /// 任务栏/显示器变化代数；变化时强制重新定位。
@@ -166,6 +169,8 @@ pub struct LyricOverlay {
     lyrics_hovered: bool,
     hover_leave_since: Option<Instant>,
     floating_expanded: bool,
+    floating_can_seek: bool,
+    floating_seek: Option<FloatingSeek>,
     floating_seek_bounds: std::rc::Rc<std::cell::Cell<Option<Bounds<gpui::Pixels>>>>,
     cover_pressed: bool,
     cover_mask: Motion,
@@ -173,12 +178,30 @@ pub struct LyricOverlay {
     panel_open: bool,
     device_scale: f32,
     floating_material: Option<crate::material::Material>,
+    floating_secondary_title: Option<String>,
+    floating_home: Option<Display>,
+    floating_displays: Arc<Vec<Display>>,
+    floating_children: std::collections::BTreeMap<String, WindowHandle<LyricOverlay>>,
+    floating_topology_revision: Option<u64>,
+    floating_window: Option<WindowHandle<FloatingControlsWindow>>,
+    floating_window_bounds: Option<(i32, i32, i32, i32)>,
+    floating_grip: Option<WindowHandle<FloatingResizeWindow>>,
+    floating_grip_bounds: Option<(i32, i32, i32, i32)>,
+    floating_material_ready: bool,
+    floating_material_unavailable: bool,
     overlay_shown: bool,
     light_ui: bool,
     presentation: Presentation,
     /// 浮窗拖动中的抓取状态（物理像素）；None = 未拖动
     drag: Option<DragState>,
-    resize: Option<(f32, i32)>,
+    resize: Option<FloatingResize>,
+    floating_hover: bool,
+    floating_lock_override: Option<bool>,
+    last_global_floating_lock: bool,
+    floating_hover_changed: Instant,
+    floating_panel_above: bool,
+    floating_panel_height: i32,
+    floating_panel_fade: Motion,
     /// 当前生效的时间偏移：优先按曲偏移存储，否则全局 TRACK_OFFSET_MS。
     track_offset_ms: i64,
     /// 已交接给重建后的新窗口，旧窗口后台任务应立即退出。
@@ -197,6 +220,43 @@ struct DragState {
     win_y: i32,
 }
 
+struct FloatingSeek {
+    track: String,
+    left: f32,
+    width: f32,
+    duration: u64,
+    position: u64,
+}
+
+#[derive(Clone, Copy)]
+struct FloatingResize {
+    start_x: f32,
+    start_y: f32,
+    width: i32,
+    scale: u32,
+}
+
+impl FloatingResize {
+    fn dimensions(self, dpi: f32) -> (i32, u32) {
+        let (x, y) = cursor_screen();
+        let dpi = dpi.max(1.0);
+        let width = (self.width + ((x - self.start_x) / dpi).round() as i32).clamp(200, 2000);
+        let scale = (self.scale as i32 - ((y - self.start_y) / dpi).round() as i32).clamp(25, 300);
+        (width, scale as u32)
+    }
+}
+
+fn floating_panel_layout(lyrics_y: i32, lyrics_height: i32, ideal: i32, work: windows::Win32::Foundation::RECT) -> (bool, i32) {
+    let below = (work.bottom - lyrics_y - lyrics_height).max(0);
+    let above = (lyrics_y - work.top).max(0);
+    let opens_above = below < ideal && above > below;
+    (opens_above, ideal.min(if opens_above { above } else { below }))
+}
+
+fn floating_panel_height(width_dip: i32) -> i32 {
+    if width_dip < 220 { 128 } else { 96 }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Placement {
     floating: bool,
@@ -210,14 +270,14 @@ impl Placement {
     fn from_config(config: &config::Config, rect: windows::Win32::Foundation::RECT) -> Self {
         let floating = config.floating_mode;
         let (x, y) = if floating {
-            config.floating_pos.unwrap_or((rect.left + 60, (rect.top - 64).max(0)))
+            config.floating_pos.unwrap_or((rect.left + 60, rect.top.saturating_sub(64)))
         } else { (rect.left, rect.top) };
         let bar_w = (rect.right - rect.left).max(1);
         // 浮窗高度按内容（行数/字号/封面）计算，对齐 LyricsLayoutMetrics.DesiredWindowHeight。
         let line_count = if config.single_line { 1 } else { 2 };
         let cover = if config.show_cover { config.cover_size } else { 0.0 };
         let content_h = overlay::desired_overlay_height(
-            line_count, config.font_size, config.scale_percent, cover,
+            line_count, config.font_size, config.layout_scale_percent(), cover,
         );
         let (width, height) = if floating {
             (config.floating_width.clamp(200, 2000), content_h)
@@ -325,16 +385,33 @@ impl LyricOverlay {
         view
     }
 
-    pub fn floating_preview(cx: &mut Context<Self>) -> Self {
+    pub fn floating_preview(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut view = Self::preview();
-        view.device_scale = 1.0;
-        let _ = view.position_overlay_native();
-        cx.spawn(async move |entity, cx| loop {
-            cx.background_executor().timer(Duration::from_millis(100)).await;
-            if entity.update(cx, |view, cx| {
-                crate::floating_lock::sync(true, view.device_scale);
-                if config::peek(|c| c.floating_locked) && view.floating_expanded { view.floating_expanded = false; }
-                let _ = view.position_overlay_native(); cx.notify();
+        let fixture = std::env::var_os("TL_PREVIEW_FLOATING_EXPANDED").is_some();
+        if fixture {
+            view.track = None;
+            view.lyrics = None;
+            view.light_ui = false;
+            view.floating_expanded = true;
+            view.floating_panel_fade = Motion::new(1.0);
+        }
+        cx.spawn_in(window, async move |entity, cx| loop {
+            cx.background_executor().timer(Duration::from_millis(50)).await;
+            if entity.update_in(cx, |view, window, cx| {
+                view.device_scale = window.scale_factor();
+                view.tick = view.tick.wrapping_add(1);
+                view.refresh_floating_displays(cx);
+                view.sync_floating_lock();
+                if !fixture {
+                    view.sync_floating_hover();
+                    view.sync_floating_gesture();
+                }
+                let previous = view.placement;
+                let _ = view.position_overlay_native();
+                if previous != view.placement { window.bounds_changed(cx); }
+                view.sync_floating_composition(cx);
+                view.tick_floating_children(cx);
+                cx.notify();
             }).is_err() { break; }
         }).detach();
         view
@@ -367,6 +444,7 @@ impl LyricOverlay {
             placement: None,
             placement_revision: 0,
             placement_target_gen: 0,
+            placement_scale: 0.0,
             frame_generation: 0,
             config_revision: config::revision(),
             taskbar_gen: overlay::taskbar_generation(),
@@ -374,6 +452,8 @@ impl LyricOverlay {
             lyrics_hovered: false,
             hover_leave_since: None,
             floating_expanded: false,
+            floating_can_seek: false,
+            floating_seek: None,
             floating_seek_bounds: Default::default(),
             cover_pressed: false,
             cover_mask: Motion::new(0.0),
@@ -381,11 +461,29 @@ impl LyricOverlay {
             panel_open: false,
             device_scale: 1.0,
             floating_material: None,
+            floating_secondary_title: None,
+            floating_home: None,
+            floating_displays: Arc::new(Vec::new()),
+            floating_children: Default::default(),
+            floating_topology_revision: None,
+            floating_window: None,
+            floating_window_bounds: None,
+            floating_grip: None,
+            floating_grip_bounds: None,
+            floating_material_ready: false,
+            floating_material_unavailable: false,
             overlay_shown: false,
             light_ui: system_uses_light_theme(),
             presentation: Presentation::default(),
             drag: None,
             resize: None,
+            floating_hover: false,
+            floating_lock_override: None,
+            last_global_floating_lock: config::peek(|cfg| cfg.floating_locked),
+            floating_hover_changed: Instant::now(),
+            floating_panel_above: false,
+            floating_panel_height: 0,
+            floating_panel_fade: Motion::new(0.0),
             track_offset_ms: 0,
             replaced: false,
         }
@@ -400,7 +498,7 @@ impl LyricOverlay {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(initial_bounds)),
             titlebar: Some(TitlebarOptions {
-                title: Some(crate::OVERLAY_TITLE.into()),
+                title: Some(state.lyrics_title().into()),
                 appears_transparent: true,
                 ..Default::default()
             }),
@@ -431,6 +529,8 @@ impl LyricOverlay {
         }
         self.replaced = true;
         self.close_panel(cx);
+        self.close_floating_children(cx);
+        self.close_floating_window(cx);
         if let Some(material) = self.floating_material.take() {
             material.hide();
         }
@@ -438,9 +538,11 @@ impl LyricOverlay {
 
         let mut next = Self::new();
         next.track = self.track.clone();
+        next.floating_can_seek = self.floating_can_seek;
         next.lyrics = self.lyrics.clone();
         next.lyric_source = self.lyric_source.clone();
         next.pure_music = self.pure_music;
+        next.presentation = std::mem::take(&mut self.presentation);
         next.lyrics_key = self.lyrics_key.clone();
         next.track_offset_ms = self.track_offset_ms;
         next.light_ui = self.light_ui;
@@ -472,7 +574,9 @@ impl LyricOverlay {
     pub fn start(&mut self, window: &Window, cx: &mut Context<Self>) {
         // Commands and geometry must never wait for SMTC or lyric network I/O.
         overlay::start_taskbar_observer();
+        self.refresh_floating_displays(cx);
         self.sync_visibility(window, cx);
+        let _ = self.position_overlay_native();
         cx.spawn_in(window, async move |this, cx| {
             let mut previous = Instant::now();
             let mut idle_backoff = false;
@@ -598,8 +702,15 @@ impl LyricOverlay {
                     }
                 }
 
+                let can_seek = snapshot.is_some() && smtc.as_ref().is_some_and(smtc::Smtc::seek_supported);
                 let action = this
-                    .update(cx, |state, cx| state.poll_tick(snapshot, cx))
+                    .update(cx, |state, cx| {
+                        if state.floating_can_seek != can_seek {
+                            state.floating_can_seek = can_seek;
+                            state.notify_visible(cx);
+                        }
+                        state.poll_tick(snapshot, cx)
+                    })
                     .ok()
                     .flatten();
 
@@ -688,18 +799,14 @@ impl LyricOverlay {
             cx.notify();
             // Games can stall the shared VSync wakeup even while this taskbar
             // child remains visible. Deliver demand-driven frames independently.
-            overlay::request_overlay_frame();
+            overlay::request_overlay_frame(self.lyrics_title());
         }
     }
 
     fn sync_visibility(&mut self, window: &Window, cx: &mut Context<Self>) {
         // 显隐总判定：任务栏模式含全屏/外壳弹层豁免；浮窗模式不受自动隐藏任务栏影响。
         let floating = FLOATING_MODE.load(Ordering::SeqCst);
-        let hidden = if floating {
-            !config::peek(|c| c.force_always_on_top) && overlay::fullscreen_app_active()
-        } else {
-            !overlay::lyrics_region_visible()
-        };
+        let hidden = !floating && !overlay::lyrics_region_visible();
         TASKBAR_HIDDEN.store(hidden, Ordering::SeqCst);
         let show = LYRICS_VISIBLE.load(Ordering::SeqCst)
             && !TASKBAR_HIDDEN.load(Ordering::SeqCst)
@@ -709,7 +816,6 @@ impl LyricOverlay {
             self.overlay_pinned = false;
             if show {
                 self.device_scale = window.scale_factor();
-                let _ = self.position_overlay_native();
                 overlay::set_visible(crate::OVERLAY_TITLE, true);
                 self.notify_visible(cx); // Restart frame demand after restoring the taskbar.
             } else {
@@ -719,10 +825,6 @@ impl LyricOverlay {
                 self.close_panel(cx);
                 self.presentation = Presentation::default();
             }
-        }
-        if show {
-            // SmartTopmost：浮窗通常置顶，真实全屏应用时降级为 NOTOPMOST。
-            overlay::apply_topmost_policy(crate::OVERLAY_TITLE, !config::peek(|c| c.force_always_on_top) && overlay::fullscreen_app_active(), false);
         }
     }
 
@@ -891,7 +993,7 @@ impl LyricOverlay {
         }
 
         if self.tick.is_multiple_of(2) { self.sync_visibility(window, cx); }
-        crate::floating_lock::sync(self.overlay_shown, self.device_scale);
+        self.sync_floating_lock();
         if crate::floating_lock::take_embedded_cover_click() {
             if !FLOATING_MODE.load(Ordering::SeqCst)
                 && config::peek(|c| c.enable_control_panel && c.control_panel_trigger_cover && c.control_panel_trigger_method != "Hover")
@@ -912,17 +1014,32 @@ impl LyricOverlay {
                 self.notify_visible(cx);
             }
         }
-        if config::peek(|c| c.floating_locked) && self.floating_expanded {
-            self.floating_expanded = false; self.placement = None;
-        }
+        self.refresh_floating_displays(cx);
+        self.sync_floating_hover();
+        self.sync_floating_gesture();
         if self.placement.is_some_and(|old| old.floating != FLOATING_MODE.load(Ordering::SeqCst)) {
             self.drag = None;
+            self.resize = None;
+            self.floating_hover = false;
+            self.floating_expanded = false;
             self.close_panel(cx);
         }
+        let previous_placement = self.placement;
         if let Some(recreate_target) = self.position_overlay_native() {
             self.recreate_overlay(recreate_target, window, cx);
             return;
         }
+        if self.placement != previous_placement {
+            window.bounds_changed(cx);
+            self.notify_visible(cx);
+        } else if self.resize.is_some() || self.floating_seek.is_some() || self.floating_panel_fade.active(Instant::now()) {
+            self.notify_visible(cx);
+        }
+        if self.overlay_shown && FLOATING_MODE.load(Ordering::SeqCst) {
+            self.apply_floating_layer();
+        }
+        self.sync_floating_composition(cx);
+        self.tick_floating_children(cx);
         self.sync_cover_demand();
         self.release_idle_panel(cx);
         let revision = config::revision();
@@ -946,31 +1063,159 @@ impl LyricOverlay {
         }
     }
 
+    fn is_floating_locked(&self) -> bool {
+        self.floating_lock_override.unwrap_or_else(|| config::peek(|cfg| cfg.floating_locked))
+    }
+
+    fn sync_floating_lock(&mut self) {
+        let global_lock = config::peek(|cfg| cfg.floating_locked);
+        if self.last_global_floating_lock != global_lock {
+            self.last_global_floating_lock = global_lock;
+            self.floating_lock_override = None;
+        }
+        if crate::floating_lock::take_floating_unlock(self.lyrics_title()) {
+            self.floating_lock_override = Some(false);
+        }
+        crate::floating_lock::sync_for(self.lyrics_title(), self.overlay_shown, self.device_scale,
+            Some(self.is_floating_locked()));
+    }
+
+    fn sync_floating_hover(&mut self) {
+        let enabled = self.overlay_shown && !self.is_floating_locked()
+            && config::peek(|c| c.floating_mode && c.enable_floating_control_panel);
+        let hovered = enabled && overlay::pointer_over_floating_group(
+            &[self.lyrics_title(), &self.floating_title(), &self.floating_grip_title()],
+        );
+        let now = Instant::now();
+        if self.floating_hover != hovered {
+            self.floating_hover = hovered;
+            self.floating_hover_changed = now;
+        }
+        if !enabled || (self.drag.is_none() && self.resize.is_none() && self.floating_seek.is_none()
+            && now.duration_since(self.floating_hover_changed) >= Duration::from_millis(200))
+        {
+            let immediate = !enabled || settings::system_reduces_motion();
+            let target = if hovered { 1.0 } else { 0.0 };
+            self.floating_panel_fade.target(target, 180, Easing::EaseOut, now, immediate);
+            let expanded = hovered || self.floating_panel_fade.active(now);
+            if self.floating_expanded != expanded {
+                self.floating_expanded = expanded;
+                self.overlay_pinned = false;
+            }
+        }
+    }
+
+    fn begin_floating_drag(&mut self) {
+        if self.placement.is_none() { return; }
+        if let Some((x, y, _, _)) = overlay::window_rect(self.lyrics_title()) {
+            let (grab_x, grab_y) = cursor_screen();
+            self.drag = Some(DragState { grab_x, grab_y, win_x: x, win_y: y });
+        }
+    }
+
+    fn sync_floating_gesture(&mut self) {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+
+        if self.drag.is_none() && self.resize.is_none() && self.floating_seek.is_none() { return; }
+        if !self.overlay_shown || !FLOATING_MODE.load(Ordering::SeqCst) || self.is_floating_locked() {
+            self.drag = None;
+            self.resize = None;
+            self.floating_seek = None;
+            return;
+        }
+        let (cursor_x, cursor_y) = cursor_screen();
+        let held = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0;
+        if let Some(mut seek) = self.floating_seek.take() {
+            if self.floating_can_seek && self.track.as_ref().is_some_and(|track| track.key() == seek.track) {
+                seek.position = seek_position(cursor_x - seek.left, seek.width, seek.duration).unwrap_or(seek.position);
+                if held {
+                    self.floating_seek = Some(seek);
+                } else {
+                    SEEK_MS.store(seek.position as i64, Ordering::SeqCst);
+                }
+            }
+        }
+        if let (Some(drag), Some(placement)) = (&self.drag, self.placement) {
+            let x = drag.win_x + (cursor_x - drag.grab_x).round() as i32;
+            let y = drag.win_y + (cursor_y - drag.grab_y).round() as i32;
+            overlay::position_floating_companion(self.lyrics_title(), (x, y, placement.width, placement.height));
+        }
+        if held { return; }
+        if self.drag.take().is_some() {
+            if let Some((x, y, width, height)) = overlay::window_rect(self.lyrics_title()) {
+                let home = self.floating_home.as_ref().map(|display| display.id.clone());
+                let displays = floating_displays::connected();
+                let position = floating_displays::display_at(&displays, x + width / 2, y + height / 2)
+                    .map(|display| floating_displays::Position::capture(display, x, y, width, height));
+                config::with(true, |c| {
+                    if let (Some(home), Some(position)) = (home, position) {
+                        c.floating_display_positions.insert(home, position);
+                    } else if self.floating_secondary_title.is_none() {
+                        c.floating_pos = Some((x, y));
+                    }
+                });
+            }
+        }
+        if let Some(resize) = self.resize.take() {
+            let (width, scale) = resize.dimensions(self.device_scale);
+            config::with(true, |c| {
+                c.floating_width = width;
+                c.set_layout_scale_percent(scale);
+            });
+        }
+        self.overlay_pinned = false;
+    }
+
     /// 定位歌词窗口；若需要退出跨进程嵌入或跨任务栏换宿主，返回目标 `Placement` 请求重建窗口。
     fn position_overlay_native(&mut self) -> Option<Placement> {
         if !self.overlay_shown || self.drag.is_some() { return None; }
         let revision = config::revision();
         let target_gen = overlay::taskbar_target_generation();
-        if self.overlay_pinned && self.placement.is_some() && self.placement_revision == revision && self.placement_target_gen == target_gen { return None; }
+        let scale = self.device_scale.max(1.0);
+        if self.resize.is_none() && self.overlay_pinned && self.placement.is_some()
+            && self.placement_revision == revision && self.placement_target_gen == target_gen
+            && self.placement_scale == scale
+        {
+            return None;
+        }
         // 多显示器：选目标任务栏（主/副）；geometry 失败时退回旧接口。
         let info = overlay::taskbar_target_info().or_else(overlay::taskbar_rect_ex);
         let fallback = if info.is_none() { overlay::taskbar_rect() } else { None };
-        let rect = match info {
-            Some(i) => i.rect,
-            None => match fallback { Some(r) => r, None => return None },
+        let rect = match info.map(|info| info.rect).or(fallback) {
+            Some(rect) => rect,
+            None if FLOATING_MODE.load(Ordering::SeqCst) => {
+                let (x, y) = config::peek(|c| c.floating_pos).unwrap_or((0, 0));
+                let work = overlay::work_area_at(x, y);
+                windows::Win32::Foundation::RECT { top: work.bottom, ..work }
+            }
+            None => return None,
         };
         let mut desired = config::peek(|c| Placement::from_config(c, rect));
-        let scale = self.device_scale.max(1.0);
-        let expanded = config::peek(|c| self.floating_expanded && !c.floating_locked && c.enable_floating_control_panel);
+        if let Some(resize) = self.resize {
+            let (width, scale_percent) = resize.dimensions(self.device_scale);
+            desired.width = width;
+            desired.height = config::peek(|cfg| overlay::desired_overlay_height(
+                if cfg.single_line { 1 } else { 2 },
+                cfg.font_size,
+                scale_percent,
+                if cfg.show_cover { cfg.cover_size } else { 0.0 },
+            ));
+        }
+        let expanded = self.floating_expanded && !self.is_floating_locked() && config::peek(|c| c.enable_floating_control_panel);
+        let mut panel_above = false;
+        let mut panel_height = 0;
         if desired.floating {
-            desired.width = (desired.width as f32 * scale).round() as i32;
+            let width_dip = desired.width;
+            desired.width = (width_dip as f32 * scale).round() as i32;
             desired.height = (desired.height as f32 * scale).round() as i32;
+            let (area, work) = self.resolve_floating_position(&mut desired);
+            desired.width = desired.width.min((area.right - area.left).max(1));
+            desired.height = desired.height.min((area.bottom - area.top).max(1));
+            (desired.x, desired.y) = overlay::clamp_rect_origin(desired.x, desired.y, desired.width, desired.height, area);
             if expanded {
-                desired.height += (SCALE_PERCENT.load(Ordering::SeqCst) as f32 * scale).round() as i32;
+                let ideal = (floating_panel_height(width_dip) as f32 * scale).round() as i32;
+                (panel_above, panel_height) = floating_panel_layout(desired.y, desired.height, ideal, work);
             }
-            let (cx_pos, cy_pos) = overlay::clamp_to_work_area(desired.x, desired.y, desired.width, desired.height);
-            desired.x = cx_pos;
-            desired.y = cy_pos;
         } else {
             let scaled_w = (desired.width as f32 * scale).round() as i32;
             if let Some(i) = info {
@@ -986,6 +1231,8 @@ impl LyricOverlay {
                 desired.width = scaled_w.min(bar_w).max(1);
             }
         }
+        self.floating_panel_above = panel_above;
+        self.floating_panel_height = panel_height;
         if self.placement != Some(desired) || !self.overlay_pinned {
             if self.placement.is_some_and(|old| old.floating != desired.floating) {
                 self.drag = None;
@@ -994,12 +1241,13 @@ impl LyricOverlay {
             if !desired.floating {
                 if let Some(material) = &self.floating_material { material.hide(); }
             }
-            match overlay::place_lyrics(desired.x, desired.y, desired.width, desired.height, desired.floating) {
+            match overlay::place_lyrics(self.lyrics_title(), desired.x, desired.y, desired.width, desired.height, desired.floating) {
                 overlay::PlaceResult::Placed => {
                     self.overlay_pinned = true;
                     self.placement = Some(desired);
                     self.placement_revision = revision;
                     self.placement_target_gen = target_gen;
+                    self.placement_scale = scale;
                 }
                 overlay::PlaceResult::NeedsRecreation => {
                     self.overlay_pinned = false;
@@ -1009,6 +1257,10 @@ impl LyricOverlay {
                     self.overlay_pinned = false;
                 }
             }
+        } else {
+            self.placement_revision = revision;
+            self.placement_target_gen = target_gen;
+            self.placement_scale = scale;
         }
         None
     }
@@ -1245,7 +1497,7 @@ impl LyricOverlay {
         let gap = (4.0 * scale).round() as i32;
         let info = overlay::taskbar_target_info().or_else(overlay::taskbar_rect_ex);
         let edge = info.map(|i| i.edge).unwrap_or(overlay::Edge::Bottom);
-        let (raw_x, raw_y) = match overlay::window_rect(crate::OVERLAY_TITLE) {
+        let (raw_x, raw_y) = match overlay::window_rect(self.lyrics_title()) {
             Some((ox, oy, ow, oh)) => match edge {
                 overlay::Edge::Top => (ox, oy + oh + gap),
                 overlay::Edge::Left => (ox + ow + gap, oy),
@@ -1341,60 +1593,324 @@ impl LyricOverlay {
     }
 
     /// Floating controls live in the same card, below the lyric viewport.
-    fn floating_controls(&self, scale: f32, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let track = self.track.as_ref();
-        let text = 0xEEF1F5;
-        let mut buttons = gpui::div().flex().items_center().gap_2();
-        for (cmd, glyph) in [(3, "prev.svg"), (1, if track.is_some_and(|t| t.playing) { "pause.svg" } else { "play.svg" }), (2, "next.svg")] {
-            buttons = buttons.child(gpui::div().id(format!("floating-media-{cmd}"))
-                .size(px(if cmd == 1 { 36.0 } else { 24.0 } * scale))
-                .rounded_full().flex().items_center().justify_center().cursor_pointer()
-                .bg(rgba(if cmd == 1 { 0xEEF1F5FF } else { 0 }))
-                .on_click(move |_, _, _| { MEDIA_CMD.store(cmd, Ordering::SeqCst); })
-                .child(gpui::svg().path(glyph).size(px(20.0 * scale))
-                    .text_color(rgb(if cmd == 1 { 0x202124 } else { text }))));
+    fn refresh_floating_displays(&mut self, cx: &mut Context<Self>) {
+        if !FLOATING_MODE.load(Ordering::SeqCst) {
+            self.close_floating_children(cx);
+            self.floating_home = None;
+            self.floating_topology_revision = None;
+            return;
         }
-        let duration = track.and_then(|t| t.duration_ms).unwrap_or(0);
-        let position = track.map(|t| t.effective_position_ms()).unwrap_or(0);
-        let fraction = if duration > 0 { (position as f32 / duration as f32).clamp(0.0, 1.0) } else { 0.0 };
-        let read = self.floating_seek_bounds.clone();
-        let sink = read.clone();
-        let seek = gpui::div().id("floating-seek").w_full().h(px(16.0 * scale)).cursor_pointer()
-            .on_mouse_down(MouseButton::Left, move |ev, _, _| {
-                if let Some(bounds) = read.get() {
-                    if let Some(ms) = seek_position(f32::from(ev.position.x - bounds.origin.x), f32::from(bounds.size.width), duration) {
-                        SEEK_MS.store(ms as i64, Ordering::SeqCst);
+        let revision = config::revision();
+        if self.floating_topology_revision == Some(revision) && !self.tick.is_multiple_of(20) {
+            return;
+        }
+        self.floating_topology_revision = Some(revision);
+        let displays = Arc::new(floating_displays::connected());
+        let selected = config::peek(|cfg| cfg.selected_displays_only().then(|| cfg.selected_display_ids.clone()));
+        let targets = floating_displays::targets(&displays, selected.as_deref());
+        let primary = targets.first().map(|display| (*display).clone());
+        if self.floating_home != primary || *self.floating_displays != *displays {
+            self.overlay_pinned = false;
+        }
+        self.floating_home = primary;
+        let secondary = &targets[targets.len().min(1)..];
+        self.floating_children.retain(|id, handle| {
+            if secondary.iter().any(|display| display.id == *id) { return true; }
+            let _ = handle.update(cx, |child, window, cx| {
+                child.close_floating_window(cx);
+                crate::floating_lock::release(child.lyrics_title());
+                overlay::retire_window(child.lyrics_title());
+                window.remove_window();
+            });
+            false
+        });
+        for display in secondary.iter().copied() {
+            if self.floating_children.contains_key(&display.id) { continue; }
+            let mut child = Self::new();
+            child.floating_secondary_title = Some(format!("{}-{}", crate::OVERLAY_TITLE, display.id));
+            child.floating_home = Some(display.clone());
+            child.floating_displays = displays.clone();
+            self.copy_floating_snapshot(&mut child);
+            let title = child.lyrics_title().to_owned();
+            let opts = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(display.work.left as f32 + 60.0), px(display.work.top as f32 + 60.0)),
+                    size(px(420.0), px(44.0)),
+                ))),
+                titlebar: Some(TitlebarOptions { title: Some(title.into()), appears_transparent: true, ..Default::default() }),
+                kind: WindowKind::PopUp,
+                focus: false,
+                show: false,
+                is_movable: false,
+                is_resizable: false,
+                window_background: WindowBackgroundAppearance::Transparent,
+                ..Default::default()
+            };
+            if let Ok(handle) = cx.open_window(opts, |_, cx| cx.new(|_| child)) {
+                self.floating_children.insert(display.id.clone(), handle);
+            }
+        }
+        self.floating_displays = displays;
+    }
+
+    fn resolve_floating_position(&self, bounds: &mut Placement) -> (windows::Win32::Foundation::RECT, windows::Win32::Foundation::RECT) {
+        let legacy_position = config::peek(|cfg| cfg.floating_pos);
+        if let Some(home) = &self.floating_home {
+            let stored = config::peek(|cfg| cfg.floating_display_positions.get(&home.id).cloned());
+            if let Some(position) = stored {
+                let display = self.floating_displays.iter()
+                    .find(|display| display.id.eq_ignore_ascii_case(&position.display_id)).unwrap_or(home);
+                (bounds.x, bounds.y) = position.restore(display, bounds.width, bounds.height);
+                return (display.screen, display.work);
+            }
+            if legacy_position.is_none() || self.floating_secondary_title.is_some() || !home.primary {
+                bounds.x = home.work.left + (home.work.right - home.work.left - bounds.width).max(0) / 2;
+                bounds.y = home.work.bottom - bounds.height - (48.0 * self.device_scale).round() as i32;
+                return (home.work, home.work);
+            }
+        }
+        let work = overlay::work_area_at(bounds.x, bounds.y);
+        (work, work)
+    }
+
+    fn copy_floating_snapshot(&self, child: &mut Self) {
+        child.track = self.track.clone();
+        child.lyrics = self.lyrics.clone();
+        child.lyric_source.clone_from(&self.lyric_source);
+        child.pure_music = self.pure_music;
+        child.fetching = self.fetching;
+        child.fetching_since = self.fetching_since;
+        child.light_ui = self.light_ui;
+        child.floating_can_seek = self.floating_can_seek;
+        child.track_offset_ms = self.track_offset_ms;
+        let cover_changed = match (&child.cover, &self.cover) {
+            (Some(child), Some(main)) => !Arc::ptr_eq(child, main),
+            (None, None) => false,
+            _ => true,
+        };
+        if cover_changed {
+            if let Some(retired) = child.cover.take() {
+                child.retired_covers.push(retired);
+            }
+            child.cover = self.cover.clone();
+        }
+    }
+
+    fn tick_floating_children(&self, cx: &mut Context<Self>) {
+        let revision = config::revision();
+        for (id, handle) in &self.floating_children {
+            let Some(display) = self.floating_displays.iter().find(|display| display.id == *id) else { continue; };
+            let _ = handle.update(cx, |child, window, cx| {
+                child.device_scale = window.scale_factor();
+                if child.floating_home.as_ref() != Some(display) || *child.floating_displays != *self.floating_displays {
+                    child.overlay_pinned = false;
+                    child.floating_home = Some(display.clone());
+                    child.floating_displays = self.floating_displays.clone();
+                }
+                self.copy_floating_snapshot(child);
+                let show = self.overlay_shown;
+                let changed = child.overlay_shown != show;
+                child.overlay_shown = show;
+                if changed { child.overlay_pinned = false; }
+                #[cfg(debug_assertions)]
+                let forced = std::env::args().any(|arg| arg == "--preview-floating")
+                    && std::env::var_os("TL_PREVIEW_FLOATING_EXPANDED").is_some();
+                #[cfg(not(debug_assertions))]
+                let forced = false;
+                if forced {
+                    child.floating_expanded = true;
+                    child.floating_panel_fade = Motion::new(1.0);
+                } else {
+                    child.sync_floating_hover();
+                }
+                child.sync_floating_gesture();
+                if show {
+                    let old = child.placement;
+                    let _ = child.position_overlay_native();
+                    if child.placement != old { window.bounds_changed(cx); }
+                    child.apply_floating_layer();
+                    child.notify_visible(cx);
+                }
+                if changed && !show { overlay::set_visible(child.lyrics_title(), false); }
+                child.sync_floating_lock();
+                child.config_revision = revision;
+                child.sync_floating_composition(cx);
+                child.release_retired_covers(window);
+            });
+        }
+    }
+
+    fn close_floating_children(&mut self, cx: &mut Context<Self>) {
+        for (_, handle) in std::mem::take(&mut self.floating_children) {
+            let _ = handle.update(cx, |child, window, cx| {
+                child.close_floating_window(cx);
+                crate::floating_lock::release(child.lyrics_title());
+                overlay::retire_window(child.lyrics_title());
+                window.remove_window();
+            });
+        }
+    }
+
+    fn apply_floating_layer(&self) {
+        use config::FloatingWindowLayer;
+        let layer = config::peek(config::Config::floating_layer);
+        overlay::apply_topmost_policy(self.lyrics_title(),
+            layer != FloatingWindowLayer::Fullscreen && overlay::fullscreen_app_on_monitor_of(self.lyrics_title()),
+            layer == FloatingWindowLayer::Desktop);
+    }
+
+    fn lyrics_title(&self) -> &str {
+        self.floating_secondary_title.as_deref().unwrap_or(crate::OVERLAY_TITLE)
+    }
+
+    fn floating_title(&self) -> String {
+        format!("{}-floating-controls", self.lyrics_title())
+    }
+
+    fn floating_grip_title(&self) -> String {
+        format!("{}-resize-grip", self.lyrics_title())
+    }
+
+    fn close_floating_window(&mut self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.floating_grip.take() {
+            overlay::retire_window(&self.floating_grip_title());
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+        self.floating_grip_bounds = None;
+        if let Some(handle) = self.floating_window.take() {
+            overlay::retire_window(&self.floating_title());
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+        self.floating_window_bounds = None;
+    }
+
+    fn sync_floating_composition(&mut self, cx: &mut Context<Self>) {
+        use windows::Win32::Foundation::RECT;
+        let floating = self.overlay_shown && FLOATING_MODE.load(Ordering::SeqCst);
+        let persistent_background = config::peek(|cfg| cfg.show_floating_background);
+        let panel_height = self.floating_panel_height;
+        let show_panel = self.floating_expanded && panel_height > 0;
+        let active = floating && (show_panel || persistent_background);
+        let Some((x, y, width, height)) = active.then(|| overlay::window_rect(self.lyrics_title())).flatten() else {
+            self.close_floating_window(cx);
+            if !floating {
+                self.floating_material.take();
+            } else if let Some(material) = &self.floating_material {
+                material.hide();
+            }
+            if std::mem::replace(&mut self.floating_material_ready, false) {
+                self.notify_visible(cx);
+            }
+            return;
+        };
+        let panel_y = if self.floating_panel_above { y - panel_height } else { y + height };
+        let target = (x, panel_y, width, panel_height);
+        let opacity = self.floating_panel_fade.value(Instant::now());
+        let material_opacity = if persistent_background { 1.0 } else { opacity };
+        let scale = self.device_scale.max(1.0);
+        let Some(owner) = overlay::own_window(self.lyrics_title()) else { return; };
+        if !show_panel {
+            self.close_floating_window(cx);
+        } else {
+            let title = self.floating_title();
+            if self.floating_window.is_none() {
+                let source = cx.weak_entity();
+                let opts = floating_companion_options(&title, target, scale);
+                let data = FloatingControlsData::from_overlay(self);
+                self.floating_window = cx.open_window(opts, |_, cx| cx.new(|_| FloatingControlsWindow { source, data })).ok();
+            }
+            if let Some(handle) = self.floating_window {
+                if self.floating_window_bounds != Some(target) {
+                    if overlay::position_floating_companion(&title, target).is_some() {
+                        let first = self.floating_window_bounds.is_none();
+                        self.floating_window_bounds = Some(target);
+                        let _ = handle.update(cx, |_, window, cx| window.bounds_changed(cx));
+                        if first { overlay::set_visible(&title, true); }
                     }
                 }
-            })
-            .child(gpui::canvas(move |bounds, _, _| sink.set(Some(bounds)), move |bounds, _, window, _| {
-                let width = f32::from(bounds.size.width);
-                let y = bounds.origin.y + bounds.size.height / 2.0;
-                let bar = Bounds::new(point(bounds.origin.x, y), size(bounds.size.width, px(3.0)));
-                window.paint_quad(gpui::fill(bar, rgba(0xFFFFFF50)).corner_radii(px(1.5)));
-                window.paint_quad(gpui::fill(Bounds::new(bar.origin, size(px(width * fraction), px(3.0))), rgb(text)).corner_radii(px(1.5)));
-                window.paint_quad(gpui::fill(Bounds::new(point(bounds.origin.x + px((width - 9.0).max(0.0) * fraction), y - px(3.0)), size(px(9.0), px(9.0))), rgb(text)).corner_radii(px(4.5)));
-            }).size_full());
-        gpui::div().flex().flex_col().flex_none().w_full().h(px(100.0 * scale))
-            .px_3().py_1().font_family(crate::fonts::family()).text_color(rgb(text))
-            .child(gpui::div().flex().items_center().justify_between().gap_2()
-                .child(gpui::div().flex_1().min_w_0().flex().items_center().gap_2()
-                    .child(gpui::div().text_size(px(18.0)).cursor(gpui::CursorStyle::OpenHand).child("⠿")
-                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _ev: &gpui::MouseDownEvent, _, cx| {
-                            if let Some((x,y,_,_)) = overlay::window_rect(crate::OVERLAY_TITLE) {
-                                this.drag = Some(DragState { grab_x: cursor_screen().0, grab_y: cursor_screen().1, win_x:x, win_y:y });
-                                cx.notify();
-                            }
-                        })))
-                    .child(gpui::div().flex_1().min_w_0().flex().flex_col()
-                        .child(gpui::div().text_size(px(14.0 * scale)).font_weight(gpui::FontWeight::SEMIBOLD).truncate().child(track.map(|t| t.title.clone()).unwrap_or_default()))
-                        .child(gpui::div().text_size(px(12.0 * scale)).text_color(rgba(0xFFFFFFAA)).truncate()
-                            .child(track.map(|t| format!("{} · {}", t.artist, source_display_name(&t.source))).unwrap_or_default()))))
-                .child(buttons))
-            .child(seek)
-            .child(gpui::div().flex().justify_between().text_size(px(11.0 * scale)).text_color(rgba(0xFFFFFFAA))
-                .child(fmt_time(position)).child(fmt_time(duration)))
-            .into_any_element()
+                if let Some(controls) = overlay::own_window(&title) {
+                    overlay::order_floating_controls(controls, owner);
+                }
+                let data = FloatingControlsData::from_overlay(self);
+                if handle.update(cx, |controls, _, cx| {
+                    controls.data = data;
+                    cx.notify();
+                }).is_err() {
+                    self.floating_window = None;
+                    self.floating_window_bounds = None;
+                }
+            }
+        }
+
+        if self.floating_material.is_none() && !self.floating_material_unavailable {
+            match crate::material::Material::new(self.light_ui, true, scale) {
+                Ok(material) => self.floating_material = Some(material),
+                Err(error) => {
+                    self.floating_material_unavailable = true;
+                    crate::log_warn!("Floating composition unavailable: {error}");
+                }
+            }
+        }
+        let panel_present = self.floating_window_bounds.is_some();
+        let rect = RECT {
+            left: x,
+            top: if panel_present { y.min(panel_y) } else { y },
+            right: x + width,
+            bottom: if panel_present { (y + height).max(panel_y + panel_height) } else { y + height },
+        };
+        if panel_present {
+            let extent = (24.0 * scale).round() as i32;
+            let grip = (rect.right - extent, rect.top, extent, extent);
+            let anchor = overlay::own_window(&self.floating_title()).unwrap_or(owner);
+            self.sync_floating_grip(grip, anchor, cx);
+        }
+        let ready = self.floating_material.as_ref().is_some_and(|material| {
+            material.configure(self.light_ui, true).is_ok()
+                && material.update_bounds(owner, rect, material_opacity, scale).is_ok()
+        });
+        if self.floating_material_ready != ready {
+            self.floating_material_ready = ready;
+            self.notify_visible(cx);
+        }
+    }
+
+    fn sync_floating_grip(&mut self, bounds: (i32, i32, i32, i32), anchor: windows::Win32::Foundation::HWND, cx: &mut Context<Self>) {
+        let title = self.floating_grip_title();
+        if self.floating_grip.is_none() {
+            let source = cx.weak_entity();
+            let light = self.light_ui;
+            let opts = floating_companion_options(&title, bounds, self.device_scale.max(1.0));
+            self.floating_grip = cx.open_window(opts, |_, cx| cx.new(|_| FloatingResizeWindow { source, light, hovered: false, dragging: false })).ok();
+        }
+        if let Some(handle) = self.floating_grip {
+            if self.floating_grip_bounds != Some(bounds) && overlay::position_floating_companion(&title, bounds).is_some() {
+                let first = self.floating_grip_bounds.is_none();
+                self.floating_grip_bounds = Some(bounds);
+                let _ = handle.update(cx, |_, window, cx| window.bounds_changed(cx));
+                if first { overlay::set_visible(&title, true); }
+            }
+            if let Some(grip) = overlay::own_window(&title) {
+                overlay::order_floating_controls(grip, anchor);
+            }
+            if handle.update(cx, |view, _, cx| {
+                let dragging = self.resize.is_some();
+                if view.light != self.light_ui || view.dragging != dragging {
+                    view.light = self.light_ui;
+                    view.dragging = dragging;
+                    cx.notify();
+                }
+            }).is_err() {
+                self.floating_grip = None;
+                self.floating_grip_bounds = None;
+            }
+        }
+    }
+
+    fn begin_floating_resize(&mut self) {
+        let (start_x, start_y) = cursor_screen();
+        self.resize = Some(config::peek(|c| FloatingResize {
+            start_x, start_y, width: c.floating_width, scale: c.layout_scale_percent(),
+        }));
     }
 
     fn close_panel(&mut self, cx: &mut Context<Self>) {
@@ -1422,24 +1938,16 @@ impl Render for LyricOverlay {
         self.release_retired_covers(window);
         self.device_scale = window.scale_factor();
         let floating = FLOATING_MODE.load(Ordering::SeqCst);
-        let locked = floating && config::peek(|c| c.floating_locked);
+        let locked = floating && self.is_floating_locked();
         let floating_controls = floating && !locked && self.floating_expanded
             && config::peek(|c| c.enable_floating_control_panel);
         if !LYRICS_VISIBLE.load(Ordering::SeqCst) || TASKBAR_HIDDEN.load(Ordering::SeqCst) {
             return gpui::div().into_any_element();
         }
-        let needs_floating_material = floating && (floating_controls || config::peek(|c| c.show_floating_background));
-        if needs_floating_material && self.floating_material.is_none() {
-            self.floating_material = crate::material::Material::new(self.light_ui, true, window.scale_factor()).ok();
-        } else if !needs_floating_material { self.floating_material.take(); }
-        if let Some(material) = &self.floating_material {
-            if needs_floating_material {
-                if let Some(owner) = overlay::own_window(crate::OVERLAY_TITLE) {
-                    let _ = material.configure(self.light_ui, true);
-                    let _ = material.update(owner, 1.0, window.scale_factor());
-                }
-            } else { material.hide(); }
-        }
+        let material_opacity = if config::peek(|c| c.show_floating_background) { 1.0 }
+            else { self.floating_panel_fade.value(Instant::now()) };
+        let needs_floating_material = floating && (floating_controls || material_opacity > 0.0);
+        let material_visible = self.floating_material_ready;
         // 设置页字体字重/自定义前景色落到呈现层。
         let (weight_name, color_mode, custom_color) = config::peek(|c| {
             (c.font_weight.clone(), c.foreground_color_mode.clone(), c.foreground_color.clone())
@@ -1462,7 +1970,10 @@ impl Render for LyricOverlay {
         }
         let track = self.track.clone();
         let lyrics = self.lyrics.clone();
-        let scale = SCALE_PERCENT.load(Ordering::SeqCst) as f32 / 100.0;
+        let scale = self.resize.map_or_else(
+            || SCALE_PERCENT.load(Ordering::SeqCst),
+            |resize| resize.dimensions(self.device_scale).1,
+        ) as f32 / 100.0;
         // 尺寸全部来自"高级尺寸调整"基础值 × 整体缩放（对齐原版）
         let (cover_base, gap_base, radius_base, show_cover, single_line) = config::peek(|c| {
             (
@@ -1475,7 +1986,7 @@ impl Render for LyricOverlay {
         });
         let cover_px = px(cover_base * scale);
         let content_height = f32::from(window.viewport_size().height);
-        let lyric_height = if floating_controls { (content_height - 100.0 * scale).max(36.0) } else { content_height };
+        let lyric_height = content_height.max(1.0);
         let gap_px = gap_base * scale;
         let radius_px = radius_base.min(cover_base / 2.0) * scale;
         let now = Instant::now();
@@ -1488,7 +1999,7 @@ impl Render for LyricOverlay {
             self.cover_changed = None;
         }
         self.release_retired_covers(window);
-        let highlighted = self.cover_hovered || self.panel_open || (locked && crate::floating_lock::hovered());
+        let highlighted = self.cover_hovered || self.panel_open || (locked && crate::floating_lock::hovered_for(self.lyrics_title()));
         self.cover_mask.target(if highlighted { 1.0 } else { 0.0 },
             if highlighted { 200 } else { 180 }, Easing::Linear, now, cx.reduce_motion());
         self.cover_icon.target(if self.cover_pressed { 0.9 } else if highlighted { 1.0 } else { 0.92 },
@@ -1527,7 +2038,7 @@ impl Render for LyricOverlay {
                 cx.listener(|this, _ev, _window, cx| {
                     this.cover_pressed = true;
                     if FLOATING_MODE.load(Ordering::SeqCst) {
-                        config::with(true, |c| c.floating_locked = !c.floating_locked);
+                        this.floating_lock_override = Some(!this.is_floating_locked());
                         this.floating_expanded = false;
                         this.drag = None;
                         this.placement = None;
@@ -1659,7 +2170,9 @@ impl Render for LyricOverlay {
             }
             _ => false,
         }};
-        crate::spectrum::set_display_demand(spectrum_on && self.overlay_shown);
+        if self.floating_secondary_title.is_none() {
+            crate::spectrum::set_display_demand(spectrum_on && self.overlay_shown);
+        }
         let playing = track.as_ref().is_some_and(|t| t.playing);
         let scrolling = self.presentation.is_scrolling();
         let cadence = if (spectrum_on || scrolling) && playing && !moving && !scanning { Some(Duration::from_millis(33)) }
@@ -1722,22 +2235,14 @@ impl Render for LyricOverlay {
                 .cursor(gpui::CursorStyle::ClosedHand)
                 .on_mouse_down(MouseButton::Left, cx.listener(
                     |this, _ev: &gpui::MouseDownEvent, _window, cx| {
-                        let Some((x, y, _, _)) = overlay::window_rect(crate::OVERLAY_TITLE)
-                        else { return };
-                        this.drag = Some(DragState {
-                            grab_x: cursor_screen().0,
-                            grab_y: cursor_screen().1,
-                            win_x: x,
-                            win_y: y,
-                        });
-                        this.overlay_pinned = true; // 拖动期间挂起定时重定位
+                        this.begin_floating_drag();
                         this.notify_visible(cx);
                     },
                 ));
         }
 
         let mut root = gpui::div()
-            .on_mouse_up(MouseButton::Right, |_, _, _| overlay::show_taskbar_context_menu())
+            .when(!floating, |root| root.on_mouse_up(MouseButton::Right, |_, _, _| overlay::show_taskbar_context_menu()))
             .flex()
             .flex_row()
             .overflow_hidden()
@@ -1766,53 +2271,231 @@ impl Render for LyricOverlay {
         let row = if show_cover {
             if cover_right { root.child(lyrics_col).child(cover_cell) } else { root.child(cover_cell).child(lyrics_col) }
         } else { root.child(lyrics_col) };
-        let mut card = gpui::div().id("floating-card").relative().flex().flex_col().size_full().overflow_hidden()
-            .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
-                if let Some((grab, width)) = this.resize {
-                    let width = (width + (f32::from(ev.position.x) - grab).round() as i32).clamp(200, 2000);
-                    config::with(true, |c| c.floating_width = width);
-                    this.placement = None;
-                    let _ = this.position_overlay_native();
-                    cx.notify();
-                } else if let Some(drag) = this.drag {
-                    let (cx_screen, cy_screen) = cursor_screen();
-                    let x = drag.win_x + (cx_screen - drag.grab_x).round() as i32;
-                    let y = drag.win_y + (cy_screen - drag.grab_y).round() as i32;
-                    if let Some(p) = this.placement {
-                        overlay::apply_window_rect(crate::OVERLAY_TITLE, x, y, p.width, p.height);
+        let card = gpui::div().id("floating-card").relative().flex().flex_col().size_full().overflow_hidden()
+            .when(floating && !locked, |card| card.bg(rgba(0x00000001)))
+            .when(needs_floating_material && !material_visible, |card| {
+                let base = if self.light_ui { 0xF1F1F1 } else { 0x202124 };
+                let alpha = config::peek(|c| c.floating_panel_opacity.clamp(0.0, 1.0));
+                card.rounded(px(12.0)).bg(rgba((base << 8) | (255.0 * alpha * material_opacity).round() as u32))
+            });
+        card.child(row).into_any_element()
+    }
+}
+
+struct FloatingControlsData {
+    title: String,
+    track: Option<smtc::TrackSnapshot>,
+    narrow: bool,
+    light: bool,
+    can_seek: bool,
+    seek_position: Option<u64>,
+    seek_bounds: std::rc::Rc<std::cell::Cell<Option<Bounds<gpui::Pixels>>>>,
+    opacity: f32,
+    material: bool,
+}
+
+impl FloatingControlsData {
+    fn from_overlay(owner: &LyricOverlay) -> Self {
+        Self {
+            title: owner.floating_title(),
+            track: owner.track.clone(),
+            narrow: owner.placement.is_some_and(|rect| rect.width as f32 / owner.device_scale.max(1.0) < 220.0),
+            light: owner.light_ui,
+            can_seek: owner.floating_can_seek,
+            seek_position: owner.floating_seek.as_ref().map(|seek| seek.position),
+            seek_bounds: owner.floating_seek_bounds.clone(),
+            opacity: owner.floating_panel_fade.value(Instant::now()),
+            material: owner.floating_material_ready,
+        }
+    }
+}
+
+struct FloatingControlsWindow {
+    source: gpui::WeakEntity<LyricOverlay>,
+    data: FloatingControlsData,
+}
+
+impl FloatingControlsWindow {
+    fn controls(&self, height: f32) -> gpui::AnyElement {
+        let track = self.data.track.as_ref();
+        let narrow = self.data.narrow;
+        let (text, subtle, button, button_text, track_color) = if self.data.light {
+            (0x1C1D20, 0x626771, 0x292D34, 0xFFFFFF, 0xBABC_C0)
+        } else {
+            (0xF6F7F8, 0xA9ADB5, 0xEEF1F5, 0x202124, 0x6265_6A)
+        };
+        let playing = track.is_some_and(|t| t.playing);
+        let mut buttons = gpui::div().flex().items_center().justify_center().gap(px(if narrow { 4.0 } else { 6.0 }));
+        for (cmd, glyph, label) in [
+            (3, "prev.svg", "上一曲"),
+            (1, if playing { "pause.svg" } else { "play.svg" }, if playing { "暂停" } else { "播放" }),
+            (2, "next.svg", "下一曲"),
+        ] {
+            let width = if narrow { if cmd == 1 { 28.0 } else { 20.0 } }
+                else if cmd == 1 { 36.0 } else { 32.0 };
+            buttons = buttons.child(gpui::div().id(format!("floating-media-{cmd}"))
+                .w(px(width)).h(px(if narrow { 28.0 } else { 36.0 }))
+                .role(gpui::Role::Button).aria_label(crate::i18n::text(label))
+                .rounded_full().flex().items_center().justify_center()
+                .bg(rgba(if cmd == 1 { (button << 8) | 0xFF } else { 0 }))
+                .when(track.is_some(), |button| button.cursor_pointer()
+                    .on_click(move |_, _, _| { MEDIA_CMD.store(cmd, Ordering::SeqCst); }))
+                .child(gpui::svg().path(glyph).size(px(22.0))
+                    .text_color(rgb(if cmd == 1 { button_text } else { text }))));
+        }
+
+        let duration = track.and_then(|t| t.duration_ms).unwrap_or(0);
+        let can_seek = duration > 0 && self.data.can_seek;
+        let position = self.data.seek_position
+            .or_else(|| track.map(|t| t.effective_position_ms())).unwrap_or(0);
+        let fraction = if duration > 0 { (position as f32 / duration as f32).clamp(0.0, 1.0) } else { 0.0 };
+        let source = self.source.clone();
+        let panel_title = self.data.title.clone();
+        let read = self.data.seek_bounds.clone();
+        let sink = read.clone();
+        let seek = gpui::div().id("floating-seek").w_full().h(px(16.0)).flex_none()
+            .when(can_seek, |seek| seek.cursor_pointer()
+                .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
+                    let Some(bounds) = read.get() else { return; };
+                    let Some(position) = seek_position(f32::from(ev.position.x - bounds.origin.x), f32::from(bounds.size.width), duration) else { return; };
+                    let Some((x, _, _, _)) = overlay::window_rect(&panel_title) else { return; };
+                    let _ = source.update(cx, |owner, cx| {
+                        let Some(track) = owner.track.as_ref() else { return; };
+                        let dpi = owner.device_scale.max(1.0);
+                        owner.floating_seek = Some(FloatingSeek {
+                            track: track.key(),
+                            left: x as f32 + f32::from(bounds.origin.x) * dpi,
+                            width: f32::from(bounds.size.width) * dpi,
+                            duration,
+                            position,
+                        });
+                        owner.notify_visible(cx);
+                    });
+                }))
+            .child(gpui::canvas(move |bounds, _, _| sink.set(Some(bounds)), move |bounds, _, window, _| {
+                let width = f32::from(bounds.size.width);
+                let y = bounds.origin.y + (bounds.size.height - px(3.0)) / 2.0;
+                let bar = Bounds::new(point(bounds.origin.x, y), size(bounds.size.width, px(3.0)));
+                window.paint_quad(gpui::fill(bar, rgb(track_color)).corner_radii(px(1.5)));
+                if can_seek {
+                    window.paint_quad(gpui::fill(Bounds::new(bar.origin, size(px(width * fraction), px(3.0))), rgb(text)).corner_radii(px(1.5)));
+                    window.paint_quad(gpui::fill(Bounds::new(
+                        point(bounds.origin.x + px((width - 12.0).max(0.0) * fraction), y - px(4.5)),
+                        size(px(12.0), px(12.0)),
+                    ), rgb(text)).corner_radii(px(6.0)));
+                }
+            }).size_full());
+
+        let grip = gpui::div().id("floating-move-grip").flex_none().w(px(18.0)).h(px(33.0))
+            .cursor(gpui::CursorStyle::OpenHand)
+            .on_mouse_down(MouseButton::Left, {
+                let source = self.source.clone();
+                move |_, _, cx| {
+                    let _ = source.update(cx, |owner, cx| {
+                        owner.begin_floating_drag();
+                        owner.notify_visible(cx);
+                    });
+                }
+            })
+            .child(gpui::canvas(|_, _, _| (), move |bounds, _, window, _| {
+                for row in 0..5 {
+                    for col in 0..2 {
+                        let origin = bounds.origin + point(px(col as f32 * 8.0), px(1.0 + row as f32 * 7.25));
+                        window.paint_quad(gpui::fill(Bounds::new(origin, size(px(2.0), px(2.0))), rgba((subtle << 8) | 0xAD)).corner_radii(px(1.0)));
                     }
                 }
-            }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                this.resize = None;
-                if this.drag.take().is_some() {
-                    if let Some((x, y, _, _)) = overlay::window_rect(crate::OVERLAY_TITLE) {
-                        config::with(true, |c| c.floating_pos = Some((x, y)));
-                    }
-                    this.placement = None;
-                    this.overlay_pinned = false;
-                }
+            }).size_full());
+        let metadata = gpui::div().flex_1().min_w_0().flex().items_center().child(grip)
+            .child(gpui::div().flex_1().min_w_0().flex().flex_col().gap(px(2.0))
+                .child(gpui::div().relative().top(px(-1.0)).text_size(px(14.0)).line_height(px(17.0)).font_weight(gpui::FontWeight::SEMIBOLD).truncate()
+                    .child(track.map(|t| t.title.clone()).unwrap_or_else(|| crate::i18n::text("暂无播放"))))
+                .child(gpui::div().relative().top(px(2.0)).text_size(px(12.0)).line_height(px(14.0)).text_color(rgb(subtle)).truncate()
+                    .child(track.map(|t| format!("{} · {}", t.artist, source_display_name(&t.source))).unwrap_or_else(|| crate::i18n::text("当前没有播放内容")))));
+
+        let header = gpui::div().flex().items_center().min_h_0().flex_1().gap_2().pb(px(6.0)).child(metadata);
+        let mut panel = gpui::div().flex().flex_col().flex_none().w_full().h(px(height)).overflow_hidden()
+            .px_3().pt(px(2.0)).pb(px(8.0)).font_family(crate::fonts::family()).text_color(rgb(text));
+        panel = if narrow {
+            panel.child(header).child(gpui::div().h(px(34.0)).flex_none().flex().justify_center().child(buttons))
+        } else {
+            panel.child(header.child(buttons))
+        };
+        panel.child(seek)
+            .child(gpui::div().relative().top(px(1.0)).h(px(14.0)).flex_none().flex().justify_between()
+                .text_size(px(11.0)).line_height(px(14.0)).text_color(rgb(subtle))
+                .child(fmt_time(position)).child(fmt_time(duration)))
+            .into_any_element()
+    }
+
+}
+
+impl Render for FloatingControlsWindow {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let height = f32::from(window.viewport_size().height);
+        let mut surface = gpui::div().relative().size_full().overflow_hidden().bg(rgba(0x00000001))
+            .opacity(self.data.opacity).child(self.controls(height));
+        if !self.data.material {
+            let base = if self.data.light { 0xF1F1F1 } else { 0x202124 };
+            let alpha = config::peek(|c| c.floating_panel_opacity.clamp(0.0, 1.0));
+            surface = surface.rounded(px(12.0)).bg(rgba((base << 8) | (255.0 * alpha).round() as u32));
+        }
+        surface
+    }
+}
+
+fn floating_companion_options(title: &str, bounds: (i32, i32, i32, i32), scale: f32) -> WindowOptions {
+    let (x, y, width, height) = bounds;
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+            point(px(x as f32 / scale), px(y as f32 / scale)),
+            size(px(width as f32 / scale), px(height as f32 / scale)),
+        ))),
+        titlebar: Some(TitlebarOptions { title: Some(title.to_owned().into()), appears_transparent: true, ..Default::default() }),
+        is_movable: false,
+        is_resizable: false,
+        focus: false,
+        show: false,
+        kind: WindowKind::PopUp,
+        window_background: WindowBackgroundAppearance::Transparent,
+        ..Default::default()
+    }
+}
+
+struct FloatingResizeWindow {
+    source: gpui::WeakEntity<LyricOverlay>,
+    light: bool,
+    hovered: bool,
+    dragging: bool,
+}
+
+impl Render for FloatingResizeWindow {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let source = self.source.clone();
+        let color = if self.light { 0x1C1D20 } else { 0xF6F7F8 };
+        let alpha = if self.dragging { 0xFF } else if self.hovered { 0xBF } else { 0x4D };
+        gpui::div().id("floating-resize").size_full().bg(rgba(0x00000001))
+            .cursor(gpui::CursorStyle::ResizeUpRightDownLeft)
+            .on_hover(cx.listener(|view, hovered, _, cx| {
+                view.hovered = *hovered;
                 cx.notify();
             }))
-            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                if FLOATING_MODE.load(Ordering::SeqCst) && !config::peek(|c| c.floating_locked) {
-                    this.floating_expanded = *hovered;
-                    this.placement = None;
-                    let _ = this.position_overlay_native();
-                    cx.notify();
-                }
-            }))
-            .child(row);
-        if floating_controls {
-            card = card.child(self.floating_controls(scale, cx))
-                .child(gpui::div().id("floating-resize").absolute().top_0().right_0().size(px(16.0))
-                    .cursor(gpui::CursorStyle::ResizeLeftRight).text_color(rgba(0xFFFFFF66)).child("◥")
-                    .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
-                        this.resize=Some((ev.position.x.into(),config::peek(|c| c.floating_width))); cx.notify();
-                    })));
-        }
-        card
-        .into_any_element()
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                let _ = source.update(cx, |owner, _| owner.begin_floating_resize());
+            })
+            .child(gpui::canvas(|_, _, _| (), move |bounds, _, window, _| {
+                let origin = point(bounds.right() - px(16.0), bounds.top() + px(6.0));
+                let at = |x, y| origin + point(px(x), px(y));
+                let mut grip = gpui::PathBuilder::fill();
+                grip.move_to(at(1.45, 0.0));
+                grip.line_to(at(6.5, 0.0));
+                grip.arc_to(point(px(3.5), px(3.5)), px(0.0), false, true, at(10.0, 3.5));
+                grip.line_to(at(10.0, 8.55));
+                grip.arc_to(point(px(0.6), px(0.6)), px(0.0), false, true, at(8.976, 8.976));
+                grip.line_to(at(1.024, 1.024));
+                grip.arc_to(point(px(0.6), px(0.6)), px(0.0), false, true, at(1.45, 0.0));
+                grip.close();
+                if let Ok(grip) = grip.build() { window.paint_path(grip, rgba((color << 8) | alpha)); }
+            }).size_full())
     }
 }
 
@@ -2461,6 +3144,17 @@ fn seek_position(x: f32, width: f32, duration_ms: u64) -> Option<u64> {
 
 #[cfg(test)]
 mod panel_tests {
+    #[test]
+    fn floating_panel_chooses_the_available_side_without_moving_lyrics() {
+        let work = windows::Win32::Foundation::RECT { left: -1920, top: -100, right: 0, bottom: 980 };
+        assert_eq!(super::floating_panel_layout(30, 44, 96, work), (false, 96));
+        assert_eq!(super::floating_panel_layout(936, 44, 96, work), (true, 96));
+        let shallow = windows::Win32::Foundation::RECT { bottom: 50, ..work };
+        assert_eq!(super::floating_panel_layout(-40, 44, 96, shallow), (true, 60));
+        assert_eq!(super::floating_panel_height(219), 128);
+        assert_eq!(super::floating_panel_height(220), 96);
+    }
+
     use super::*;
     #[test]
     fn first_missing_snapshot_and_short_interruptions_retain_content() {

@@ -22,7 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     KillTimer, LoadCursorW, PostMessageW, RegisterClassExW, RegisterWindowMessageW, SetParent, SetTimer,
     SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW, TranslateMessage, WNDCLASSEXW, GA_PARENT, GA_ROOTOWNER,
     GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, MSG,
-    PBT_APMRESUMEAUTOMATIC, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    PBT_APMRESUMEAUTOMATIC, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING,
     SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
     WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_TIMER, WS_BORDER, WS_CAPTION, WS_CHILD,
     WS_DLGFRAME, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME, WS_VISIBLE,
@@ -81,15 +81,18 @@ pub fn retire_window(title: &str) {
 
 /// 将指定尺寸的顶层窗口坐标夹到所在显示器的工作区内，防止浮窗或控制面板落到屏外。
 pub fn clamp_to_work_area(x: i32, y: i32, w: i32, h: i32) -> (i32, i32) {
-    let center = POINT { x: x + w / 2, y: y + h / 2 };
+    clamp_rect_origin(x, y, w, h, work_area_at(x.saturating_add(w / 2), y.saturating_add(h / 2)))
+}
+
+pub(crate) fn work_area_at(x: i32, y: i32) -> RECT {
+    let center = POINT { x, y };
     let monitor = unsafe { MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST) };
-    let work = monitor_info(monitor).map(|info| info.rcWork).unwrap_or_else(|| RECT {
+    monitor_info(monitor).map(|info| info.rcWork).unwrap_or_else(|| RECT {
         left: 0,
         top: 0,
         right: unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(1),
         bottom: unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(1),
-    });
-    clamp_rect_origin(x, y, w, h, work)
+    })
 }
 
 pub(crate) fn clamp_rect_origin(x: i32, y: i32, w: i32, h: i32, bounds: RECT) -> (i32, i32) {
@@ -99,6 +102,15 @@ pub(crate) fn clamp_rect_origin(x: i32, y: i32, w: i32, h: i32, bounds: RECT) ->
 }
 
 /// Read-only diagnostic used by --check-taskbar, including from another process.
+pub(crate) fn pointer_over_floating_group(titles: &[&str]) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, WindowFromPoint};
+
+    let mut position = POINT::default();
+    if unsafe { GetCursorPos(&mut position) }.is_err() { return false; }
+    let hit = unsafe { WindowFromPoint(position) };
+    !hit.0.is_null() && titles.iter().any(|title| valid_own_window(title) == Some(hit))
+}
+
 pub fn overlay_is_visible() -> bool {
     diagnostic_window().is_some_and(|hwnd| unsafe { IsWindowVisible(hwnd) }.as_bool())
 }
@@ -238,6 +250,43 @@ pub fn apply_window_rect(title: &str, x: i32, y: i32, w: i32, h: i32) -> bool {
     true
 }
 
+pub(crate) fn position_floating_companion(title: &str, bounds: (i32, i32, i32, i32)) -> Option<HWND> {
+    let hwnd = valid_own_window(title)?;
+    let (left, top, right, bottom) = prepare_window(hwnd);
+    let (x, y, width, height) = bounds;
+    unsafe { SetWindowPos(hwnd, None, x - left, y - top, width + left + right, height + top + bottom,
+        SWP_NOACTIVATE | SWP_NOZORDER) }.ok()?;
+    Some(hwnd)
+}
+
+/// The floating controls must inherit the lyrics window's native topmost band,
+/// then sit immediately above the visible lyrics without activating either HWND.
+pub(crate) fn order_floating_controls(controls: HWND, lyrics: HWND) -> bool {
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    unsafe {
+        let topmost = |hwnd| GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize != 0;
+        let lyrics_topmost = topmost(lyrics);
+        if topmost(controls) != lyrics_topmost
+            && SetWindowPos(controls, Some(if lyrics_topmost { HWND_TOPMOST } else { HWND_NOTOPMOST }),
+                0, 0, 0, 0, flags).is_err()
+        {
+            return false;
+        }
+        let mut above = GetWindow(lyrics, GW_HWNDPREV).ok();
+        while let Some(hwnd) = above {
+            if hwnd == controls { return true; }
+            if IsWindowVisible(hwnd).as_bool() { break; }
+            above = GetWindow(hwnd, GW_HWNDPREV).ok();
+        }
+        if SetWindowPos(controls, above, 0, 0, 0, 0, flags).is_ok() { return true; }
+        let flags = flags | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING;
+        SetWindowPos(controls, Some(if lyrics_topmost { HWND_TOPMOST } else { HWND_BOTTOM }),
+            0, 0, 0, 0, flags).is_ok()
+            && SetWindowPos(lyrics, Some(controls), 0, 0, 0, 0, flags).is_ok()
+    }
+}
+
+
 pub(crate) fn own_window(title: &str) -> Option<HWND> { valid_own_window(title) }
 
 // Our own queued frame signal. Posting this (rather than synchronously drawing)
@@ -249,8 +298,8 @@ pub(crate) fn request_panel_frame() {
     }
 }
 
-pub(crate) fn request_overlay_frame() {
-    if let Some(hwnd) = own_window(crate::OVERLAY_TITLE) {
+pub(crate) fn request_overlay_frame(title: &str) {
+    if let Some(hwnd) = own_window(title) {
         let _ = unsafe { PostMessageW(Some(hwnd), WM_PANEL_FRAME, WPARAM(0), LPARAM(0)) };
     }
 }
@@ -274,8 +323,8 @@ pub(crate) fn post_cover_click_for_smoke(x: i32, y: i32, double: bool) -> bool {
 /// Returns `NeedsRecreation` when leaving an established cross-process embedding
 /// (to floating mode or to a different taskbar HWND), because Windows permanently
 /// invalidates the HWND's DWM composition surface on reparent out of Explorer.
-pub fn place_lyrics(x: i32, y: i32, w: i32, h: i32, floating: bool) -> PlaceResult {
-    let Some(hwnd) = valid_own_window(crate::OVERLAY_TITLE) else { return PlaceResult::Failed };
+pub fn place_lyrics(title: &str, x: i32, y: i32, w: i32, h: i32, floating: bool) -> PlaceResult {
+    let Some(hwnd) = valid_own_window(title) else { return PlaceResult::Failed };
     let target_info = if floating { None } else { taskbar_target_info().or_else(taskbar_rect_ex) };
     let target_bar = if floating {
         None
@@ -1143,10 +1192,8 @@ pub fn taskbar_rect_ex() -> Option<TaskbarRectInfo> {
     if bars.is_empty() {
         return None;
     }
-    let selected_ids = crate::config::peek(|c| c.selected_display_ids.clone());
-    let allowed_bars: Vec<(HWND, bool)> = if selected_ids.is_empty() {
-        bars.clone()
-    } else {
+    let selected_ids = crate::config::peek(|c| c.selected_displays_only().then(|| c.selected_display_ids.clone()));
+    let allowed_bars: Vec<(HWND, bool)> = if let Some(selected_ids) = selected_ids {
         let filtered: Vec<(HWND, bool)> = bars
             .iter()
             .copied()
@@ -1156,7 +1203,13 @@ pub fn taskbar_rect_ex() -> Option<TaskbarRectInfo> {
                     .is_some_and(|name| selected_ids.iter().any(|id| id.eq_ignore_ascii_case(&name)))
             })
             .collect();
-        if filtered.is_empty() { bars } else { filtered }
+        if filtered.is_empty() {
+            bars.iter().copied().find(|(_, primary)| *primary).or_else(|| bars.first().copied()).into_iter().collect()
+        } else {
+            filtered
+        }
+    } else {
+        bars
     };
 
     let (_target_monitor, target_rect) = foreground_monitor();
@@ -1950,10 +2003,12 @@ pub fn apply_topmost_policy(title: &str, fullscreen: bool, desktop_layer: bool) 
     if unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } & WS_CHILD.0 as isize != 0 {
         return;
     }
+    let topmost = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } & WS_EX_TOPMOST.0 as isize != 0;
     let insert_after = match topmost_mode(fullscreen, desktop_layer) {
-        TopmostMode::Topmost => HWND_TOPMOST,
-        TopmostMode::Fullscreen => HWND_NOTOPMOST,
+        TopmostMode::Topmost if !topmost => HWND_TOPMOST,
+        TopmostMode::Fullscreen if topmost => HWND_NOTOPMOST,
         TopmostMode::Desktop => HWND_BOTTOM,
+        _ => return,
     };
     unsafe {
         let _ = SetWindowPos(
@@ -2027,6 +2082,17 @@ pub fn lyrics_region_visible() -> bool {
 pub fn fullscreen_app_active() -> bool {
     root_foreground().is_some_and(|hwnd| {
         foreground_is_fullscreen_app(hwnd) && !taskbar_above(hwnd)
+    })
+}
+
+pub(crate) fn fullscreen_app_on_monitor_of(title: &str) -> bool {
+    let Some(lyrics) = valid_own_window(title) else { return false; };
+    root_foreground().is_some_and(|foreground| {
+        let same_monitor = unsafe {
+            MonitorFromWindow(foreground, MONITOR_DEFAULTTONEAREST)
+                == MonitorFromWindow(lyrics, MONITOR_DEFAULTTONEAREST)
+        };
+        same_monitor && foreground_is_fullscreen_app(foreground) && !taskbar_above(foreground)
     })
 }
 

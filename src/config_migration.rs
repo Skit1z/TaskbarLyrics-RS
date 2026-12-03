@@ -79,6 +79,18 @@ pub fn map_legacy(root: &Value) -> Value {
     let mut out = Map::new();
 
     copy_bool(&mut out, root, "UseFloatingWindow", "floating_mode");
+    if let Some(mode) = get(root, "LyricsDisplayMode", "lyrics_display_mode") {
+        let selected = match (mode.as_str(), mode.as_u64()) {
+            (Some("Selected" | "selected"), _) | (_, Some(1)) => Some(true),
+            (Some("All" | "all"), _) | (_, Some(0)) => Some(false),
+            _ => None,
+        };
+        if let Some(selected) = selected { out.insert("selected_displays_only".into(), json!(selected)); }
+    }
+    if let Some(ids) = get(root, "SelectedDisplayIds", "selected_display_ids").and_then(Value::as_array) {
+        let ids: Vec<_> = ids.iter().filter_map(Value::as_str).filter(|id| !id.is_empty()).collect();
+        out.insert("selected_display_ids".into(), json!(ids));
+    }
     copy_bool(&mut out, root, "ShowLyricsOnStartup", "lyrics_visible");
     copy_bool(&mut out, root, "ShowLyricTranslation", "show_translation");
     copy_bool(&mut out, root, "EnableWordScanning", "word_scan");
@@ -92,6 +104,22 @@ pub fn map_legacy(root: &Value) -> Value {
     copy_int(&mut out, root, "WindowWidth", "overlay_width");
     copy_int(&mut out, root, "FloatingWindowWidth", "floating_width");
     copy_uint(&mut out, root, "LyricsLayoutScalePercent", "scale_percent");
+    copy_uint(&mut out, root, "FloatingLyricsLayoutScalePercent", "floating_scale_percent");
+    copy_bool(&mut out, root, "EnableFloatingControlPanel", "enable_floating_control_panel");
+    copy_bool(&mut out, root, "ShowFloatingBackground", "show_floating_background");
+    copy_bool(&mut out, root, "ForceAlwaysOnTop", "force_always_on_top");
+    copy_float(&mut out, root, "FloatingPanelBlurAmount", "floating_panel_blur");
+    copy_float(&mut out, root, "FloatingPanelBrightness", "floating_panel_brightness");
+    copy_float(&mut out, root, "FloatingPanelTintOpacity", "floating_panel_opacity");
+    if let Some(layer) = get(root, "FloatingWindowLayer", "floating_window_layer") {
+        let layer = match (layer.as_str(), layer.as_u64()) {
+            (Some("Desktop" | "desktop"), _) | (_, Some(0)) => Some("desktop"),
+            (Some("Window" | "window"), _) | (_, Some(1)) => Some("window"),
+            (Some("Fullscreen" | "fullscreen"), _) | (_, Some(2)) => Some("fullscreen"),
+            _ => None,
+        };
+        if let Some(layer) = layer { out.insert("floating_window_layer".into(), json!(layer)); }
+    }
     copy_int(&mut out, root, "LyricOffsetMilliseconds", "offset_ms");
     copy_float(&mut out, root, "FontSize", "font_size");
     copy_float(&mut out, root, "CoverSize", "cover_size");

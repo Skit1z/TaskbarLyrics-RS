@@ -159,7 +159,40 @@ pub enum UpdateDownloadSource {
     GhFast,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FloatingWindowLayer { Desktop, Window, Fullscreen }
+
 impl Config {
+    pub fn selected_displays_only(&self) -> bool {
+        self.selected_displays_only.unwrap_or(!self.selected_display_ids.is_empty())
+    }
+
+    pub fn floating_layer(&self) -> FloatingWindowLayer {
+        self.floating_window_layer.unwrap_or(if self.force_always_on_top {
+            FloatingWindowLayer::Fullscreen
+        } else {
+            FloatingWindowLayer::Window
+        })
+    }
+
+    pub fn layout_scale_percent(&self) -> u32 {
+        if self.floating_mode {
+            self.floating_scale_percent.unwrap_or(self.scale_percent)
+        } else {
+            self.scale_percent
+        }.clamp(25, 300)
+    }
+
+    pub fn set_layout_scale_percent(&mut self, scale: u32) {
+        if self.floating_mode {
+            self.floating_scale_percent = Some(scale);
+        } else {
+            self.floating_scale_percent.get_or_insert(self.scale_percent);
+            self.scale_percent = scale;
+        }
+    }
+
     pub fn download_source(&self) -> UpdateDownloadSource {
         self.update_download_source.unwrap_or(if self.update_use_gh_proxy {
             UpdateDownloadSource::GhProxy
@@ -203,6 +236,9 @@ pub struct Config {
     pub overlay_width: i32,
     #[serde(default = "default_scale")]
     pub scale_percent: u32,
+    /// Older RS configs shared their scale between the two display modes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floating_scale_percent: Option<u32>,
     #[serde(default)]
     pub offset_ms: i64,
     #[serde(default = "default_true")]
@@ -210,6 +246,8 @@ pub struct Config {
     /// 浮窗模式下的手动位置（物理像素 x,y）；None = 默认位
     #[serde(default)]
     pub floating_pos: Option<(i32, i32)>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(crate) floating_display_positions: std::collections::BTreeMap<String, crate::floating_displays::Position>,
     /// 浮窗模式宽度（与任务栏模式的 overlay_width 分开，对齐原版 floatingWidth）
     #[serde(default = "default_width")]
     pub floating_width: i32,
@@ -360,6 +398,14 @@ pub struct Config {
     pub enable_floating_control_panel: bool,
     #[serde(default)]
     pub show_floating_background: bool,
+    #[serde(default)]
+    pub floating_window_layer: Option<FloatingWindowLayer>,
+    #[serde(default = "default_floating_blur")]
+    pub floating_panel_blur: f32,
+    #[serde(default = "default_floating_brightness")]
+    pub floating_panel_brightness: f32,
+    #[serde(default = "default_floating_opacity")]
+    pub floating_panel_opacity: f32,
     #[serde(default = "default_true")]
     pub force_always_on_top: bool,
     #[serde(default = "default_true")]
@@ -369,6 +415,8 @@ pub struct Config {
     /// 空 = 跟随系统（全部显示器）；非空 = 仅在列出的显示器上显示
     #[serde(default)]
     pub selected_display_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_displays_only: Option<bool>,
     /// 按曲偏移镜像（权威存储见 track-offsets.json）
     #[serde(default)]
     pub track_offsets: Vec<TrackOffsetEntry>,
@@ -380,6 +428,10 @@ fn default_true() -> bool {
 fn default_width() -> i32 {
     420
 }
+fn default_floating_blur() -> f32 { 32.0 }
+fn default_floating_brightness() -> f32 { 0.25 }
+fn default_floating_opacity() -> f32 { 0.55 }
+
 fn default_scale() -> u32 {
     100
 }
@@ -525,9 +577,11 @@ impl Default for Config {
             word_scan: true,
             overlay_width: default_width(),
             scale_percent: default_scale(),
+            floating_scale_percent: None,
             offset_ms: 0,
             search_fallback: true,
             floating_pos: None,
+            floating_display_positions: Default::default(),
             floating_width: default_width(),
             font_size: default_font_size(),
             cover_size: default_cover_size(),
@@ -586,9 +640,14 @@ impl Default for Config {
             control_panel_trigger_lyrics: false,
             enable_floating_control_panel: default_true(),
             show_floating_background: false,
+            floating_window_layer: None,
+            floating_panel_blur: default_floating_blur(),
+            floating_panel_brightness: default_floating_brightness(),
+            floating_panel_opacity: default_floating_opacity(),
             force_always_on_top: default_true(),
             taskbar_avoidance_enabled: default_true(),
             selected_display_ids: Vec::new(),
+            selected_displays_only: None,
             track_offsets: Vec::new(),
         }
     }
@@ -1304,7 +1363,7 @@ fn apply_atomics(cfg: &Config) {
     ui::SHOW_TRANSLATION.store(cfg.show_translation, Ordering::SeqCst);
     ui::WORD_SCAN_ON.store(cfg.word_scan, Ordering::SeqCst);
     ui::OVERLAY_WIDTH.store(cfg.overlay_width, Ordering::SeqCst);
-    ui::SCALE_PERCENT.store(cfg.scale_percent, Ordering::SeqCst);
+    ui::SCALE_PERCENT.store(cfg.layout_scale_percent(), Ordering::SeqCst);
     ui::TRACK_OFFSET_MS.store(cfg.offset_ms, Ordering::SeqCst);
     ui::SPECTRUM_MODE.store(cfg.spectrum_mode.min(3), Ordering::SeqCst);
     crate::spectrum::wake_capture();
@@ -1420,6 +1479,18 @@ mod tests {
         assert_eq!(LyricPolicy { primary: 2, ..p }.resolve(false, false, true), Some(2));
         let legacy: Config = serde_json::from_str(r#"{"spectrum_mode":2}"#).unwrap();
         assert!(legacy.lyric_policy.is_none());
+    }
+
+    #[test]
+    fn floating_layout_scale_is_independent_and_inherits_legacy_value() {
+        let mut cfg: Config = serde_json::from_str(r#"{"scale_percent":125}"#).unwrap();
+        cfg.set_layout_scale_percent(100);
+        assert_eq!(cfg.layout_scale_percent(), 100);
+        cfg.floating_mode = true;
+        assert_eq!(cfg.layout_scale_percent(), 125);
+        cfg.set_layout_scale_percent(150);
+        cfg.floating_mode = false;
+        assert_eq!(cfg.layout_scale_percent(), 100);
     }
 
     #[test]

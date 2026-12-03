@@ -156,11 +156,17 @@ impl Material {
     }
 
     pub fn configure(&self, light: bool, floating: bool) -> Result<()> {
-        let appearance = crate::config::peek(|c| c.appearance.clone());
-        let (brightness, opacity) = if floating { (0.25, 0.55) } else {
-            (appearance.brightness.clamp(0, 100) as f32 / 100.0, appearance.opacity.clamp(0, 100) as f32 / 100.0)
-        };
-        let amount = if floating { 32.0 } else { appearance.blur.clamp(0, 100) as f32 };
+        let (brightness, opacity, amount) = crate::config::peek(|cfg| {
+            if floating {
+                (cfg.floating_panel_brightness.clamp(0.0, 1.0),
+                 cfg.floating_panel_opacity.clamp(0.0, 1.0),
+                 cfg.floating_panel_blur.clamp(0.0, 64.0))
+            } else {
+                (cfg.appearance.brightness.clamp(0, 100) as f32 / 100.0,
+                 cfg.appearance.opacity.clamp(0, 100) as f32 / 100.0,
+                 cfg.appearance.blur.clamp(0, 100) as f32)
+            }
+        });
         if self.last_blur.get() != amount {
             let source = CompositionEffectSourceParameter::Create(&HSTRING::from("Backdrop"))?;
             let effect: IGraphicsEffect = GaussianBlur { amount, source: source.cast()?, name: RefCell::new(HSTRING::from("Blur")) }.into();
@@ -180,9 +186,14 @@ impl Material {
     }
 
     pub fn update(&self, owner: HWND, opacity: f32, scale: f32) -> Result<()> {
-        let _span = crate::panel_trace::Span::new("material update");
+        let mut rect = windows::Win32::Foundation::RECT::default();
+        unsafe { GetWindowRect(owner, &mut rect) }?;
+        self.update_bounds(owner, rect, opacity, scale)
+    }
+
+    pub(crate) fn update_bounds(&self, owner: HWND, rect: windows::Win32::Foundation::RECT, opacity: f32, scale: f32) -> Result<()> {
         let first_show = !self.shown.get();
-        self.position(owner, scale)?;
+        self.position_rect(owner, rect, scale)?;
         let opacity = opacity.clamp(0.0, 1.0);
         if self.last_opacity.get() != opacity {
             self.root.SetOpacity(opacity)?;
@@ -207,6 +218,10 @@ impl Material {
     fn position(&self, owner: HWND, scale: f32) -> Result<()> {
         let mut rect = windows::Win32::Foundation::RECT::default();
         unsafe { GetWindowRect(owner, &mut rect) }?;
+        self.position_rect(owner, rect, scale)
+    }
+
+    fn position_rect(&self, owner: HWND, rect: windows::Win32::Foundation::RECT, scale: f32) -> Result<()> {
         let size = Vector2 { X: (rect.right - rect.left) as f32, Y: (rect.bottom - rect.top) as f32 };
         let prev = self.last_bounds.get();
         let bounds = (rect.left, rect.top, size.X as i32, size.Y as i32);
@@ -232,7 +247,18 @@ impl Material {
     }
 
     fn show_below(&self, owner: HWND) -> Result<()> {
-        let adjacent = unsafe { GetWindow(owner, GW_HWNDNEXT) }.is_ok_and(|next| next == self.window.0);
+        let topmost = |hwnd| unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } & WS_EX_TOPMOST.0 as isize != 0;
+        let owner_topmost = topmost(owner);
+        if owner_topmost != topmost(self.window.0) {
+            unsafe { SetWindowPos(self.window.0, Some(if owner_topmost { HWND_TOPMOST } else { HWND_NOTOPMOST }),
+                0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) }?;
+        }
+        let mut next = unsafe { GetWindow(owner, GW_HWNDNEXT) }.ok();
+        while let Some(hwnd) = next {
+            if hwnd == self.window.0 || unsafe { IsWindowVisible(hwnd) }.as_bool() { break; }
+            next = unsafe { GetWindow(hwnd, GW_HWNDNEXT) }.ok();
+        }
+        let adjacent = next == Some(self.window.0);
         if !self.shown.get() || !adjacent {
             let (x, y, width, height) = self.last_bounds.get().unwrap_or((0, 0, 1, 1));
             unsafe { SetWindowPos(self.window.0, Some(owner), x, y,

@@ -13,6 +13,7 @@ mod demo;
 mod sticky;
 mod config_migration;
 mod fonts;
+mod floating_displays;
 mod floating_lock;
 mod hotkeys;
 mod icons;
@@ -129,14 +130,19 @@ fn main() {
             return;
         }
         if std::env::args().any(|a| a == "--preview-floating") {
-            config::with(true, |c| { c.floating_mode = true; c.floating_pos = Some((300, 300)); c.single_line = true; c.hide_when_idle = false; });
+            config::with(true, |c| {
+                c.floating_mode = true;
+                c.floating_pos.get_or_insert((300, 300));
+                c.single_line = true;
+                c.hide_when_idle = false;
+            });
             let opts = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds { origin: point(px(300.0), px(300.0)), size: size(px(420.0), px(44.0)) })),
                 titlebar: Some(TitlebarOptions { title: Some(OVERLAY_TITLE.into()), appears_transparent: true, ..Default::default() }),
                 kind: WindowKind::PopUp, focus: false, is_movable: false, is_resizable: false,
                 window_background: WindowBackgroundAppearance::Transparent, ..Default::default()
             };
-            let _ = cx.open_window(opts, |_, cx| cx.new(ui::LyricOverlay::floating_preview));
+            let _ = cx.open_window(opts, |window, cx| cx.new(|cx| ui::LyricOverlay::floating_preview(window, cx)));
             return;
         }
         // gpui-component 控件（Input/Slider）默认浅色，跟随本项目的工具窗口主题

@@ -349,7 +349,7 @@ impl SettingsWindow {
         cx.subscribe(&scale_slider, |_, _, event: &SliderEvent, cx| {
             if let Some(v) = slider_value(event) {
                 SCALE_PERCENT.store(v as u32, Ordering::SeqCst);
-                crate::config::with(true, |c| c.scale_percent = v as u32);
+                crate::config::with(true, |c| c.set_layout_scale_percent(v as u32));
                 cx.notify();
             }
         })
@@ -3219,50 +3219,8 @@ pub(crate) fn display_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement
     col.into_any_element()
 }
 
-/// 枚举系统显示器设备名（Win32 EnumDisplayMonitors）；失败时返回空列表。
 pub(crate) fn available_displays() -> Vec<String> {
-    #[cfg(target_os = "windows")]
-    {
-        use windows::core::BOOL;
-        use windows::Win32::Foundation::{LPARAM, RECT};
-        use windows::Win32::Graphics::Gdi::{
-            EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
-        };
-        unsafe extern "system" fn on_monitor(
-            monitor: HMONITOR,
-            _: HDC,
-            _: *mut RECT,
-            data: LPARAM,
-        ) -> BOOL {
-            let list = &mut *(data.0 as *mut Vec<String>);
-            let mut info = MONITORINFOEXW::default();
-            info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
-            if GetMonitorInfoW(monitor, &mut info.monitorInfo as *mut MONITORINFO).as_bool() {
-                let name = String::from_utf16_lossy(&info.szDevice)
-                    .trim_end_matches('\0')
-                    .to_string();
-                if !name.is_empty() {
-                    list.push(name);
-                }
-            }
-            BOOL(1)
-        }
-        let mut list: Vec<String> = Vec::new();
-        unsafe {
-            let _ = EnumDisplayMonitors(
-                None,
-                None,
-                Some(on_monitor),
-                LPARAM(&mut list as *mut Vec<String> as isize),
-            );
-        }
-        list
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        Vec::new()
-    }
+    crate::floating_displays::connected().into_iter().map(|display| display.id).collect()
 }
-
 
 impl Drop for SettingsWindow { fn drop(&mut self) { crate::spectrum::set_settings_demand(false); } }

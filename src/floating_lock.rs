@@ -5,18 +5,34 @@
 //! to the Windows 11 taskbar (native right-click menu), while a tiny invisible layered target
 //! keeps only the cover square interactive (both in embedded mode and locked floating mode).
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
-use windows::Win32::{Foundation::*, Graphics::Gdi::*, System::LibraryLoader::GetModuleHandleW, UI::WindowsAndMessaging::*};
+use std::{cell::RefCell, collections::HashMap, sync::OnceLock};
+use windows::Win32::{
+    Foundation::*, Graphics::Gdi::*, System::LibraryLoader::GetModuleHandleW,
+    UI::WindowsAndMessaging::*,
+};
 
-static UNLOCK: OnceLock<isize> = OnceLock::new();
-static COVER_TARGET_ACTIVE: AtomicBool = AtomicBool::new(false);
 static EMBEDDED_COVER_CLICKED: AtomicBool = AtomicBool::new(false);
-static LAST_TARGET_RECT: Mutex<Option<(i32, i32, i32, i32)>> = Mutex::new(None);
+
+struct CoverTarget {
+    hwnd: HWND,
+    rect: Option<(i32, i32, i32, i32)>,
+    unlock_requested: bool,
+}
+
+impl Drop for CoverTarget {
+    fn drop(&mut self) {
+        let _ = unsafe { DestroyWindow(self.hwnd) };
+    }
+}
+
+thread_local! {
+    static TARGETS: RefCell<HashMap<String, CoverTarget>> = RefCell::new(HashMap::new());
+}
 
 /// 当前配置下歌词窗口是否应对歌词区开启跨进程鼠标穿透（`WS_EX_TRANSPARENT`）。
 pub fn wants_click_through(cfg: &crate::config::Config) -> bool {
     if cfg.floating_mode {
-        cfg.floating_locked && cfg.show_cover
+        cfg.floating_locked
     } else {
         !(cfg.enable_control_panel && cfg.control_panel_trigger_lyrics)
     }
@@ -24,7 +40,11 @@ pub fn wants_click_through(cfg: &crate::config::Config) -> bool {
 
 /// 当前是否由独立封面命中层代理封面悬停/点击。
 pub fn cover_target_active() -> bool {
-    COVER_TARGET_ACTIVE.load(Ordering::Relaxed)
+    TARGETS.with_borrow(|targets| {
+        targets
+            .get(crate::OVERLAY_TITLE)
+            .is_some_and(|target| unsafe { IsWindowVisible(target.hwnd) }.as_bool())
+    })
 }
 
 /// 消费一次来自独立封面命中层的嵌入模式点击。
@@ -33,14 +53,18 @@ pub fn take_embedded_cover_click() -> bool {
 }
 
 unsafe extern "system" fn unlock_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-    if msg == WM_MOUSEACTIVATE { return LRESULT(MA_NOACTIVATE as isize); }
+    if msg == WM_MOUSEACTIVATE {
+        return LRESULT(MA_NOACTIVATE as isize);
+    }
     let floating = crate::ui::FLOATING_MODE.load(Ordering::SeqCst);
     if floating {
         if msg == WM_LBUTTONUP {
-            crate::config::with(true, |c| c.floating_locked = false);
+            TARGETS.with_borrow_mut(|targets| {
+                if let Some(target) = targets.values_mut().find(|target| target.hwnd == hwnd) {
+                    target.unlock_requested = true;
+                }
+            });
             let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
-            COVER_TARGET_ACTIVE.store(false, Ordering::Relaxed);
-            if let Ok(mut last) = LAST_TARGET_RECT.lock() { *last = None; }
             return LRESULT(0);
         }
     } else {
@@ -57,58 +81,107 @@ unsafe extern "system" fn unlock_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
     unsafe { DefWindowProcW(hwnd, msg, w, l) }
 }
 
-fn unlock_window() -> Option<HWND> {
-    let raw = *UNLOCK.get_or_init(|| unsafe {
-        let Ok(instance) = GetModuleHandleW(None) else { return 0; };
+fn unlock_window() -> Option<CoverTarget> {
+    static CLASS: OnceLock<u16> = OnceLock::new();
+    unsafe {
+        let instance = GetModuleHandleW(None).ok()?;
         let name = windows::core::w!("taskbar-lyrics-cover-unlock");
-        RegisterClassW(&WNDCLASSW {
-            lpfnWndProc: Some(unlock_proc),
-            hInstance: instance.into(),
-            lpszClassName: name,
-            hCursor: LoadCursorW(None, IDC_HAND).unwrap_or_default(),
-            hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
-            ..Default::default()
+        CLASS.get_or_init(|| {
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(unlock_proc),
+                hInstance: instance.into(),
+                lpszClassName: name,
+                hCursor: LoadCursorW(None, IDC_HAND).unwrap_or_default(),
+                hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
+                ..Default::default()
+            })
         });
-        let Ok(hwnd) = CreateWindowExW(
+        let hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
             name,
             name,
             WS_POPUP,
-            0, 0, 1, 1,
-            None, None, Some(instance.into()), None,
-        ) else { return 0; };
+            0,
+            0,
+            1,
+            1,
+            None,
+            None,
+            Some(instance.into()),
+            None,
+        )
+        .ok()?;
         let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 1, LWA_ALPHA);
-        hwnd.0 as isize
-    });
-    (raw != 0).then_some(HWND(raw as *mut _))
-}
-
-pub fn hovered() -> bool {
-    let Some(raw) = UNLOCK.get() else { return false; };
-    if *raw == 0 || !COVER_TARGET_ACTIVE.load(Ordering::Relaxed) { return false; }
-    unsafe {
-        let hwnd = HWND(*raw as *mut _);
-        let mut cursor = POINT::default();
-        let mut bounds = RECT::default();
-        IsWindowVisible(hwnd).as_bool()
-            && GetCursorPos(&mut cursor).is_ok()
-            && GetWindowRect(hwnd, &mut bounds).is_ok()
-            && cursor.x >= bounds.left
-            && cursor.x < bounds.right
-            && cursor.y >= bounds.top
-            && cursor.y < bounds.bottom
+        Some(CoverTarget {
+            hwnd,
+            rect: None,
+            unlock_requested: false,
+        })
     }
 }
 
+pub fn hovered() -> bool {
+    hovered_for(crate::OVERLAY_TITLE)
+}
+
+pub fn hovered_for(title: &str) -> bool {
+    TARGETS.with_borrow(|targets| {
+        targets.get(title).is_some_and(|target| unsafe {
+            let mut cursor = POINT::default();
+            IsWindowVisible(target.hwnd).as_bool()
+                && GetCursorPos(&mut cursor).is_ok()
+                && WindowFromPoint(cursor) == target.hwnd
+        })
+    })
+}
+
+pub fn release(title: &str) {
+    TARGETS.with_borrow_mut(|targets| {
+        targets.remove(title);
+    });
+}
+
+pub fn take_floating_unlock(title: &str) -> bool {
+    TARGETS.with_borrow_mut(|targets| {
+        targets
+            .get_mut(title)
+            .is_some_and(|target| std::mem::take(&mut target.unlock_requested))
+    })
+}
+
 pub fn sync(visible: bool, dpi: f32) {
-    let Some(owner) = crate::overlay::own_window(crate::OVERLAY_TITLE) else { return; };
-    let cfg = crate::config::peek(Clone::clone);
-    let click_through = wants_click_through(&cfg);
-    let need_cover_target = visible && click_through && cfg.show_cover && if cfg.floating_mode {
-        cfg.floating_locked
-    } else {
-        cfg.enable_control_panel && cfg.control_panel_trigger_cover
+    sync_for(crate::OVERLAY_TITLE, visible, dpi, None);
+}
+
+pub fn sync_for(title: &str, visible: bool, dpi: f32, floating_lock: Option<bool>) {
+    let Some(owner) = crate::overlay::own_window(title) else {
+        return;
     };
+    let (floating, click_through, target, scale, cover_size, cover_gap, cover_right) =
+        crate::config::peek(|cfg| {
+            let click_through = if cfg.floating_mode {
+                floating_lock.unwrap_or(cfg.floating_locked)
+            } else {
+                wants_click_through(cfg)
+            };
+            let target = visible
+                && click_through
+                && cfg.show_cover
+                && if cfg.floating_mode {
+                    click_through
+                } else {
+                    cfg.enable_control_panel && cfg.control_panel_trigger_cover
+                };
+            (
+                cfg.floating_mode,
+                click_through,
+                target,
+                cfg.layout_scale_percent() as f32 / 100.0 * dpi.max(1.0),
+                cfg.cover_size,
+                cfg.cover_gap,
+                cfg.appearance.cover_position == "Right",
+            )
+        });
     unsafe {
         let old = GetWindowLongPtrW(owner, GWL_EXSTYLE);
         let new = if click_through {
@@ -119,50 +192,75 @@ pub fn sync(visible: bool, dpi: f32) {
         if old != new {
             SetWindowLongPtrW(owner, GWL_EXSTYLE, new);
         }
-        if !need_cover_target {
-            COVER_TARGET_ACTIVE.store(false, Ordering::Relaxed);
-            if let Ok(mut last) = LAST_TARGET_RECT.lock() { *last = None; }
-            if let Some(raw) = UNLOCK.get() {
-                if *raw != 0 {
-                    let _ = ShowWindow(HWND(*raw as *mut _), SW_HIDE);
+        TARGETS.with_borrow_mut(|targets| {
+            if !target {
+                if let Some(target) = targets.get_mut(title) {
+                    if target.rect.take().is_some() {
+                        let _ = ShowWindow(target.hwnd, SW_HIDE);
+                    }
+                }
+                return;
+            }
+            if !targets.contains_key(title) {
+                let Some(window) = unlock_window() else {
+                    return;
+                };
+                targets.insert(title.to_owned(), window);
+            }
+            let target = targets.get_mut(title).expect("cover target inserted");
+            let mut rect = RECT::default();
+            if GetWindowRect(owner, &mut rect).is_err() {
+                return;
+            }
+            let cover = (cover_size.clamp(12.0, 200.0) * scale).round().max(12.0) as i32;
+            let margin = (6.0 * scale).round() as i32;
+            let x = if cover_right {
+                rect.right - cover - (cover_gap * scale).round() as i32
+            } else {
+                rect.left + margin
+            };
+            let y = rect.top
+                + crate::overlay::cover_vertical_offset(
+                    (rect.bottom - rect.top) as f32,
+                    cover as f32,
+                )
+                .round() as i32;
+            let bounds = (x, y, cover, cover);
+            let visible = IsWindowVisible(target.hwnd).as_bool();
+            let covered_by_taskbar = !floating && visible && {
+                let center = POINT {
+                    x: x + cover / 2,
+                    y: y + cover / 2,
+                };
+                let hit = WindowFromPoint(center);
+                hit != target.hwnd
+                    && (hit == owner || GetAncestor(hit, GA_ROOT) == GetAncestor(owner, GA_ROOT))
+            };
+            if !visible || target.rect != Some(bounds) || covered_by_taskbar {
+                if SetWindowPos(
+                    target.hwnd,
+                    if floating { None } else { Some(HWND_TOPMOST) },
+                    x,
+                    y,
+                    cover,
+                    cover,
+                    SWP_NOACTIVATE
+                        | SWP_SHOWWINDOW
+                        | if floating {
+                            SWP_NOZORDER
+                        } else {
+                            Default::default()
+                        },
+                )
+                .is_ok()
+                {
+                    target.rect = Some(bounds);
                 }
             }
-            return;
-        }
-        let Some(unlock) = unlock_window() else { return; };
-        let mut rect = RECT::default();
-        if GetWindowRect(owner, &mut rect).is_err() { return; }
-        let scale = cfg.scale_percent as f32 / 100.0 * dpi.max(1.0);
-        let cover = (cfg.cover_size.clamp(12.0, 200.0) * scale).round().max(12.0) as i32;
-        let margin = (6.0 * scale).round() as i32;
-        let x = if cfg.appearance.cover_position == "Right" {
-            rect.right - cover - (cfg.cover_gap * scale).round() as i32
-        } else {
-            rect.left + margin
-        };
-        let y = rect.top + crate::overlay::cover_vertical_offset((rect.bottom - rect.top) as f32, cover as f32).round() as i32;
-        let target = (x, y, cover, cover);
-        let already_shown = IsWindowVisible(unlock).as_bool();
-        let unchanged = LAST_TARGET_RECT.lock().ok().is_some_and(|g| *g == Some(target));
-        let covered_by_taskbar = already_shown && {
-            let center = POINT { x: x + cover / 2, y: y + cover / 2 };
-            let hit = WindowFromPoint(center);
-            hit != unlock
-                && (hit == owner || GetAncestor(hit, GA_ROOT) == GetAncestor(owner, GA_ROOT))
-        };
-        if !already_shown || !unchanged || covered_by_taskbar {
-            let _ = SetWindowPos(
-                unlock,
-                Some(HWND_TOPMOST),
-                x,
-                y,
-                cover,
-                cover,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
-            if let Ok(mut last) = LAST_TARGET_RECT.lock() { *last = Some(target); }
-        }
-        COVER_TARGET_ACTIVE.store(true, Ordering::Relaxed);
+            if floating {
+                crate::overlay::order_floating_controls(target.hwnd, owner);
+            }
+        });
     }
 }
 

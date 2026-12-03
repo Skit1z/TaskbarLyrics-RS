@@ -408,7 +408,12 @@ pub(crate) fn appearance_page(
     let local = local_read();
     let narrow = this.content_narrow || this.content_width < 700.0;
     let sliders = page_sliders(this, cx);
-    let scale_f = cfg.scale_percent as f32 / 100.0;
+    let layout_scale = cfg.layout_scale_percent();
+    let slider_value = gpui_kit::component::slider::SliderValue::Single(layout_scale as f32);
+    if this.scale_slider.read(cx).value() != slider_value {
+        this.scale_slider.update(cx, |slider, cx| slider.set_value(slider_value, window, cx));
+    }
+    let scale_f = layout_scale as f32 / 100.0;
 
     let mut col = div().flex().flex_col().gap_3().mt_4();
 
@@ -455,6 +460,8 @@ pub(crate) fn appearance_page(
                          selected: bool,
                          cx: &mut Context<SettingsWindow>,
                          on_select: Arc<dyn Fn() + Send + Sync>| {
+        let invoke = on_select.clone();
+        let owner = cx.weak_entity();
         card_base()
             .flex()
             .flex_row()
@@ -469,7 +476,14 @@ pub(crate) fn appearance_page(
             } else {
                 rgba(c.card_border << 8 | 0xFF)
             })
-            .id(gpui_kit::SharedString::new(format!("appearance-mode-{title}"))).tab_index(0).focus_visible(|s| s.border_1().border_color(crate::settings::focus_color())).on_click(
+            .id(gpui_kit::SharedString::new(format!("appearance-mode-{title}")))
+            .role(gpui_kit::Role::Button)
+            .aria_label(crate::i18n::text(title))
+            .on_a11y_action(gpui_kit::AccessibleAction::Click, move |_, _, cx| {
+                invoke();
+                let _ = owner.update(cx, |_, cx| cx.notify());
+            })
+            .tab_index(0).focus_visible(|s| s.border_1().border_color(crate::settings::focus_color())).on_click(
                 cx.listener(move |_, _, _, cx| {
                     on_select();
                     cx.notify();
@@ -565,6 +579,18 @@ pub(crate) fn appearance_page(
                                 crate::config::with(true, |cfg| {
                                     if cfg.floating_mode {
                                         cfg.floating_width = 420;
+                                        cfg.set_layout_scale_percent(100);
+                                        cfg.enable_floating_control_panel = true;
+                                        cfg.show_floating_background = false;
+                                        cfg.floating_locked = false;
+                                        cfg.floating_pos = None;
+                                        cfg.floating_display_positions.clear();
+                                        cfg.floating_window_layer = None;
+                                        let defaults = crate::config::Config::default();
+                                        cfg.floating_panel_blur = defaults.floating_panel_blur;
+                                        cfg.floating_panel_brightness = defaults.floating_panel_brightness;
+                                        cfg.floating_panel_opacity = defaults.floating_panel_opacity;
+                                        return;
                                     } else {
                                         cfg.overlay_width = 420;
                                         cfg.scale_percent = 100;
@@ -616,46 +642,48 @@ pub(crate) fn appearance_page(
             .text_size(px(12.5))
             .child(crate::i18n::text("尺寸")),
     );
-    size_card = size_card.child(
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_3()
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(110.0))
-                    .flex()
-                    .flex_col()
-                    .gap_0p5()
-                    .child(div().text_size(px(12.0)).child(crate::i18n::text("窗口长度")))
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(rgb(c.text_sub))
-                            .child(crate::i18n::text("横向任务栏调整宽度")),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        Slider::new(&this.width_slider)
-                            .bg(rgb(0x52525B))
-                            .text_color(rgb(0xFFFFFF)),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(58.0))
-                    .text_align(TextAlign::Right)
-                    .text_size(px(12.0))
-                    .child(format!("{} px", cfg.overlay_width)),
-            ),
-    );
+    if !cfg.floating_mode {
+        size_card = size_card.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(110.0))
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(div().text_size(px(12.0)).child(crate::i18n::text("窗口长度")))
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(rgb(c.text_sub))
+                                .child(crate::i18n::text("横向任务栏调整宽度")),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            Slider::new(&this.width_slider)
+                                .bg(rgb(0x52525B))
+                                .text_color(rgb(0xFFFFFF)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(58.0))
+                        .text_align(TextAlign::Right)
+                        .text_size(px(12.0))
+                        .child(format!("{} px", cfg.overlay_width)),
+                ),
+        );
+    }
     if cfg.floating_mode {
         size_card = size_card.child(settings::stepper_row(
             "浮窗宽度",
@@ -707,14 +735,14 @@ pub(crate) fn appearance_page(
                     .w(px(58.0))
                     .text_align(TextAlign::Right)
                     .text_size(px(12.0))
-                    .child(format!("{}%", cfg.scale_percent)),
+                    .child(format!("{layout_scale}%")),
             )
             .child(ghost_button(
                 "重置100",
                 cx,
                 Arc::new(|| {
                     crate::ui::SCALE_PERCENT.store(100, std::sync::atomic::Ordering::SeqCst);
-                    crate::config::with(true, |cfg| cfg.scale_percent = 100);
+                    crate::config::with(true, |cfg| cfg.set_layout_scale_percent(100));
                 }),
             )),
     );
@@ -828,29 +856,31 @@ pub(crate) fn appearance_page(
         .flex_col()
         .gap_1()
         .child(div().text_size(px(12.5)).child(crate::i18n::text("位置")));
-    position_card = position_card.child(switch_row(
-        "自动避让任务栏图标",
-        "歌词自动避开任务栏已占用区域",
-        cfg.taskbar_avoidance_enabled,
-        cx,
-        Arc::new(|| {
-            crate::config::with(true, |cfg| {
-                cfg.taskbar_avoidance_enabled = !cfg.taskbar_avoidance_enabled
-            })
-        }),
-    ));
-    position_card = position_card.child(slider_row(
-        "水平锚点",
-        "任务栏横向起点",
-        format!("{}%", local.x_anchor),
-        &sliders.x_anchor,
-    ));
-    position_card = position_card.child(slider_row(
-        "垂直锚点",
-        "任务栏纵向位置",
-        format!("{}%", local.y_anchor),
-        &sliders.y_anchor,
-    ));
+    if !cfg.floating_mode {
+        position_card = position_card.child(switch_row(
+            "自动避让任务栏图标",
+            "歌词自动避开任务栏已占用区域",
+            cfg.taskbar_avoidance_enabled,
+            cx,
+            Arc::new(|| {
+                crate::config::with(true, |cfg| {
+                    cfg.taskbar_avoidance_enabled = !cfg.taskbar_avoidance_enabled
+                })
+            }),
+        ));
+        position_card = position_card.child(slider_row(
+            "水平锚点",
+            "任务栏横向起点",
+            format!("{}%", local.x_anchor),
+            &sliders.x_anchor,
+        ));
+        position_card = position_card.child(slider_row(
+            "垂直锚点",
+            "任务栏纵向位置",
+            format!("{}%", local.y_anchor),
+            &sliders.y_anchor,
+        ));
+    }
     if cfg.floating_mode {
         position_card = position_card.child(
             div()
@@ -867,101 +897,127 @@ pub(crate) fn appearance_page(
         .flex_col()
         .gap_1()
         .child(div().text_size(px(12.5)).child(crate::i18n::text("播放控制面板")));
-    panel_card = panel_card.child(switch_row(
-        "启用播放控制面板",
-        "点击或悬停歌词时展开播放控制",
-        cfg.enable_control_panel,
-        cx,
-        Arc::new(|| {
-            crate::config::with(false, |cfg| {
-                cfg.enable_control_panel = !cfg.enable_control_panel;
-                cfg.normalize_control_panel_triggers();
-            })
-        }),
-    ));
-    panel_card = panel_card.child(segmented_row(
-        "触发方式",
-        "点击 / 悬停",
-        vec![("点击", "Click".to_string()), ("悬停", "Hover".to_string())],
-        &cfg.control_panel_trigger_method,
-        cx,
-        Arc::new(|v: String| {
-            crate::config::with(false, |cfg| {
-                cfg.control_panel_trigger_method = v;
-                cfg.normalize_control_panel_triggers();
-            })
-        }),
-    ));
-    let cover_trigger = cfg.control_panel_trigger_cover;
-    let lyrics_trigger = cfg.control_panel_trigger_lyrics;
-    let mut chips = div().flex().flex_row().gap_2();
-    for (label, checked, is_cover) in [
-        ("封面", cover_trigger, true),
-        ("歌词", lyrics_trigger, false),
-    ] {
-        chips = chips.child(
-            div()
-                .px_3()
-                .py_1()
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(if checked {
-                    rgba(c.text_main << 8 | 0xFF)
-                } else {
-                    rgba(c.card_border << 8 | 0xFF)
+    if cfg.floating_mode {
+        use crate::config::FloatingWindowLayer;
+        panel_card = panel_card
+            .child(switch_row("启用播放控制面板", "悬停时显示播放控件。", cfg.enable_floating_control_panel, cx,
+                Arc::new(|| crate::config::with(false, |c| c.enable_floating_control_panel = !c.enable_floating_control_panel))))
+            .child(switch_row("锁定悬浮窗口", "锁定后鼠标可穿透歌词区域。", cfg.floating_locked, cx,
+                Arc::new(|| crate::config::with(false, |c| c.floating_locked = !c.floating_locked))))
+            .child(switch_row("始终显示悬浮背景", "收起播放控件后也保留背景。", cfg.show_floating_background, cx,
+                Arc::new(|| crate::config::with(false, |c| c.show_floating_background = !c.show_floating_background))))
+            .child(setting_row("悬浮窗口层级", "选择悬浮歌词覆盖的窗口范围。", super::choice(
+                "悬浮窗口层级",
+                [("桌面", FloatingWindowLayer::Desktop), ("普通窗口", FloatingWindowLayer::Window), ("全屏窗口", FloatingWindowLayer::Fullscreen)],
+                Some(&cfg.floating_layer()), 150.0, window, cx,
+                |layer, _| crate::config::with(false, |c| c.floating_window_layer = Some(layer)),
+            )))
+            .child(settings::stepper_row("模糊", "悬浮面板背景模糊半径", format!("{:.0}px", cfg.floating_panel_blur),
+                |c| c.floating_panel_blur = (c.floating_panel_blur - 2.0).max(0.0),
+                |c| c.floating_panel_blur = (c.floating_panel_blur + 2.0).min(64.0)))
+            .child(settings::stepper_row("亮度", "悬浮面板背景亮度", format!("{:.0}%", cfg.floating_panel_brightness * 100.0),
+                |c| c.floating_panel_brightness = (c.floating_panel_brightness - 0.05).max(0.0),
+                |c| c.floating_panel_brightness = (c.floating_panel_brightness + 0.05).min(1.0)))
+            .child(settings::stepper_row("不透明度", "悬浮面板底色不透明度", format!("{:.0}%", cfg.floating_panel_opacity * 100.0),
+                |c| c.floating_panel_opacity = (c.floating_panel_opacity - 0.05).max(0.0),
+                |c| c.floating_panel_opacity = (c.floating_panel_opacity + 0.05).min(1.0)));
+    } else {
+        panel_card = panel_card.child(switch_row(
+            "启用播放控制面板",
+            "点击或悬停歌词时展开播放控制",
+            cfg.enable_control_panel,
+            cx,
+            Arc::new(|| {
+                crate::config::with(false, |cfg| {
+                    cfg.enable_control_panel = !cfg.enable_control_panel;
+                    cfg.normalize_control_panel_triggers();
                 })
-                .bg(if checked {
-                    rgba(c.selected_bg)
-                } else {
-                    rgba(0x00000000)
+            }),
+        ));
+        panel_card = panel_card.child(segmented_row(
+            "触发方式",
+            "点击 / 悬停",
+            vec![("点击", "Click".to_string()), ("悬停", "Hover".to_string())],
+            &cfg.control_panel_trigger_method,
+            cx,
+            Arc::new(|v: String| {
+                crate::config::with(false, |cfg| {
+                    cfg.control_panel_trigger_method = v;
+                    cfg.normalize_control_panel_triggers();
                 })
-                .text_size(px(11.0))
-                .text_color(if checked {
-                    rgb(c.text_main)
-                } else {
-                    rgb(c.text_sub)
-                })
-                .cursor_pointer()
-                .id(gpui_kit::SharedString::new(format!("panel-trigger-{is_cover}"))).tab_index(0).focus_visible(|s| s.border_1().border_color(crate::settings::focus_color())).on_click(
-                    cx.listener(move |_, _, _, cx| {
-                        crate::config::with(false, |cfg| {
-                            if is_cover {
-                                cfg.control_panel_trigger_cover = !cfg.control_panel_trigger_cover;
-                            } else {
-                                cfg.control_panel_trigger_lyrics =
-                                    !cfg.control_panel_trigger_lyrics;
-                            }
-                            cfg.normalize_control_panel_triggers();
-                        });
-                        cx.notify();
-                    }),
-                )
-                .child(format!("{}  {}", if checked { "☑" } else { "☐" }, label)),
-        );
+            }),
+        ));
+        let cover_trigger = cfg.control_panel_trigger_cover;
+        let lyrics_trigger = cfg.control_panel_trigger_lyrics;
+        let mut chips = div().flex().flex_row().gap_2();
+        for (label, checked, is_cover) in [
+            ("封面", cover_trigger, true),
+            ("歌词", lyrics_trigger, false),
+        ] {
+            chips = chips.child(
+                div()
+                    .px_3()
+                    .py_1()
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(if checked {
+                        rgba(c.text_main << 8 | 0xFF)
+                    } else {
+                        rgba(c.card_border << 8 | 0xFF)
+                    })
+                    .bg(if checked {
+                        rgba(c.selected_bg)
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .text_size(px(11.0))
+                    .text_color(if checked {
+                        rgb(c.text_main)
+                    } else {
+                        rgb(c.text_sub)
+                    })
+                    .cursor_pointer()
+                    .id(gpui_kit::SharedString::new(format!("panel-trigger-{is_cover}"))).tab_index(0).focus_visible(|s| s.border_1().border_color(crate::settings::focus_color())).on_click(
+                        cx.listener(move |_, _, _, cx| {
+                            crate::config::with(false, |cfg| {
+                                if is_cover {
+                                    cfg.control_panel_trigger_cover = !cfg.control_panel_trigger_cover;
+                                } else {
+                                    cfg.control_panel_trigger_lyrics =
+                                        !cfg.control_panel_trigger_lyrics;
+                                }
+                                cfg.normalize_control_panel_triggers();
+                            });
+                            cx.notify();
+                        }),
+                    )
+                    .child(format!("{}  {}", if checked { "☑" } else { "☐" }, label)),
+            );
+        }
+        panel_card = panel_card.child(setting_row(
+            "触发区域",
+            "至少保留一个触发区域",
+            chips.into_any_element(),
+        ));
+        panel_card = panel_card.child(slider_row(
+            "模糊",
+            "控制面板背景模糊半径",
+            format!("{}px", local.blur),
+            &sliders.blur,
+        ));
+        panel_card = panel_card.child(slider_row(
+            "亮度",
+            "控制面板背景亮度",
+            format!("{}%", local.brightness),
+            &sliders.brightness,
+        ));
+        panel_card = panel_card.child(slider_row(
+            "不透明度",
+            "控制面板底色不透明度",
+            format!("{}%", local.opacity),
+            &sliders.opacity,
+        ));
     }
-    panel_card = panel_card.child(setting_row(
-        "触发区域",
-        "至少保留一个触发区域",
-        chips.into_any_element(),
-    ));
-    panel_card = panel_card.child(slider_row(
-        "模糊",
-        "控制面板背景模糊半径",
-        format!("{}px", local.blur),
-        &sliders.blur,
-    ));
-    panel_card = panel_card.child(slider_row(
-        "亮度",
-        "控制面板背景亮度",
-        format!("{}%", local.brightness),
-        &sliders.brightness,
-    ));
-    panel_card = panel_card.child(slider_row(
-        "不透明度",
-        "控制面板底色不透明度",
-        format!("{}%", local.opacity),
-        &sliders.opacity,
-    ));
     left_col = left_col.child(panel_card);
 
     // 歌词背景与边框（折叠入口）
@@ -1564,10 +1620,9 @@ pub(crate) fn theme_page(cx: &mut Context<SettingsWindow>) -> gpui_kit::AnyEleme
 /// 显示器：空列表 = 全部显示器，非空 = 仅在列出的显示器上显示歌词。
 pub(crate) fn display_page(cx: &mut Context<SettingsWindow>) -> gpui_kit::AnyElement {
     let c = settings::colors();
-    let selected = crate::config::peek(|cfg| cfg.selected_display_ids.clone());
+    let (selected, all_mode) = crate::config::peek(|cfg| (cfg.selected_display_ids.clone(), !cfg.selected_displays_only()));
     let displays = settings::available_displays();
-    let all_mode = selected.is_empty();
-    let displays_for_mode = displays.clone();
+    let connected_selected = displays.iter().filter(|id| selected.iter().any(|item| item.eq_ignore_ascii_case(id))).count();
 
     let mut col = div().flex().flex_col().gap_3().mt_4();
     col = col.child(
@@ -1585,16 +1640,8 @@ pub(crate) fn display_page(cx: &mut Context<SettingsWindow>) -> gpui_kit::AnyEle
                 vec![("所有显示器", true), ("指定显示器", false)],
                 &all_mode,
                 cx,
-                Arc::new(move |all: bool| {
-                    let available = displays_for_mode.clone();
-                    crate::config::with(true, |cfg| {
-                        if all {
-                            cfg.selected_display_ids.clear();
-                        } else if cfg.selected_display_ids.is_empty() {
-                            // 切到"指定显示器"时默认全选，避免出现空选择却仍处于指定模式。
-                            cfg.selected_display_ids = available;
-                        }
-                    });
+                Arc::new(|all: bool| {
+                    crate::config::with(true, |cfg| cfg.selected_displays_only = Some(!all));
                 }),
             )),
     );
@@ -1617,15 +1664,13 @@ pub(crate) fn display_page(cx: &mut Context<SettingsWindow>) -> gpui_kit::AnyEle
                             .text_color(rgb(c.text_sub))
                             .child(crate::i18n::text(if all_mode {
                                 format!(
-                                    "已连接 {} 台显示器，歌词将在全部显示器显示。",
+                                    "已连接 {} 台显示器。",
                                     displays.len()
                                 )
+                            } else if connected_selected == 0 {
+                                "选中的显示器均不可用，使用主显示器。".to_owned()
                             } else {
-                                format!(
-                                    "已选择 {}/{} 台显示器。",
-                                    selected.len(),
-                                    displays.len()
-                                )
+                                format!("已选择 {}/{} 台显示器。", connected_selected, displays.len())
                             })),
                     ),
             )
@@ -1640,8 +1685,9 @@ pub(crate) fn display_page(cx: &mut Context<SettingsWindow>) -> gpui_kit::AnyEle
     );
 
     for (index, id) in displays.iter().enumerate() {
-        let checked = selected.iter().any(|s| s == id);
+        let checked = all_mode || selected.iter().any(|s| s.eq_ignore_ascii_case(id));
         let value = id.clone();
+        let displays_for_selection = displays.clone();
         let primary = index == 0;
         col = col.child(
             card_base()
@@ -1655,8 +1701,12 @@ pub(crate) fn display_page(cx: &mut Context<SettingsWindow>) -> gpui_kit::AnyEle
                 .id(gpui_kit::SharedString::new(format!("appearance-monitor-{value}"))).tab_index(0).focus_visible(|s| s.border_1().border_color(crate::settings::focus_color())).on_click(
                     cx.listener(move |_, _, _, cx| {
                         crate::config::with(true, |cfg| {
+                            if !cfg.selected_displays_only() {
+                                cfg.selected_displays_only = Some(true);
+                                cfg.selected_display_ids = displays_for_selection.clone();
+                            }
                             if let Some(pos) =
-                                cfg.selected_display_ids.iter().position(|s| s == &value)
+                                cfg.selected_display_ids.iter().position(|s| s.eq_ignore_ascii_case(&value))
                             {
                                 cfg.selected_display_ids.remove(pos);
                             } else {
