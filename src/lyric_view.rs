@@ -10,7 +10,7 @@ pub use crate::fonts::FontWeight;
 use crate::fonts;
 use crate::lyrics::{Line, Word};
 use crate::motion::{
-    staged_incoming_opacity, staged_outgoing_opacity, CURRENT_REST_OPACITY, NEXT_REST_OPACITY,
+    staged_fade_out, staged_incoming_opacity, CURRENT_REST_OPACITY, NEXT_REST_OPACITY,
 };
 
 /// 兼容常量：ui.rs 的控制面板仍按此静态族名绘制；歌词本身在 `shape()` 中
@@ -181,7 +181,7 @@ impl Presentation {
                 };
                 // Normalize by the 0.98 rest opacity so a finished roll lands
                 // on the same alpha as the settled (non-animated) row.
-                let out_alpha = staged_outgoing_opacity(t) / CURRENT_REST_OPACITY;
+                let out_alpha = 1.0 - staged_fade_out(t);
                 let in_alpha = staged_incoming_opacity(t) / CURRENT_REST_OPACITY;
                 let secondary_alpha = (NEXT_REST_OPACITY / CURRENT_REST_OPACITY).min(1.0);
                 let height = f32::from(bounds.size.height);
@@ -207,17 +207,18 @@ impl Presentation {
                         let old_top = center_top(height, scale, main_h, sub_h, old_two);
                         let new_two = secondary_visible(&current, secondary_alpha);
                         let new_top = center_top(height, scale, main_h, sub_h, new_two);
-                        // 原版 non-pair roll 用 setTrackOffset(1)：整轨只上移一个主行音高，
-                        // 预览行从下方主行位置被提升到顶部。此前把 incoming 放在
-                        // main_h+sub_h 之外，等于从两行之外进入，视觉上"推出偏晚"。
                         let pitch = main_h;
                         rows.push(Row::primary(&old, old_top / scale - pitch * progress, main_size, main_h, out_alpha));
-                        // The preview itself moves to the primary slot. Keeping its
-                        // position and interpolating size prevents the old replace/jump.
-                        rows.push(Row::primary(&current, new_top / scale + pitch * (1.0 - progress), sub_size + (main_size - sub_size) * progress, main_h, in_alpha));
+                        // Start at the exact preview line box, including its shorter
+                        // height. The final line may have no preview and a different center.
+                        let preview_top = old_top / scale + main_h;
+                        let incoming_top = preview_top + (new_top / scale - preview_top) * progress;
+                        let incoming_height = sub_h + (main_h - sub_h) * progress;
+                        let mut incoming = Row::primary(&current, incoming_top, sub_size + (main_size - sub_size) * progress, incoming_height, in_alpha);
+                        incoming.promotion = progress;
+                        rows.push(incoming);
                         if new_two {
-                            // 新的预览行在原版里是淡入到最终位置，不做额外一行滑入。
-                            rows.push(Row::secondary(&current, new_top / scale + main_h, sub_size, sub_h, secondary_alpha));
+                            rows.push(Row::secondary(&current, new_top / scale + main_h, sub_size, sub_h, secondary_alpha * progress));
                         }
                     }
                 } else {
@@ -242,9 +243,9 @@ impl Presentation {
     }
 }
 
-/// A secondary row participates in layout only when it has text and alpha.
-fn secondary_visible(frame: &Frame, opacity: f32) -> bool {
-    opacity > 0.0 && !frame.secondary.trim().is_empty()
+/// Fading must not change the line stack's geometry at either endpoint.
+fn secondary_visible(frame: &Frame, _opacity: f32) -> bool {
+    !frame.secondary.trim().is_empty()
 }
 
 /// Vertical offset of the two-row (or single-row) stack inside the viewport.
@@ -332,6 +333,7 @@ struct Row {
     height: f32,
     opacity: f32,
     secondary: bool,
+    promotion: f32,
 }
 
 impl Row {
@@ -355,6 +357,7 @@ impl Row {
             height,
             opacity,
             secondary: false,
+            promotion: 1.0,
         }
     }
 
@@ -370,6 +373,7 @@ impl Row {
             height,
             opacity,
             secondary: true,
+            promotion: 1.0,
         }
     }
 
@@ -396,6 +400,7 @@ impl Row {
         } else {
             colors.base
         };
+        let base_color = mix_color(colors.secondary, base_color, self.promotion);
         let probe = shape(window, &self.text, font_size, base_color, row_alpha);
         let content_w = f32::from(probe.width());
         let viewport_w = f32::from(bounds.size.width);
@@ -453,7 +458,8 @@ impl Row {
         for stripe in stripes {
             let alpha = (stripe.edge * row_alpha as f32).round() as u8;
             if alpha == 0 { continue; }
-            let color = mix_color(base_color, colors.sung, stripe.scan);
+            let sung_color = mix_color(colors.secondary, colors.sung, self.promotion);
+            let color = mix_color(base_color, sung_color, stripe.scan);
             let bounds = Bounds::from_corners(
                 point(px(stripe.x0), row_bounds.top()), point(px(stripe.x1), row_bounds.bottom()));
             window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
@@ -612,7 +618,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_or_transparent_secondary_uses_single_row_centering() {
+    fn secondary_fade_preserves_layout_until_the_row_is_removed() {
         let (height, scale, main_h, sub_h) = (40.0, 1.0, 16.0, 14.0);
         let single = center_top(height, scale, main_h, sub_h, false);
         let two = center_top(height, scale, main_h, sub_h, true);
@@ -622,7 +628,7 @@ mod tests {
         assert!(!secondary_visible(&frame, 1.0));
         frame.secondary = "翻译".into();
         assert!(secondary_visible(&frame, 1.0));
-        assert!(!secondary_visible(&frame, 0.0));
+        assert!(secondary_visible(&frame, 0.0));
         frame.secondary = "   ".into();
         assert!(!secondary_visible(&frame, 1.0));
         // Non-unit scale keeps the same logical centering rule.

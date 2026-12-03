@@ -3,6 +3,7 @@
 use gpui_kit::component::{button::{Button, ButtonVariants}, switch::Switch, menu::{DropdownMenu, PopupMenuItem}, WindowExt};
 
 use gpui_kit::component::input::Input;
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, px, rgb, rgba, AnyElement, Context, FontWeight, InteractiveElement, IntoElement,
     ParentElement, SharedString, Styled, Window, StatefulInteractiveElement,
@@ -520,6 +521,7 @@ pub(crate) fn offset_page(
     this: &mut SettingsWindow,
     cx: &mut Context<SettingsWindow>,
 ) -> AnyElement {
+    let narrow = this.content_width < 720.0;
     let search = this.offset_search.read(cx).value().to_string();
     let entries = crate::config::load_track_offsets();
     let page = crate::config::paginate_track_offsets(
@@ -811,7 +813,7 @@ pub(crate) fn offset_page(
                 .into_any_element(),
         );
     } else {
-        list_card = list_card.child(
+        if !narrow { list_card = list_card.child(
             div()
                 .flex()
                 .flex_row()
@@ -829,7 +831,7 @@ pub(crate) fn offset_page(
                 .child(div().w(px(90.0)).child(crate::i18n::text("最近修改")))
                 .child(div().w(px(150.0)).child(crate::i18n::text("操作")))
                 .into_any_element(),
-        );
+        ); }
         for entry in &page.entries {
             let title = entry.title.clone();
             let artist = entry.artist.clone();
@@ -903,6 +905,7 @@ pub(crate) fn offset_page(
                 div()
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
                     .gap_3()
                     .px_4()
@@ -915,6 +918,7 @@ pub(crate) fn offset_page(
                             .gap_1()
                             .flex_1()
                             .min_w_0()
+                            .when(narrow, |column| column.flex_none().w_full())
                             .child(
                                 div()
                                     .text_size(px(11.5))
@@ -965,6 +969,7 @@ pub(crate) fn offset_page(
         div()
             .flex()
             .flex_row()
+            .flex_wrap()
             .items_center()
             .justify_between()
             .gap_3()
@@ -1024,7 +1029,7 @@ pub(crate) fn offset_page(
             ))
             .into_any_element(),
     );
-    col = col.child(div().id("offset-records-scroll").w_full().overflow_x_scroll().child(list_card.min_w(px(720.0))));
+    col = col.child(list_card);
     col.into_any_element()
 }
 

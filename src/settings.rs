@@ -13,7 +13,7 @@ use gpui::prelude::FluentBuilder;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::StatefulInteractiveElement;
-use gpui_kit::component::{button::Button, WindowExt};
+use gpui_kit::component::{button::{Button, ButtonVariants}, WindowExt};
 use crate::config::{SpectrumParam, TrackOffsetSort};
 use crate::ui::{FLOATING_MODE, OVERLAY_WIDTH, SCALE_PERCENT};
 
@@ -583,9 +583,12 @@ impl Render for SettingsWindow {
             let active = i == page;
             sidebar = sidebar.child(
                 Button::new(SharedString::new(format!("nav-{i}")))
+                    .ghost()
+                    .w_full()
                     .flex()
                     .flex_row()
                     .items_center()
+                    .justify_start()
                     .gap_2p5()
                     .h(px(34.0))
                     .px_2p5()
@@ -593,7 +596,6 @@ impl Render for SettingsWindow {
                     .rounded(px(6.0))
                     .text_size(px(12.5))
                     .when(active, |item| item.bg(rgba(colors().sidebar_item_active)))
-                    .hover(|s| s.bg(rgba(colors().sidebar_item_hover)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.page = i;
                         cx.notify();

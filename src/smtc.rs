@@ -235,9 +235,8 @@ pub struct SessionCandidate {
     pub playing: bool,
 }
 
-/// 原版 SelectSession 的四级优先级：
-/// 已启用且播放中 > 通用播放中 > 已启用任意 > 通用；系统源一律屏蔽。
-/// `order` 为空时沿用默认的网易云优先顺序（原版行为）。
+/// 只选择已启用的来源，优先播放中，再按配置顺序选择暂停会话。
+/// 未识别的应用须先添加为自定义来源，不能绕过来源开关接管歌词。
 pub fn choose_session_index(candidates: &[SessionCandidate], order: &[String]) -> Option<usize> {
     fn rank(app_id: &str, order: &[String]) -> Option<usize> {
         let lower = app_id.to_ascii_lowercase();
@@ -250,13 +249,6 @@ pub fn choose_session_index(candidates: &[SessionCandidate], order: &[String]) -
                 !keyword.is_empty() && (lower.contains(&keyword) || source.contains(&keyword))
             })
         }
-    }
-
-    fn generic(app_id: &str, _order: &[String]) -> bool {
-        let source = normalize_source(app_id);
-        let known = BUILT_IN_SOURCES.iter().any(|k| k.eq_ignore_ascii_case(&source));
-        // 已知来源被配置列表排除时不再作为「通用」兜底。
-        !known
     }
 
     let usable = |candidate: &SessionCandidate| {
@@ -275,9 +267,18 @@ pub fn choose_session_index(candidates: &[SessionCandidate], order: &[String]) -
     };
 
     pick(&|c| rank(&c.app_id, order).is_some() && c.playing)
-        .or_else(|| pick(&|c| c.playing && generic(&c.app_id, order)))
         .or_else(|| pick(&|c| rank(&c.app_id, order).is_some()))
-        .or_else(|| pick(&|c| generic(&c.app_id, order)))
+}
+
+/// 浏览器可能把媒体地址或页面查询串当作标题；这类值不能作为歌曲检索词。
+fn valid_track_title(title: &str) -> bool {
+    let title = title.trim();
+    let lower = title.to_ascii_lowercase();
+    !title.is_empty()
+        && !lower.contains("://")
+        && !lower.starts_with("www.")
+        && !lower.starts_with("blob:")
+        && !(title.contains('=') && (title.contains('&') || title.contains('?')))
 }
 
 // ---------------------------------------------------------------------------
@@ -962,8 +963,7 @@ impl Smtc {
         out
     }
 
-    /// 轮询一次。四级优先级挑选会话（只读取 config.source_order）；
-    /// 无匹配时退回第一个可用的非系统会话。选中会话保存供 send_command 使用。
+    /// 按启用来源挑选有效歌曲；无效网页会话不能挡住后续播放器。
     pub async fn poll(&self) -> Option<TrackSnapshot> {
         let (order, disabled_custom) = crate::config::peek(|c| (c.effective_source_order(), c.custom_sources.keys().filter(|key| !c.source_is_enabled(key)).cloned().collect::<Vec<_>>()));
         let sessions = self.manager.GetSessions().ok()?;
@@ -988,13 +988,17 @@ impl Smtc {
                 });
             candidates.push((session, SessionCandidate { app_id, playing }));
         }
-        let index = choose_session_index(
-            &candidates.iter().map(|(_, c)| c.clone()).collect::<Vec<_>>(),
-            &order,
-        )?;
-        let (session, candidate) = &candidates[index];
-        *self.current.lock().unwrap() = Some(session.clone());
-        read_session(session, candidate.app_id.clone(), &self.timeline).await
+        while let Some(index) = choose_session_index(
+            &candidates.iter().map(|(_, c)| c.clone()).collect::<Vec<_>>(), &order,
+        ) {
+            let (session, candidate) = candidates.remove(index);
+            if let Some(snapshot) = read_session(&session, candidate.app_id, &self.timeline).await {
+                *self.current.lock().unwrap() = Some(session);
+                return Some(snapshot);
+            }
+        }
+        *self.current.lock().unwrap() = None;
+        None
     }
 
     /// 当前会话是否允许 seek（windows-rs 0.61: PlaybackInfo.Controls.IsPlaybackPositionEnabled）。
@@ -1104,7 +1108,7 @@ async fn read_session(
     let props = op.into_future().await.ok()?;
 
     let title = props.Title().ok()?.to_string();
-    if title.trim().is_empty() {
+    if !valid_track_title(&title) {
         return None;
     }
     let artist = props.Artist().map(|a| a.to_string()).unwrap_or_default();
@@ -1310,21 +1314,34 @@ mod tests {
     }
 
     #[test]
-    fn session_priority_prefers_enabled_playing_then_generic() {
+    fn session_priority_only_allows_enabled_sources() {
         let order = vec!["qqmusic".to_string()];
         let sessions = vec![
             SessionCandidate { app_id: "cloudmusic.exe".into(), playing: true },
             SessionCandidate { app_id: "QQMusic".into(), playing: false },
             SessionCandidate { app_id: "unknown-player".into(), playing: true },
         ];
-        // 通用播放中排在已启用但未播放之前。
-        assert_eq!(choose_session_index(&sessions, &order), Some(2));
+        assert_eq!(choose_session_index(&sessions, &order), Some(1));
+        assert_eq!(choose_session_index(&sessions, &[]), None);
+        assert_eq!(choose_session_index(&sessions[2..], &order), None);
+        assert_eq!(choose_session_index(&sessions[2..], &["unknown-player".into()]), Some(0));
 
         let enabled_playing = vec![
             SessionCandidate { app_id: "cloudmusic.exe".into(), playing: true },
             SessionCandidate { app_id: "QQMusic".into(), playing: true },
         ];
         assert_eq!(choose_session_index(&enabled_playing, &order), Some(1));
+    }
+
+    #[test]
+    fn webpage_addresses_and_query_strings_are_not_song_titles() {
+        for title in ["", "https://ak.hypergryph.com/", "blob:media", "www.example.com/audio.mp3",
+            "show_404_page=false&all_game_uuid=33a0a6296a2"] {
+            assert!(!valid_track_title(title), "{title}");
+        }
+        for title in ["明日方舟", "Beautiful Times", "Question?", "A=B", "Rock & Roll"] {
+            assert!(valid_track_title(title), "{title}");
+        }
     }
 
     #[test]

@@ -233,10 +233,9 @@ fn primary_button(label: &'static str, cx: &mut Context<SettingsWindow>, on_clic
 }
 
 fn switch_row(label: &'static str, desc: &'static str, on: bool, cx: &mut Context<SettingsWindow>, on_toggle: Arc<dyn Fn() + Send + Sync>) -> gpui_kit::AnyElement {
-    div().flex().items_center().justify_between().gap_3().py_2()
-        .child(div().flex().flex_col().gap_1().flex_1().child(crate::i18n::text(label)).child(crate::i18n::text(desc)))
-        .child(Switch::new(gpui_kit::SharedString::new(format!("appearance-switch-{label}"))).checked(on).accessibility_label(crate::i18n::text(label))
-            .on_change(cx.listener(move |_, _, _, cx| {on_toggle(); cx.notify();}))).into_any_element()
+    setting_row(label, desc,
+        Switch::new(gpui_kit::SharedString::new(format!("appearance-switch-{label}"))).checked(on).accessibility_label(crate::i18n::text(label))
+            .on_change(cx.listener(move |_, _, _, cx| {on_toggle(); cx.notify();})).into_any_element())
 }
 
 fn segmented_row<T>(

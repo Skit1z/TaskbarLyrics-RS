@@ -5,7 +5,7 @@ use gpui::base::StyledExt;
 use gpui::component::button::Button;
 use gpui::component::input::Input;
 use gpui::component::switch::Switch;
-use gpui::{Context, IntoElement, ParentElement, SharedString, Styled};
+use gpui::{px, Context, IntoElement, ParentElement, SharedString, Styled};
 use crate::settings::SettingsWindow;
 
 fn source_name(key: &str) -> String {
@@ -118,9 +118,10 @@ pub(crate) fn sources_page(this: &mut SettingsWindow, cx: &mut Context<SettingsW
     let cfg = crate::config::peek(Clone::clone);
     let order = cfg.effective_source_order();
     let keys = cfg.source_keys();
-    let mut root = gpui::div().v_flex().gap_4().py_4();
+    let mut root = gpui::div().v_flex().gap_4().py_4().w_full().min_w_0().text_size(px(12.0));
     root = root.child(gpui::div().child(crate::i18n::text("播放器")).text_lg())
-        .child(crate::i18n::text("播放中的播放器优先，再按顺序选择。已关闭的播放器不参与；未配置的其他媒体会话仍可自动识别。"));
+        .child(crate::i18n::text("播放中的播放器优先，再按顺序选择。仅识别已启用的来源；其他播放器可从媒体会话添加。"));
+    let mut grid = gpui::div().flex().flex_wrap().gap_3().w_full().min_w_0();
     for key in keys {
         let on = order.iter().any(|v| v.eq_ignore_ascii_case(&key));
         let priority = cfg.source_keys();
@@ -130,12 +131,16 @@ pub(crate) fn sources_page(this: &mut SettingsWindow, cx: &mut Context<SettingsW
         let icon = if let Some(path) = cfg.player_icons.get(&key) {
             gpui::img(std::path::PathBuf::from(path)).size_8().into_any_element()
         } else {gpui::img(crate::icons::player_icon_asset(&key)).size_8().into_any_element()};
-        let mut row = gpui::div().h_flex().gap_2().flex_wrap().child(icon)
+        let header = gpui::div().h_flex().gap_3().w_full().min_w_0().child(icon)
+            .child(gpui::div().v_flex().flex_1().min_w_0().gap_1()
+                .child(gpui::div().text_size(px(13.0)).child(name.clone()))
+                .child(gpui::div().text_size(px(11.0)).text_color(cx.theme().muted_foreground)
+                    .child(crate::i18n::text(if on {"已启用"} else {"已关闭"}))))
             .child(Switch::new(SharedString::new(format!("source-enable-{key}")))
-                .label(name.clone()).checked(on).on_change({let key = key.clone(); cx.listener(move |_, on, _, cx| {
+                .accessibility_label(name).checked(on).on_change({let key = key.clone(); cx.listener(move |_, on, _, cx| {
                     set_enabled(&key, *on); cx.notify();
-                })}))
-            .child(gpui::div().flex_1())
+                })}));
+        let mut row = gpui::div().h_flex().gap_2().flex_wrap()
             .child(Button::new(SharedString::new(format!("source-up-{key}"))).label(crate::i18n::text("上移")).small()
                 .disabled(index.is_none_or(|i| i == 0)).on_click({let key = key.clone(); cx.listener(move |_, _, _, cx| {move_source(&key, -1); cx.notify();})}))
             .child(Button::new(SharedString::new(format!("source-down-{key}"))).label(crate::i18n::text("下移")).small()
@@ -159,8 +164,11 @@ pub(crate) fn sources_page(this: &mut SettingsWindow, cx: &mut Context<SettingsW
                     state.source_message = "已移除播放器，可撤销。".into(); cx.notify();
                 })));
         }
-        root = root.child(row);
+        grid = grid.child(gpui::div().v_flex().flex_1().min_w(px(230.0)).gap_3().p_3()
+            .rounded(cx.theme().radius).border_1().border_color(cx.theme().border)
+            .bg(cx.theme().background).child(header).child(row));
     }
+    root = root.child(grid);
     if this.source_undo.is_some() {
         root = root.child(Button::new("undo-source-remove").label(crate::i18n::text("撤销移除")).on_click(cx.listener(|state, _, _, cx| {
             if let Some(old) = state.source_undo.take() {
