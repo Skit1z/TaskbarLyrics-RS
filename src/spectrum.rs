@@ -92,6 +92,14 @@ pub fn bars() -> Vec<f32> {
     BARS.lock().unwrap().clone()
 }
 
+/// 频谱是否有可见信号。静音或衰减到底时不值得按频谱帧率重绘。
+pub fn has_signal() -> bool {
+    BARS.lock().map(|bars| bars.iter().any(|value| *value > VISIBLE_BAR)).unwrap_or(false)
+}
+
+/// 视为可见的条值下限。
+const VISIBLE_BAR: f32 = 0.01;
+
 /// 调试窗口：(采样率, 平滑条值, 原始条值)。
 pub fn debug_snapshot() -> (u32, Vec<f32>, Vec<f32>) {
     (

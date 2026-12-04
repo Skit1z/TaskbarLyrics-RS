@@ -256,9 +256,9 @@ where
         .items_center()
         .p(px(2.0))
         .rounded(px(7.0))
-        .bg(rgb(0x1F1F22))
+        .bg(rgb(c.bg))
         .border_1()
-        .border_color(rgba(c.card_border << 8 | 0x80));
+        .border_color(rgb(c.card_border));
     for (display, value) in options {
         let selected = current == &value;
         let value = value.clone();
@@ -269,13 +269,9 @@ where
                 .py_1()
                 .rounded(px(5.0))
                 .text_size(px(11.0))
-                .when(selected, |s| {
-                    s.bg(rgb(0x3F3F46))
-                        .text_color(rgb(0xFFFFFF))
-                        .shadow_sm()
-                })
-                .when(!selected, |s| s.text_color(rgb(c.text_sub)))
-                .hover(|s| s.text_color(rgb(c.text_main)))
+                .text_color(rgb(c.text_main))
+                .when(selected, |s| s.bg(rgba(c.sidebar_item_active)).shadow_sm())
+                .when(!selected, |s| s.hover(|s| s.bg(rgba(c.sidebar_item_hover))))
                 .id(gpui_kit::SharedString::new(format!("appearance-segment-{label}-{display}"))).tab_index(0).focus_visible(|s| s.border_1().border_color(crate::settings::focus_color())).on_click(
                     cx.listener(move |_, _, _, cx| {
                         on_select(value.clone());
@@ -578,7 +574,7 @@ pub(crate) fn appearance_page(
                             Arc::new(|| {
                                 crate::config::with(true, |cfg| {
                                     if cfg.floating_mode {
-                                        cfg.floating_width = 420;
+                                        cfg.floating_width = crate::config::default_floating_width();
                                         cfg.set_layout_scale_percent(100);
                                         cfg.enable_floating_control_panel = true;
                                         cfg.show_floating_background = false;

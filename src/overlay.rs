@@ -33,6 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum PlaceResult {
     Placed,
+    TaskbarFallback,
     NeedsRecreation,
     Failed,
 }
@@ -356,7 +357,9 @@ pub(crate) fn post_cover_click_for_smoke(x: i32, y: i32, double: bool) -> bool {
 /// Returns `NeedsRecreation` when leaving an established cross-process embedding
 /// (to floating mode or to a different taskbar HWND), because Windows permanently
 /// invalidates the HWND's DWM composition surface on reparent out of Explorer.
-pub fn place_lyrics(title: &str, x: i32, y: i32, w: i32, h: i32, floating: bool) -> PlaceResult {
+pub fn place_lyrics(
+    title: &str, x: i32, y: i32, w: i32, h: i32, floating: bool, taskbar_fallback: bool,
+) -> PlaceResult {
     let Some(hwnd) = valid_own_window(title) else { return PlaceResult::Failed };
     let target_info = if floating { None } else { taskbar_target_info().or_else(taskbar_rect_ex) };
     let target_bar = if floating {
@@ -387,13 +390,21 @@ pub fn place_lyrics(title: &str, x: i32, y: i32, w: i32, h: i32, floating: bool)
 
     // Strip GPUI's initial non-client chrome before changing the parent.
     let comp = prepare_window(hwnd);
+    // This overlay queues its own animation frames. The backend can slow the
+    // periodic fallback without changing the animation deadline or panel cadence.
+    let _ = unsafe {
+        windows::Win32::UI::WindowsAndMessaging::SetPropW(
+            hwnd,
+            windows::core::w!("GPUI.BackgroundFramePacing"),
+            Some(windows::Win32::Foundation::HANDLE(1_usize as *mut _)),
+        )
+    };
     let mut point = POINT { x, y };
     let mut final_w = w.max(1);
     let mut final_h = h.max(1);
 
-    // 占用空间避让：仅在开启 taskbar_avoidance_enabled 时生效；优先用后台 UIA 快照（Win11 精确），
     // 避让区间均已归一化为任务栏相对坐标 [0, axis_len]，兼容负坐标/副屏。
-    if !floating && crate::config::peek(|c| c.taskbar_avoidance_enabled) {
+    if !floating && taskbar_avoidance_active() {
         let adjusted = match target_info {
             Some(info) if HWND(info.hwnd as *mut core::ffi::c_void) == target_bar.unwrap_or_default() => {
                 Some((HWND(info.hwnd as *mut core::ffi::c_void), info.rect, info.edge))
@@ -433,34 +444,18 @@ pub fn place_lyrics(title: &str, x: i32, y: i32, w: i32, h: i32, floating: bool)
         }
     }
 
+    if floating || (taskbar_fallback && !is_child) {
+        let placed = place_top_level_lyrics(hwnd, point, final_w, final_h, comp);
+        return match (placed, floating) {
+            (true, true) => PlaceResult::Placed,
+            (true, false) => PlaceResult::TaskbarFallback,
+            _ => PlaceResult::Failed,
+        };
+    }
+
     unsafe {
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
         let mut flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
-        if floating {
-            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            let want_ex = ex | WS_EX_NOACTIVATE.0 as isize | WS_EX_TOOLWINDOW.0 as isize;
-            if ex != want_ex {
-                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, want_ex);
-                flags |= SWP_FRAMECHANGED;
-            }
-            let want_style = (style & !(WS_CHILD.0 as isize)) | WS_POPUP.0 as isize;
-            if style != want_style {
-                SetWindowLongPtrW(hwnd, GWL_STYLE, want_style);
-                flags |= SWP_FRAMECHANGED;
-            }
-            let ok = SetWindowPos(
-                hwnd,
-                Some(HWND_TOPMOST),
-                point.x - comp.0,
-                point.y - comp.1,
-                final_w + comp.0 + comp.2,
-                final_h + comp.1 + comp.3,
-                flags,
-            )
-            .is_ok();
-            return if ok { PlaceResult::Placed } else { PlaceResult::Failed };
-        }
-
         let Some(bar) = target_bar else { return PlaceResult::Failed };
         let need_attach = parent != bar || (style & WS_CHILD.0 as isize) == 0;
         if need_attach {
@@ -470,23 +465,35 @@ pub fn place_lyrics(title: &str, x: i32, y: i32, w: i32, h: i32, floating: bool)
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, child_ex);
             let child_style = (style & !(WS_POPUP.0 as isize)) | WS_CHILD.0 as isize | WS_VISIBLE.0 as isize;
             SetWindowLongPtrW(hwnd, GWL_STYLE, child_style);
-            let failure = match SetParent(hwnd, Some(bar)) {
-                Err(error) => Some(format!("SetParent error {}", error.code().0 as u32)),
-                Ok(_) if GetAncestor(hwnd, GA_PARENT) != bar => Some("parent mismatch".to_string()),
-                Ok(_) => None,
+            #[cfg(debug_assertions)]
+            let simulate_denial = std::env::var_os("TL_TEST_TASKBAR_ATTACH_DENIED").is_some();
+            #[cfg(not(debug_assertions))]
+            let simulate_denial = false;
+            let attempted = if simulate_denial {
+                Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x80070005u32 as i32)))
+            } else {
+                SetParent(hwnd, Some(bar))
             };
-            if let Some(reason) = failure {
-                // 回滚成顶层样式：残留 WS_CHILD 的无父窗口会被下一拍误判为“已嵌入别的任务栏”，
-                // 触发无限重建。回滚后保持隐藏，下一拍按首次嵌入重试。
+            // The previous parent returned by SetParent can be NULL. Read
+            // back the HWND relationship before diagnosing an attach failure.
+            if GetAncestor(hwnd, GA_PARENT) != bar {
+                let reason = attempted.err().map_or_else(
+                    || "parent mismatch".to_owned(),
+                    |error| format!("SetParent error 0x{:08X}", error.code().0 as u32),
+                );
                 SetWindowLongPtrW(hwnd, GWL_STYLE, (style & !(WS_CHILD.0 as isize)) | WS_POPUP.0 as isize);
                 SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
                 let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0,
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
                 static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                 if !LOGGED.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                    crate::log_warn!("任务栏歌词嵌入失败，稍后重试：{reason}");
+                    crate::log_warn!("任务栏歌词无法嵌入，使用任务栏贴边窗口：{reason}");
                 }
-                return PlaceResult::Failed;
+                return if place_top_level_lyrics(hwnd, point, final_w, final_h, comp) {
+                    PlaceResult::TaskbarFallback
+                } else {
+                    PlaceResult::Failed
+                };
             }
             flags |= SWP_FRAMECHANGED;
         }
@@ -522,12 +529,37 @@ pub fn place_lyrics(title: &str, x: i32, y: i32, w: i32, h: i32, floating: bool)
     }
 }
 
+/// Keep the ordinary taskbar position and hit behavior if Explorer rejects
+/// cross-process embedding. This window never takes keyboard focus.
+fn place_top_level_lyrics(hwnd: HWND, position: POINT, w: i32, h: i32, comp: (i32, i32, i32, i32)) -> bool {
+    unsafe {
+        let mut flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
+        let extended = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let tool = extended | WS_EX_NOACTIVATE.0 as isize | WS_EX_TOOLWINDOW.0 as isize;
+        if extended != tool {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, tool);
+            flags |= SWP_FRAMECHANGED;
+        }
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        let popup = (style & !(WS_CHILD.0 as isize)) | WS_POPUP.0 as isize;
+        if style != popup {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, popup);
+            flags |= SWP_FRAMECHANGED;
+        }
+        SetWindowPos(
+            hwnd, Some(HWND_TOPMOST), position.x - comp.0, position.y - comp.1,
+            w + comp.0 + comp.2, h + comp.1 + comp.3, flags,
+        ).is_ok()
+    }
+}
+
 /// Windows 11 上 Explorer 可能把 `DesktopWindowContentBridge` 提到已嵌入的子窗口之上；
 /// 在几何未变时定期调用此函数即可将歌词子窗口重新放回遮挡宿主之前。
 pub fn restore_taskbar_child_order_for_overlay() {
     let Some(hwnd) = find_own_window(crate::OVERLAY_TITLE) else { return };
     unsafe {
         if GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_CHILD.0 as isize == 0 {
+            if IsWindowVisible(hwnd).as_bool() { ensure_topmost(crate::OVERLAY_TITLE); }
             return;
         }
         let parent = GetAncestor(hwnd, GA_PARENT);
@@ -831,6 +863,40 @@ fn prepare_window(hwnd: HWND) -> (i32, i32, i32, i32) {
     }
 }
 
+// GPUI invalidates each native window at the monitor's refresh rate, even
+// when the scene is clean. Keep native paint available for input and system
+// damage, with a separate unthrottled path for explicitly requested frames.
+const NATIVE_LYRIC_PAINT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(12);
+thread_local! {
+    static LAST_NATIVE_LYRIC_PAINT: std::cell::RefCell<std::collections::HashMap<isize, std::time::Instant>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn accept_native_lyric_paint(hwnd: HWND, now: std::time::Instant) -> bool {
+    LAST_NATIVE_LYRIC_PAINT.with_borrow_mut(|last| {
+        let key = hwnd.0 as isize;
+        if last.get(&key).is_some_and(|last| now.duration_since(*last) < NATIVE_LYRIC_PAINT_INTERVAL) {
+            return false;
+        }
+        last.insert(key, now);
+        true
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn native_lyric_paint_limits_each_window_independently() {
+    use std::time::{Duration, Instant};
+
+    let now = Instant::now();
+    let first = HWND(1_usize as *mut _);
+    let second = HWND(2_usize as *mut _);
+    assert!(accept_native_lyric_paint(first, now));
+    assert!(!accept_native_lyric_paint(first, now + Duration::from_millis(5)));
+    assert!(accept_native_lyric_paint(second, now + Duration::from_millis(5)));
+    assert!(accept_native_lyric_paint(first, now + Duration::from_millis(16)));
+}
+
 unsafe extern "system" fn nonactivating_proc(
     hwnd: HWND, message: u32, w: WPARAM, l: LPARAM, id: usize, is_panel: usize,
 ) -> windows::Win32::Foundation::LRESULT {
@@ -845,15 +911,25 @@ unsafe extern "system" fn nonactivating_proc(
     let result = if message == WM_PANEL_FRAME {
         unsafe { DefSubclassProc(hwnd, windows::Win32::UI::WindowsAndMessaging::WM_PAINT, WPARAM(0), LPARAM(0)) }
     } else if message == windows::Win32::UI::WindowsAndMessaging::WM_PAINT
-        && ((is_panel != 0 && starve_panel_vsync()) || (is_panel == 0 && starve_overlay_vsync())) {
-        // Regression injection: generated WM_PAINT can be delayed while the UI
-        // thread still handles input/timers. Only our queued signal may draw.
+        && if is_panel != 0 { starve_panel_vsync() }
+            else { starve_overlay_vsync() || !accept_native_lyric_paint(hwnd, started) }
+    {
+        // Consume the invalid region so Windows does not immediately issue the
+        // same WM_PAINT. GPUI will invalidate again on the next sync signal.
         let _ = unsafe { windows::Win32::Graphics::Gdi::ValidateRect(Some(hwnd), None) };
         windows::Win32::Foundation::LRESULT(0)
     } else if message == WM_MOUSEACTIVATE {
         windows::Win32::Foundation::LRESULT(MA_NOACTIVATE as isize)
     } else {
-        if message == WM_NCDESTROY { let _ = unsafe { RemoveWindowSubclass(hwnd, Some(nonactivating_proc), id) }; }
+        if message == WM_NCDESTROY {
+            let _ = unsafe {
+                windows::Win32::UI::WindowsAndMessaging::RemovePropW(
+                    hwnd, windows::core::w!("GPUI.BackgroundFramePacing"),
+                )
+            };
+            LAST_NATIVE_LYRIC_PAINT.with_borrow_mut(|last| last.remove(&(hwnd.0 as isize)));
+            let _ = unsafe { RemoveWindowSubclass(hwnd, Some(nonactivating_proc), id) };
+        }
         // Client-area double clicks must toggle again just like a second press.
         // GPUI currently handles only WM_LBUTTONDOWN for its MouseDown callback.
         unsafe { DefSubclassProc(hwnd, if message == WM_LBUTTONDBLCLK { WM_LBUTTONDOWN } else { message }, w, l) }
@@ -1395,6 +1471,43 @@ fn effective_occupied_intervals(bar: HWND, rect: RECT, edge: Edge) -> Option<Vec
     (!rel.is_empty()).then_some(rel)
 }
 
+fn taskbar_alignment_is_centered(status: windows::Win32::Foundation::WIN32_ERROR, value: u32) -> bool {
+    use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+
+    // Explorer omits TaskbarAl when using Windows 11's default alignment.
+    status == ERROR_FILE_NOT_FOUND || (status.is_ok() && value == 1)
+}
+
+fn read_taskbar_centered() -> bool {
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    use windows::core::w;
+
+    let mut value = 0u32;
+    let mut bytes = size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced"),
+            w!("TaskbarAl"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut value as *mut u32).cast()),
+            Some(&mut bytes),
+        )
+    };
+    taskbar_alignment_is_centered(status, value)
+}
+
+fn taskbar_centered() -> &'static AtomicBool {
+    static CENTERED: std::sync::OnceLock<AtomicBool> = std::sync::OnceLock::new();
+    CENTERED.get_or_init(|| AtomicBool::new(is_windows_11() && read_taskbar_centered()))
+}
+
+fn taskbar_avoidance_active() -> bool {
+    !taskbar_centered().load(Ordering::Relaxed)
+        && crate::config::peek(|c| c.taskbar_avoidance_enabled)
+}
+
 fn start_uia_worker() {
     UIA_WORKER_STARTED.call_once(|| {
         let _ = std::thread::Builder::new()
@@ -1423,8 +1536,21 @@ fn uia_occupancy_loop() {
 
     let mut last_gen = 0u64;
     loop {
-        let active = !crate::ui::FLOATING_MODE.load(Ordering::Relaxed)
-            && crate::config::peek(|c| c.taskbar_avoidance_enabled);
+        // Reuse this worker's polling interval to detect alignment changes.
+        // Invalidate placement so an already shifted overlay returns to its anchor.
+        if is_windows_11() {
+            let centered = read_taskbar_centered();
+            if taskbar_centered().swap(centered, Ordering::Relaxed) != centered {
+                if let Ok(mut cache) = UIA_OCCUPIED_CACHE.lock() {
+                    *cache = None;
+                }
+                TASKBAR_TARGET_GENERATION.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let active = crate::ui::LYRICS_VISIBLE.load(Ordering::Relaxed)
+            && !crate::ui::TASKBAR_HIDDEN.load(Ordering::Relaxed)
+            && !crate::ui::FLOATING_MODE.load(Ordering::Relaxed)
+            && taskbar_avoidance_active();
         if active {
             if let Some(info) = taskbar_target_info().or_else(taskbar_rect_ex) {
                 let bar = HWND(info.hwnd as *mut core::ffi::c_void);
@@ -2234,6 +2360,17 @@ mod overlay_strategy_tests {
 #[cfg(test)]
 mod taskbar_avoidance_tests {
     use super::*;
+
+    #[test]
+    fn windows_11_alignment_defaults_to_center_only_for_missing_value() {
+        use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+
+        assert!(taskbar_alignment_is_centered(ERROR_SUCCESS, 1));
+        assert!(taskbar_alignment_is_centered(ERROR_FILE_NOT_FOUND, 0));
+        assert!(!taskbar_alignment_is_centered(ERROR_SUCCESS, 0));
+        assert!(!taskbar_alignment_is_centered(ERROR_SUCCESS, 2));
+        assert!(!taskbar_alignment_is_centered(ERROR_ACCESS_DENIED, 1));
+    }
 
     #[test]
     fn merge_intervals_coalesces_overlaps_and_drops_empty_ranges() {

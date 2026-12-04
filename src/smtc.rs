@@ -890,6 +890,36 @@ pub struct Smtc {
     current: Mutex<Option<GlobalSystemMediaTransportControlsSession>>,
     /// 跨轮询保持 Apple Music 策略状态。
     timeline: TimelineStrategyRegistry,
+    /// 当前会话的媒体属性缓存，供轮询快速路径复用。
+    cache: Mutex<Option<SessionCache>>,
+    /// 轮询计数：定期跳过快速路径，重新枚举会话以校验来源选择。
+    polls: Mutex<u32>,
+}
+
+/// 每隔多少轮轮询做一次完整会话枚举（300 ms × 4 ≈ 1.2 s）。
+const ENUM_SESSIONS_EVERY: u32 = 4;
+/// 媒体属性（标题、歌手、封面）的常规重读间隔（轮）；时间轴出现换曲迹象时立即重读。
+const MEDIA_PROPS_EVERY: u32 = 3;
+/// 进度回退超过该值视为换曲或播放列表跳转。
+const REWIND_TRACK_CHANGE_MS: u64 = 2_000;
+
+#[derive(Clone)]
+struct MediaProps {
+    title: String,
+    artist: String,
+    song_id: Option<u64>,
+    thumb: Option<IRandomAccessStreamReference>,
+}
+
+struct SessionCache {
+    session: GlobalSystemMediaTransportControlsSession,
+    app_id: String,
+    props: MediaProps,
+    position_ms: u64,
+    duration_ms: Option<u64>,
+    /// 距上次成功读取媒体属性的轮数。
+    media_age: u32,
+    config_revision: u64,
 }
 
 impl Smtc {
@@ -900,6 +930,8 @@ impl Smtc {
             manager,
             current: Mutex::new(None),
             timeline: TimelineStrategyRegistry::new(),
+            cache: Mutex::new(None),
+            polls: Mutex::new(0),
         })
     }
 
@@ -964,7 +996,11 @@ impl Smtc {
     }
 
     /// 按启用来源挑选有效歌曲；无效网页会话不能挡住后续播放器。
+    /// 当前会话播放期间走快速路径：不枚举会话，只读它的播放状态与时间轴。
     pub async fn poll(&self) -> Option<TrackSnapshot> {
+        if let Some(snapshot) = self.poll_cached_session().await {
+            return Some(snapshot);
+        }
         let (order, disabled_custom) = crate::config::peek(|c| (c.effective_source_order(), c.custom_sources.keys().filter(|key| !c.source_is_enabled(key)).cloned().collect::<Vec<_>>()));
         let sessions = self.manager.GetSessions().ok()?;
         let count = sessions.Size().unwrap_or(0);
@@ -979,26 +1015,136 @@ impl Smtc {
                 continue;
             }
             if disabled_custom.iter().any(|key| key.eq_ignore_ascii_case(&app_id)) {continue;}
-            let playing = session
-                .GetPlaybackInfo()
-                .ok()
-                .and_then(|info| info.PlaybackStatus().ok())
-                .is_some_and(|status| {
-                    matches!(status, GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
-                });
+            let playing = playback_status(&session).unwrap_or(false);
             candidates.push((session, SessionCandidate { app_id, playing }));
         }
         while let Some(index) = choose_session_index(
             &candidates.iter().map(|(_, c)| c.clone()).collect::<Vec<_>>(), &order,
         ) {
             let (session, candidate) = candidates.remove(index);
-            if let Some(snapshot) = read_session(&session, candidate.app_id, &self.timeline).await {
-                *self.current.lock().unwrap() = Some(session);
+            if let Some(snapshot) = self.snapshot_for(&session, candidate.app_id, false).await {
+                *self.current.lock().unwrap() = Some(session.clone());
                 return Some(snapshot);
             }
         }
         *self.current.lock().unwrap() = None;
         None
+    }
+
+    /// 快速路径：缓存的会话仍在播放时，只读播放状态与时间轴，避免每轮枚举会话和重取媒体属性。
+    async fn poll_cached_session(&self) -> Option<TrackSnapshot> {
+        let (session, source) = {
+            let mut polls = self.polls.lock().unwrap();
+            *polls = polls.wrapping_add(1);
+            if *polls % ENUM_SESSIONS_EVERY == 0 {
+                return None;
+            }
+            let cache = self.cache.lock().unwrap();
+            let cache = cache.as_ref()?;
+            if cache.config_revision != crate::config::revision() { return None; }
+            (cache.session.clone(), cache.app_id.clone())
+        };
+        let snapshot = self.snapshot_for(&session, source, true).await?;
+        *self.current.lock().unwrap() = Some(session);
+        Some(snapshot)
+    }
+
+    /// 读取一个会话并生成快照。`require_playing` 为真时，非播放状态交给调用方重新挑选会话。
+    /// 命中缓存时先读时间轴：出现换曲迹象或到期才重新读取媒体属性。
+    async fn snapshot_for(
+        &self,
+        session: &GlobalSystemMediaTransportControlsSession,
+        source: String,
+        require_playing: bool,
+    ) -> Option<TrackSnapshot> {
+        let config_revision = crate::config::revision();
+        let cached = {
+            let cache = self.cache.lock().unwrap();
+            cache.as_ref().filter(|cache| cache.session == *session && cache.app_id == source)
+                .map(|cache| (cache.props.clone(), cache.position_ms, cache.duration_ms, cache.media_age))
+        };
+        let Some(playing) = playback_status(session) else {
+            *self.cache.lock().unwrap() = None;
+            return None;
+        };
+        if require_playing && !playing {
+            return None;
+        }
+        let Some((raw_position_ms, age_ms, duration_ms)) = read_timeline(session) else {
+            *self.cache.lock().unwrap() = None;
+            return None;
+        };
+        let (mut media_age, props) = match &cached {
+            Some((props, position_ms, cached_duration, age)) => {
+                let track_changed = raw_position_ms.saturating_add(REWIND_TRACK_CHANGE_MS) < *position_ms
+                    || duration_ms != *cached_duration;
+                let age = age.saturating_add(1);
+                let refresh = track_changed || age >= MEDIA_PROPS_EVERY;
+                (age, if refresh { None } else { Some(props.clone()) })
+            }
+            None => (0, None),
+        };
+        let props = match props {
+            Some(props) => props,
+            None => match read_media_props(session).await {
+                Some(props) => { media_age = 0; props }
+                // 读取失败时沿用上一次的属性，时间轴仍然可用。
+                None => cached.as_ref().map(|(props, _, _, _)| props.clone())?,
+            },
+        };
+        let snapshot = self.build_snapshot(playing, raw_position_ms, age_ms, duration_ms, &props, source.clone())?;
+        *self.cache.lock().unwrap() = Some(SessionCache {
+            session: session.clone(),
+            app_id: source,
+            position_ms: raw_position_ms,
+            duration_ms,
+            props,
+            media_age,
+            config_revision,
+        });
+        Some(snapshot)
+    }
+
+    fn build_snapshot(
+        &self,
+        playing: bool,
+        raw_position_ms: u64,
+        age_ms: u64,
+        duration_ms: Option<u64>,
+        props: &MediaProps,
+        source: String,
+    ) -> Option<TrackSnapshot> {
+        if !valid_track_title(&props.title) {
+            return None;
+        }
+        let position_ms = if duration_ms.is_none() {
+            // 无总时长时保留旧行为（时间轴本身不应被策略改变）。
+            extrapolate_position(raw_position_ms, playing, age_ms)
+        } else {
+            // Position belongs to LastUpdatedTime, not to this poll. Re-anchoring an old
+            // whole-second position at every 300ms poll makes the scan run backwards.
+            let input = TimelineInput {
+                source: source.clone(),
+                title: props.title.clone(),
+                artist: props.artist.clone(),
+                raw_ms: raw_position_ms,
+                playing,
+                age_ms,
+                duration_ms,
+            };
+            self.timeline.select(&input)
+        };
+        Some(TrackSnapshot {
+            title: props.title.clone(),
+            artist: props.artist.clone(),
+            song_id: props.song_id,
+            playing,
+            position_ms,
+            duration_ms,
+            source,
+            thumb: props.thumb.clone(),
+            observed_at: Instant::now(),
+        })
     }
 
     /// 当前会话是否允许 seek（windows-rs 0.61: PlaybackInfo.Controls.IsPlaybackPositionEnabled）。
@@ -1099,18 +1245,29 @@ fn timeline_age_ms(timeline: &windows::Media::Control::GlobalSystemMediaTranspor
         .min(u64::MAX as u128) as u64
 }
 
-async fn read_session(
+fn playback_status(session: &GlobalSystemMediaTransportControlsSession) -> Option<bool> {
+    Some(matches!(
+        session.GetPlaybackInfo().ok()?.PlaybackStatus().ok()?,
+        GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing
+    ))
+}
+
+/// 原始进度、时间轴距今的毫秒数与总时长。
+fn read_timeline(
     session: &GlobalSystemMediaTransportControlsSession,
-    source: String,
-    timeline: &TimelineStrategyRegistry,
-) -> Option<TrackSnapshot> {
+) -> Option<(u64, u64, Option<u64>)> {
+    let timeline_props = session.GetTimelineProperties().ok()?;
+    let raw_position_ms = (timeline_props.Position().ok()?.Duration / 10_000).max(0) as u64;
+    let age_ms = timeline_age_ms(&timeline_props);
+    let end = timeline_props.EndTime().ok()?.Duration;
+    let duration_ms = (end > 0).then(|| (end / 10_000).max(0) as u64);
+    Some((raw_position_ms, age_ms, duration_ms))
+}
+
+async fn read_media_props(session: &GlobalSystemMediaTransportControlsSession) -> Option<MediaProps> {
     let op = session.TryGetMediaPropertiesAsync().ok()?;
     let props = op.into_future().await.ok()?;
-
     let title = props.Title().ok()?.to_string();
-    if !valid_track_title(&title) {
-        return None;
-    }
     let artist = props.Artist().map(|a| a.to_string()).unwrap_or_default();
 
     // 流派字段携带 NCM-{id}（InfLink 写入）
@@ -1123,49 +1280,8 @@ async fn read_session(
             }
         }
     }
-
-    let playing = matches!(
-        session.GetPlaybackInfo().ok()?.PlaybackStatus().ok()?,
-        GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing
-    );
-
-    let timeline_props = session.GetTimelineProperties().ok()?;
-    let raw_position_ms = (timeline_props.Position().ok()?.Duration / 10_000).max(0) as u64;
-    // Position belongs to LastUpdatedTime, not to this poll. Re-anchoring an old
-    // whole-second position at every 300ms poll makes the scan run backwards.
-    let observed_at = Instant::now();
-    let age_ms = timeline_age_ms(&timeline_props);
-    let end = timeline_props.EndTime().ok()?.Duration;
-    let duration_ms = (end > 0).then(|| (end / 10_000).max(0) as u64);
-    let position_ms = if duration_ms.is_none() {
-        // 无总时长时保留旧行为（时间轴本身不应被策略改变）。
-        extrapolate_position(raw_position_ms, playing, age_ms)
-    } else {
-        let input = TimelineInput {
-            source: source.clone(),
-            title: title.clone(),
-            artist: artist.clone(),
-            raw_ms: raw_position_ms,
-            playing,
-            age_ms,
-            duration_ms,
-        };
-        timeline.select(&input)
-    };
-
     let thumb = props.Thumbnail().ok();
-
-    Some(TrackSnapshot {
-        title,
-        artist,
-        song_id,
-        playing,
-        position_ms,
-        duration_ms,
-        source,
-        thumb,
-        observed_at,
-    })
+    Some(MediaProps { title, artist, song_id, thumb })
 }
 
 #[cfg(test)]

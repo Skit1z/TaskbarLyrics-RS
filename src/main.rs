@@ -113,6 +113,9 @@ fn main() {
         }
         return;
     }
+    if !diagnostic_invocation() {
+        performance::prefer_efficiency_cores();
+    }
     gpui_kit::application()
         .with_assets(icons::PanelAssets::new())
         .run(|cx: &mut App| {

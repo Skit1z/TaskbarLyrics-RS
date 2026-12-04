@@ -52,6 +52,7 @@ const ALPHA_DIM: u32 = 0xCC;
 const FONT: &str = crate::fonts::FAMILY;
 
 const POLL_MS: u64 = 300;
+const COVER_RETRY_DELAY: Duration = Duration::from_secs(30);
 const REPOSITION_EVERY_TICKS: u32 = 8;
 
 fn retain_during_media_gap(gap: &mut Option<Instant>, now: Instant) -> bool {
@@ -141,6 +142,7 @@ pub struct LyricOverlay {
     lyrics_key: String,
     lyric_source: String,
     cover_key: String,
+    remote_cover_retry_at: Option<Instant>,
     cover_spec: Option<CoverSpec>,
     fetching: bool,
     fetching_since: Option<Instant>,
@@ -160,6 +162,7 @@ pub struct LyricOverlay {
     placement: Option<Placement>,
     placement_revision: u64,
     placement_target_gen: u64,
+    taskbar_fallback_target: Option<u64>,
     placement_scale: f32,
     frame_generation: u64,
     config_revision: u64,
@@ -214,6 +217,8 @@ pub struct LyricOverlay {
     track_offset_ms: i64,
     /// 已交接给重建后的新窗口，旧窗口后台任务应立即退出。
     replaced: bool,
+    /// 心跳当前处于 200ms 退避：窗口隐藏且面板关闭时，每拍都做一次可见性探测。
+    heartbeat_backoff: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -504,6 +509,7 @@ impl LyricOverlay {
             cover_changed: None,
             lyrics_key: String::new(),
             cover_key: String::new(),
+            remote_cover_retry_at: None,
             cover_spec: None,
             fetching: false,
             fetching_since: None,
@@ -520,6 +526,7 @@ impl LyricOverlay {
             placement: None,
             placement_revision: 0,
             placement_target_gen: 0,
+            taskbar_fallback_target: None,
             placement_scale: 0.0,
             frame_generation: 0,
             config_revision: config::revision(),
@@ -570,6 +577,7 @@ impl LyricOverlay {
             floating_panel_fade: Motion::new(0.0),
             track_offset_ms: 0,
             replaced: false,
+            heartbeat_backoff: false,
         }
     }
 
@@ -685,7 +693,10 @@ impl LyricOverlay {
                     // Native-hidden windows do not paint. Reclaim their retired
                     // covers here as well, without requesting a visible frame.
                     state.release_retired_covers(window);
-                    !state.overlay_shown && !state.panel_open && state.track.as_ref().is_none_or(|t| !t.playing)
+                    // 窗口隐藏且面板关闭即可退避：播放中也不需要每 50ms 跑一整拍原生探测。
+                    let backoff = !state.overlay_shown && !state.panel_open;
+                    state.heartbeat_backoff = backoff;
+                    backoff
                 }) else {
                     break;
                 };
@@ -1082,7 +1093,7 @@ impl LyricOverlay {
             }
         }
 
-        if self.tick.is_multiple_of(2) { self.sync_visibility(window, cx); }
+        if self.heartbeat_backoff || self.tick.is_multiple_of(2) { self.sync_visibility(window, cx); }
         self.sync_floating_lock();
         if crate::floating_lock::take_embedded_cover_click() {
             if !FLOATING_MODE.load(Ordering::SeqCst)
@@ -1264,7 +1275,11 @@ impl LyricOverlay {
     }
 
     fn begin_floating_drag(&mut self, cx: &mut Context<Self>) {
-        if self.placement.is_none() || self.resize.is_some() { return; }
+        if !self.placement.is_some_and(|placement| placement.floating)
+            || self.is_floating_locked() || self.resize.is_some()
+        {
+            return;
+        }
         if let Some((x, y, _, _)) = overlay::window_rect(self.lyrics_title()) {
             let (grab_x, grab_y) = cursor_screen();
             self.drag = Some(DragState { grab_x, grab_y, win_x: x, win_y: y });
@@ -1469,7 +1484,9 @@ impl LyricOverlay {
         }
         self.floating_panel_above = panel_above;
         self.floating_panel_height = panel_height;
-        if self.placement != Some(desired) || !self.overlay_pinned {
+        if self.placement != Some(desired) || !self.overlay_pinned
+            || (!desired.floating && self.placement_target_gen != target_gen)
+        {
             if self.placement.is_some_and(|old| old.floating != desired.floating) {
                 self.drag = None;
                 self.overlay_pinned = false;
@@ -1484,10 +1501,12 @@ impl LyricOverlay {
                     overlay::PlaceResult::Failed
                 }
             } else {
-                overlay::place_lyrics(self.lyrics_title(), desired.x, desired.y, desired.width, desired.height, desired.floating)
+                overlay::place_lyrics(self.lyrics_title(), desired.x, desired.y, desired.width, desired.height,
+                    desired.floating, self.taskbar_fallback_target == Some(target_gen))
             };
             match placed {
-                overlay::PlaceResult::Placed => {
+                overlay::PlaceResult::Placed | overlay::PlaceResult::TaskbarFallback => {
+                    self.taskbar_fallback_target = (placed == overlay::PlaceResult::TaskbarFallback).then_some(target_gen);
                     self.overlay_pinned = true;
                     self.placement = Some(desired);
                     self.placement_revision = revision;
@@ -1582,6 +1601,7 @@ impl LyricOverlay {
                     }));
                 }
                 if let Some((thumb, key)) = self.pending_cover.take() {
+                    self.remote_cover_retry_at = Some(Instant::now() + COVER_RETRY_DELAY);
                     return Some(TickAction::FetchCover(thumb, key));
                 }
                 if let Some((path, key)) = self.pending_local_cover.take() {
@@ -1684,16 +1704,25 @@ impl LyricOverlay {
 
     fn sync_cover_demand(&mut self) {
         let desired = self.desired_cover_spec();
-        let late_thumb_arrived = desired.is_some()
-            && self.cover.is_none()
-            && self.pending_cover.is_none()
-            && self.track.as_ref().is_some_and(|t| t.thumb.is_some());
-        if !late_thumb_arrived
-            && self.cover_spec == desired
-            && (desired.is_some()
+        if self.cover_spec == desired {
+            if desired.is_some()
+                && self.cover.is_none()
+                && self.pending_cover.is_none()
+                && self.remote_cover_retry_at.is_none_or(|at| Instant::now() >= at)
+            {
+                if let Some(track) = self.track.as_ref() {
+                    self.pending_cover = track.thumb.clone().map(|thumb| (thumb, track.key()));
+                }
+            }
+            if desired.is_some()
                 || (self.cover.is_none() && self.previous_cover.is_none()
-                    && self.pending_cover.is_none() && self.pending_local_cover.is_none())) { return; }
+                    && self.pending_cover.is_none() && self.pending_local_cover.is_none())
+            {
+                return;
+            }
+        }
         self.cover_spec = desired;
+        self.remote_cover_retry_at = None;
         self.pending_cover = None;
         self.pending_local_cover = None;
         self.cover_key.clear();
@@ -2452,11 +2481,21 @@ impl Render for LyricOverlay {
         }
         let playing = track.as_ref().is_some_and(|t| t.playing);
         let scrolling = self.presentation.is_scrolling();
-        let cadence = if (spectrum_on || scrolling) && playing && !moving && !scanning { Some(Duration::from_millis(33)) }
+        // 频谱只在有可见信号时才需要 30 帧；静音时回到歌词自身的调度。
+        let spectrum_active = spectrum_on && crate::spectrum::has_signal();
+        let cadence = if (spectrum_active || scrolling) && playing && !moving && !scanning { Some(Duration::from_millis(33)) }
             else if !moving && !scanning && playing && !floating_controls {
                 // Timed LRC needs a frame at the next line, metadata needs none.
                 next_line_ms.map(|ms| Duration::from_millis(ms.clamp(1, 1000)))
             } else { crate::performance::lyric_frame_interval(moving, scanning, playing) };
+        // A static lyric may have no next frame to notice newly arriving audio.
+        // While silent, check at 4 Hz instead of indefinitely running at 30 Hz.
+        let cadence = if spectrum_on && playing && !spectrum_active {
+            let signal_check = Duration::from_millis(250);
+            Some(cadence.map_or(signal_check, |interval| interval.min(signal_check)))
+        } else {
+            cadence
+        };
         if LYRICS_VISIBLE.load(Ordering::SeqCst) && !TASKBAR_HIDDEN.load(Ordering::SeqCst) {
             if let Some(interval) = cadence { self.schedule_frame(interval, cx); }
         }
@@ -2505,19 +2544,6 @@ impl Render for LyricOverlay {
                     if config::peek(|c| c.control_panel_trigger_method != "Hover") { this.toggle_panel(cx); }
                 }));
         }
-        // 浮窗模式：歌词区可拖动（封面保留给面板开关，不冲突）
-        let mut lyrics_col = lyrics_col;
-        if floating && !locked {
-            lyrics_col = lyrics_col
-                .cursor(gpui::CursorStyle::ClosedHand)
-                .on_mouse_down(MouseButton::Left, cx.listener(
-                    |this, _ev: &gpui::MouseDownEvent, _window, cx| {
-                        this.begin_floating_drag(cx);
-                        this.notify_visible(cx);
-                    },
-                ));
-        }
-
         let mut root = gpui::div()
             .when(!floating, |root| root.on_mouse_up(MouseButton::Right, |_, _, _| overlay::show_taskbar_context_menu()))
             .flex()

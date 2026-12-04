@@ -249,7 +249,7 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub(crate) floating_display_positions: std::collections::BTreeMap<String, crate::floating_displays::Position>,
     /// 浮窗模式宽度（与任务栏模式的 overlay_width 分开，对齐原版 floatingWidth）
-    #[serde(default = "default_width")]
+    #[serde(default = "default_floating_width")]
     pub floating_width: i32,
     /// 基础字号（缩放前，原版默认 14，范围 6..96，0.1 步进）
     #[serde(default = "default_font_size")]
@@ -428,6 +428,8 @@ fn default_true() -> bool {
 fn default_width() -> i32 {
     420
 }
+pub(crate) fn default_floating_width() -> i32 { 420 }
+
 fn default_floating_blur() -> f32 { 32.0 }
 fn default_floating_brightness() -> f32 { 0.25 }
 fn default_floating_opacity() -> f32 { 0.55 }
@@ -582,7 +584,7 @@ impl Default for Config {
             search_fallback: true,
             floating_pos: None,
             floating_display_positions: Default::default(),
-            floating_width: default_width(),
+            floating_width: default_floating_width(),
             font_size: default_font_size(),
             cover_size: default_cover_size(),
             cover_gap: default_cover_gap(),
@@ -1544,6 +1546,19 @@ mod tests {
         assert!(cfg.track_offsets.is_empty());
         assert_eq!(cfg.color_palette.len(), 10);
         assert_eq!(SPECTRUM_PARAMS.len(), 23);
+    }
+
+    #[test]
+    fn floating_default_preserves_saved_widths() {
+        let defaults = Config::default();
+        let missing: Config = serde_json::from_str("{}").unwrap();
+        let saved: Config = serde_json::from_str(r#"{"floating_width":360,"overlay_width":560}"#).unwrap();
+
+        assert_eq!(defaults.floating_width, 420);
+        assert_eq!(missing.floating_width, defaults.floating_width);
+        assert_eq!(missing.overlay_width, 420);
+        assert_eq!(saved.floating_width, 360);
+        assert_eq!(saved.overlay_width, 560);
     }
 
     #[test]

@@ -46,3 +46,69 @@ pub fn trace_frames(playing: bool, panel: bool, fetching: bool) {
         eprintln!("[perf] frames_per_2s={} playing={playing} panel={panel} fetching={fetching}", FRAMES.swap(0, std::sync::atomic::Ordering::Relaxed));
     }
 }
+/// Ask Windows for efficiency-oriented scheduling on heterogeneous CPUs.
+pub fn prefer_efficiency_cores() {
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
+        ProcessPowerThrottling, SetProcessInformation,
+    };
+
+    if !has_mixed_cpu_efficiency_classes() {
+        return;
+    }
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+    };
+    // Unsupported OS builds and rejected requests keep normal OS scheduling.
+    let _ = unsafe {
+        SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            (&state as *const PROCESS_POWER_THROTTLING_STATE).cast(),
+            size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        )
+    };
+}
+
+fn has_mixed_cpu_efficiency_classes() -> bool {
+    use windows::Win32::System::SystemInformation::{
+        CpuSetInformation, GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION,
+    };
+
+    let mut bytes = 0;
+    let _ = unsafe { GetSystemCpuSetInformation(None, 0, &mut bytes, None, None) };
+    let record_size = size_of::<SYSTEM_CPU_SET_INFORMATION>();
+    if bytes == 0 {
+        return false;
+    }
+    let mut storage = vec![SYSTEM_CPU_SET_INFORMATION::default(); (bytes as usize).div_ceil(record_size)];
+    let capacity = bytes;
+    if !unsafe {
+        GetSystemCpuSetInformation(Some(storage.as_mut_ptr()), capacity, &mut bytes, None, None)
+    }.as_bool() || bytes > capacity {
+        return false;
+    }
+
+    let base = storage.as_ptr().cast::<u8>();
+    let mut offset = 0;
+    let mut first_class = None;
+    while bytes as usize - offset >= record_size {
+        // Windows prefixes each variable-sized record with its own byte count.
+        let record = unsafe { base.add(offset).cast::<SYSTEM_CPU_SET_INFORMATION>().read_unaligned() };
+        let size = record.Size as usize;
+        if size < record_size || size > bytes as usize - offset {
+            return false;
+        }
+        if record.Type == CpuSetInformation {
+            let class = unsafe { record.Anonymous.CpuSet.EfficiencyClass };
+            if *first_class.get_or_insert(class) != class {
+                return true;
+            }
+        }
+        offset += size;
+    }
+    false
+}

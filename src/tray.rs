@@ -118,6 +118,22 @@ fn tray_window_handle() -> Option<windows::Win32::Foundation::HWND> {
     state.1
 }
 
+#[cfg(target_os = "windows")]
+fn guid_icon_registered() -> bool {
+    use windows::core::GUID;
+    use windows::Win32::UI::Shell::{Shell_NotifyIconW, NIF_GUID, NIM_MODIFY, NOTIFYICONDATAW};
+
+    let Some(hwnd) = tray_window_handle() else { return false };
+    let data = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uFlags: NIF_GUID,
+        guidItem: GUID::from_u128(*TRAY_GUID),
+        ..Default::default()
+    };
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool()
+}
+
 /// 原生托盘气泡（Win32 `Shell_NotifyIconW` + `NOTIFYICONDATAW` 的 NIF_INFO）。
 /// 返回是否成功交给系统；失败时仍回落到进程内通知队列，保持原有行为不丢消息。
 pub fn show_balloon(title: &str, message: &str) -> bool {
@@ -452,32 +468,39 @@ pub fn init() -> anyhow::Result<TrayIcon> {
         }
     }));
 
-    // 注意：不能绑定固定 `NIF_GUID`（`with_guid`）。Windows 会将 GUID 永久绑定到首次注册它的
-    // exe 路径，一旦用户更换安装目录、从便携版切安装版，或覆盖安装后旧进程刚被关闭，
-    // `Shell_NotifyIconW(NIM_ADD)` 会直接失败导致托盘图标完全消失。
-    let mut last_err = None;
+    const TOOLTIP: &str = "TaskbarLyrics · 桌面歌词工具";
+    let mut last_err = String::new();
     for attempt in 0..5 {
-        let menu_box = Box::new(menu.clone());
-        match TrayIconBuilder::new()
-            .with_guid(*TRAY_GUID)
+        let mut builder = TrayIconBuilder::new()
             .with_icon(icon.clone())
-            .with_tooltip("TaskbarLyrics · 桌面歌词工具")
-            .with_menu(menu_box)
-            .with_menu_on_left_click(false)
-            .build()
-        {
-            Ok(tray) => return Ok(tray),
-            Err(err) => {
-                last_err = Some(err);
-                if attempt < 4 {
-                    std::thread::sleep(std::time::Duration::from_millis(150));
+            .with_tooltip(TOOLTIP)
+            .with_menu(Box::new(menu.clone()))
+            .with_menu_on_left_click(false);
+        if attempt == 0 {
+            builder = builder.with_guid(*TRAY_GUID);
+        }
+
+        match builder.build() {
+            Ok(tray) if attempt == 0 && guid_icon_registered() => return Ok(tray),
+            Ok(tray) if attempt != 0 && tray.set_tooltip(Some(TOOLTIP)).is_ok() => {
+                return Ok(tray);
+            }
+            Ok(_) => {
+                last_err = "Explorer did not register the notification icon".to_owned();
+                if attempt == 0 {
+                    crate::log_warn!("托盘图标注册未获确认，改用窗口身份重试");
+                    continue;
                 }
             }
+            Err(error) => last_err = error.to_string(),
+        }
+        if attempt < 4 {
+            std::thread::sleep(std::time::Duration::from_millis(150));
         }
     }
     Err(anyhow::anyhow!(
         "tray icon build failed after retries: {}",
-        last_err.map(|e| e.to_string()).unwrap_or_default()
+        last_err
     ))
 }
 
