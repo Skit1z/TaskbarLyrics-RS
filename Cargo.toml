@@ -65,8 +65,8 @@ windows-future = { version = "0.2.1", features = ["std"] }
 embed-resource = "=3.0.12"
 
 [patch.crates-io]
-# Local Windows backend patch for low-frequency lyric-window wakeups.
-gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
+# The pinned backend keeps low-frequency lyric-window wakeups enabled.
+gpui-pre-windows = { git = "https://github.com/Skit1z/TaskbarLyrics-RS.git", rev = "7a023fcea0fe84d98fd3a6ad24e0df3fb453968f" }
 
 [profile.release]
 lto = "thin"
