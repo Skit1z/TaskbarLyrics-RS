@@ -268,6 +268,16 @@ impl Material {
         Ok(())
     }
 
+    pub(crate) fn visible_hwnd(&self) -> Option<HWND> {
+        self.shown.get().then_some(self.window.0)
+    }
+
+    pub(crate) fn note_translation(&self, dx: i32, dy: i32) {
+        if let Some((x, y, w, h)) = self.last_bounds.get() {
+            self.last_bounds.set(Some((x + dx, y + dy, w, h)));
+        }
+    }
+
     pub fn hide(&self) {
         if !self.shown.replace(false) { return; }
         self.last_opacity.set(0.0);

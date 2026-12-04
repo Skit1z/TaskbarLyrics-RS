@@ -191,10 +191,18 @@ pub struct LyricOverlay {
     floating_material_unavailable: bool,
     overlay_shown: bool,
     light_ui: bool,
+    background_foreground: crate::adaptive_foreground::AdaptiveForeground,
+    background_mode: bool,
+    background_sample: Option<Instant>,
+    background_sampling: bool,
+    background_generation: u64,
     presentation: Presentation,
     /// 浮窗拖动中的抓取状态（物理像素）；None = 未拖动
     drag: Option<DragState>,
     resize: Option<FloatingResize>,
+    lyrics_window: Option<WindowHandle<Self>>,
+    floating_gesture_running: bool,
+    floating_gesture_cursor: Option<(f32, f32)>,
     floating_hover: bool,
     floating_lock_override: Option<bool>,
     last_global_floating_lock: bool,
@@ -233,17 +241,39 @@ struct FloatingResize {
     start_x: f32,
     start_y: f32,
     width: i32,
+    visible_width: i32,
     scale: u32,
+    dpi: f32,
+    anchor_x: i32,
+    anchor_bottom: i32,
+    display_bounds: windows::Win32::Foundation::RECT,
+    panel_above: bool,
 }
 
 impl FloatingResize {
-    fn dimensions(self, dpi: f32) -> (i32, u32) {
-        let (x, y) = cursor_screen();
-        let dpi = dpi.max(1.0);
-        let width = (self.width + ((x - self.start_x) / dpi).round() as i32).clamp(200, 2000);
-        let scale = (self.scale as i32 - ((y - self.start_y) / dpi).round() as i32).clamp(25, 300);
+    fn dimensions_at(self, x: f32, y: f32) -> (i32, u32) {
+        let dx = ((x - self.start_x) / self.dpi).round() as i32;
+        let dy = ((y - self.start_y) / self.dpi).round() as i32;
+        let capacity = (self.display_bounds.right - self.anchor_x).max(1);
+        let max_width = ((capacity as f32 / self.dpi).floor() as i32).clamp(1, 2000);
+        let width = if dx == 0 { self.width }
+            else { (self.visible_width + dx).clamp(100.min(max_width), max_width) };
+        let scale = (self.scale as i32 - dy).clamp(25, 300);
         (width, scale as u32)
     }
+
+}
+
+fn bottom_anchored_resize(
+    resize: FloatingResize,
+    width: i32,
+    height: i32,
+) -> (i32, i32, i32, i32) {
+    let area = resize.display_bounds;
+    let width = width.min((area.right - resize.anchor_x).max(1));
+    let height = height.min((area.bottom - area.top).max(1));
+    let (x, y) = overlay::clamp_rect_origin(resize.anchor_x, resize.anchor_bottom - height, width, height, area);
+    (x, y, width, height)
 }
 
 fn floating_panel_layout(lyrics_y: i32, lyrics_height: i32, ideal: i32, work: windows::Win32::Foundation::RECT) -> (bool, i32) {
@@ -280,7 +310,7 @@ impl Placement {
             line_count, config.font_size, config.layout_scale_percent(), cover,
         );
         let (width, height) = if floating {
-            (config.floating_width.clamp(200, 2000), content_h)
+            (config.floating_width.clamp(100, 2000), content_h)
         } else {
             (config.overlay_width.min(bar_w).max(1), rect.bottom - rect.top)
         };
@@ -387,6 +417,7 @@ impl LyricOverlay {
 
     pub fn floating_preview(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut view = Self::preview();
+        view.lyrics_window = window.window_handle().downcast();
         let fixture = std::env::var_os("TL_PREVIEW_FLOATING_EXPANDED").is_some();
         if fixture {
             view.track = None;
@@ -404,17 +435,62 @@ impl LyricOverlay {
                 view.sync_floating_lock();
                 if !fixture {
                     view.sync_floating_hover();
-                    view.sync_floating_gesture();
+                    view.sync_floating_seek();
                 }
                 let previous = view.placement;
                 let _ = view.position_overlay_native();
                 if previous != view.placement { window.bounds_changed(cx); }
+                view.sync_background_foreground(cx);
                 view.sync_floating_composition(cx);
                 view.tick_floating_children(cx);
+                #[cfg(debug_assertions)]
+                if fixture && view.tick == 20 && std::env::var_os("TL_PREVIEW_FLOATING_GESTURE").is_some() {
+                    view.verify_floating_gesture_preview(window, cx);
+                }
                 cx.notify();
             }).is_err() { break; }
         }).detach();
         view
+    }
+
+    #[cfg(debug_assertions)]
+    fn verify_floating_gesture_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let titles = [self.lyrics_title().to_owned(), self.floating_title(), self.floating_grip_title()];
+        let before = titles.each_ref().map(|title| overlay::window_rect(title).expect("floating preview HWND"));
+        self.drag = Some(DragState {
+            grab_x: 0.0,
+            grab_y: 0.0,
+            win_x: before[0].0,
+            win_y: before[0].1,
+        });
+        assert!(self.tick_floating_gesture_at(window, cx, 48.0, -24.0, true));
+        let moved = titles.each_ref().map(|title| overlay::window_rect(title).expect("moved HWND"));
+        for ((x, y, w, h), actual) in before.into_iter().zip(moved) {
+            assert_eq!(actual, (x + 48, y - 24, w, h));
+        }
+        assert!(!self.tick_floating_gesture_at(window, cx, 48.0, -24.0, false));
+
+        self.resize = self.floating_resize_at(100.0, 100.0);
+        self.floating_gesture_cursor = None;
+        let initial = self.resize.expect("resize gesture");
+        let (width, scale) = initial.dimensions_at(70.0, 80.0);
+        let bottom = moved[0].1 + moved[0].3;
+        assert!(self.tick_floating_gesture_at(window, cx, 70.0, 80.0, true));
+        let resized = overlay::window_rect(&titles[0]).expect("resized lyrics HWND");
+        let panel = overlay::window_rect(&titles[1]).expect("resized panel HWND");
+        let grip = overlay::window_rect(&titles[2]).expect("resized grip HWND");
+        assert_eq!(resized.0, moved[0].0);
+        assert_eq!(resized.1 + resized.3, bottom);
+        assert_eq!(resized.2, (width as f32 * initial.dpi).round() as i32);
+        assert_eq!(panel.0, resized.0);
+        assert_eq!(panel.2, resized.2);
+        assert_eq!(grip.0 + grip.2, resized.0 + resized.2);
+        assert_eq!(grip.1, panel.1.min(resized.1));
+        assert!(!self.tick_floating_gesture_at(window, cx, 70.0, 80.0, false));
+        assert_eq!(config::peek(|cfg| cfg.layout_scale_percent()), scale);
+        assert_eq!(config::peek(|cfg| cfg.floating_width), width);
+        eprintln!("floating gesture probe passed");
+        cx.quit();
     }
 
     pub fn new() -> Self {
@@ -474,9 +550,17 @@ impl LyricOverlay {
             floating_material_unavailable: false,
             overlay_shown: false,
             light_ui: system_uses_light_theme(),
+            background_foreground: Default::default(),
+            background_mode: false,
+            background_sample: None,
+            background_sampling: false,
+            background_generation: 0,
             presentation: Presentation::default(),
             drag: None,
             resize: None,
+            lyrics_window: None,
+            floating_gesture_running: false,
+            floating_gesture_cursor: None,
             floating_hover: false,
             floating_lock_override: None,
             last_global_floating_lock: config::peek(|cfg| cfg.floating_locked),
@@ -512,6 +596,7 @@ impl LyricOverlay {
         };
         let handle = cx.open_window(options, |_window, cx| cx.new(|_| state)).ok()?;
         let _ = handle.update(cx, |overlay, window, cx| {
+            overlay.lyrics_window = Some(handle);
             overlay.start(window, cx);
             // Native placement sends synchronous resize callbacks while this
             // window is borrowed, so explicitly refresh GPUI's cached viewport.
@@ -816,7 +901,12 @@ impl LyricOverlay {
             self.overlay_pinned = false;
             if show {
                 self.device_scale = window.scale_factor();
-                overlay::set_visible(crate::OVERLAY_TITLE, true);
+                // 先完成原生定位再显示：GPUI 新建窗口位于 CW_USEDEFAULT，先显示会在嵌入失败时
+                // 露出默认层叠位置的整窗（逐次重建即“阶梯状闪烁”）。定位成功时 place_lyrics 自带显示。
+                let _ = self.position_overlay_native();
+                if self.overlay_pinned {
+                    overlay::set_visible(crate::OVERLAY_TITLE, true);
+                }
                 self.notify_visible(cx); // Restart frame demand after restoring the taskbar.
             } else {
                 crate::spectrum::set_display_demand(false);
@@ -1016,7 +1106,7 @@ impl LyricOverlay {
         }
         self.refresh_floating_displays(cx);
         self.sync_floating_hover();
-        self.sync_floating_gesture();
+        self.sync_floating_seek();
         if self.placement.is_some_and(|old| old.floating != FLOATING_MODE.load(Ordering::SeqCst)) {
             self.drag = None;
             self.resize = None;
@@ -1025,7 +1115,9 @@ impl LyricOverlay {
             self.close_panel(cx);
         }
         let previous_placement = self.placement;
-        if let Some(recreate_target) = self.position_overlay_native() {
+        if let Some(recreate_target) = (!self.floating_gesture_running)
+            .then(|| self.position_overlay_native()).flatten()
+        {
             self.recreate_overlay(recreate_target, window, cx);
             return;
         }
@@ -1035,9 +1127,10 @@ impl LyricOverlay {
         } else if self.resize.is_some() || self.floating_seek.is_some() || self.floating_panel_fade.active(Instant::now()) {
             self.notify_visible(cx);
         }
-        if self.overlay_shown && FLOATING_MODE.load(Ordering::SeqCst) {
+        if self.overlay_shown && !self.floating_gesture_running && FLOATING_MODE.load(Ordering::SeqCst) {
             self.apply_floating_layer();
         }
+        self.sync_background_foreground(cx);
         self.sync_floating_composition(cx);
         self.tick_floating_children(cx);
         self.sync_cover_demand();
@@ -1061,6 +1154,71 @@ impl LyricOverlay {
             }
             crate::performance::trace_frames(self.track.as_ref().is_some_and(|t| t.playing), self.panel_open, self.fetching);
         }
+    }
+
+    fn material_light(&self) -> bool {
+        if self.background_mode {
+            self.background_foreground.dark_text(self.light_ui)
+        } else {
+            self.light_ui
+        }
+    }
+
+    fn can_sample_background(&self) -> bool {
+        self.overlay_shown && !self.replaced && !self.floating_expanded
+            && self.drag.is_none() && self.resize.is_none()
+    }
+
+    fn sync_background_foreground(&mut self, cx: &mut Context<Self>) {
+        let mode = config::peek(|cfg| cfg.foreground_color_mode.eq_ignore_ascii_case("Background"));
+        if mode != self.background_mode {
+            self.background_mode = mode;
+            self.background_generation = self.background_generation.wrapping_add(1);
+            self.background_foreground = Default::default();
+            self.background_sample = None;
+            self.notify_visible(cx);
+        }
+        if !mode { return; }
+        if !self.can_sample_background() {
+            self.background_foreground.hold();
+            self.background_generation = self.background_generation.wrapping_add(1);
+            return;
+        }
+        let now = Instant::now();
+        if self.background_sampling || self.background_sample.is_some_and(|last| {
+            now.duration_since(last) < crate::adaptive_foreground::SAMPLE_INTERVAL
+        }) {
+            return;
+        }
+        let title = self.lyrics_title();
+        let Some(bounds) = overlay::window_rect(title) else { return; };
+        let (x, y, width, height) = bounds;
+        let (cover, right) = config::peek(|cfg| {
+            let cover = if cfg.show_cover {
+                ((cfg.cover_size + cfg.cover_gap + 6.0) * cfg.layout_scale_percent() as f32
+                    / 100.0 * self.device_scale).round() as i32
+            } else { 0 };
+            (cover.clamp(0, width.max(0)), cfg.appearance.cover_position == "Right")
+        });
+        let region = (if right { x } else { x + cover }, y, width - cover, height);
+        self.background_sample = Some(now);
+        self.background_sampling = true;
+        let generation = self.background_generation;
+        cx.spawn(async move |owner, cx| {
+            let value = cx.background_executor().spawn(async move {
+                crate::adaptive_foreground::sample(region)
+            }).await;
+            let _ = owner.update(cx, |view, cx| {
+                view.background_sampling = false;
+                if generation != view.background_generation || !view.can_sample_background()
+                    || overlay::window_rect(view.lyrics_title()) != Some(bounds) { return; }
+                let was_light = view.material_light();
+                view.background_foreground.observe(value, Instant::now(), view.light_ui);
+                if was_light != view.material_light() {
+                    view.notify_visible(cx);
+                }
+            });
+        }).detach();
     }
 
     fn is_floating_locked(&self) -> bool {
@@ -1105,65 +1263,126 @@ impl LyricOverlay {
         }
     }
 
-    fn begin_floating_drag(&mut self) {
-        if self.placement.is_none() { return; }
+    fn begin_floating_drag(&mut self, cx: &mut Context<Self>) {
+        if self.placement.is_none() || self.resize.is_some() { return; }
         if let Some((x, y, _, _)) = overlay::window_rect(self.lyrics_title()) {
             let (grab_x, grab_y) = cursor_screen();
             self.drag = Some(DragState { grab_x, grab_y, win_x: x, win_y: y });
+            self.start_floating_gesture(cx);
         }
     }
 
-    fn sync_floating_gesture(&mut self) {
-        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+    fn start_floating_gesture(&mut self, cx: &mut Context<Self>) {
+        let Some(handle) = self.lyrics_window else { return; };
+        if self.floating_gesture_running { return; }
+        self.floating_gesture_running = true;
+        self.floating_gesture_cursor = None;
+        cx.spawn(async move |_, cx| {
+            loop {
+                let active = handle.update(cx, |view, window, cx| {
+                    let active = view.tick_floating_gesture(window, cx);
+                    view.floating_gesture_running = active;
+                    active
+                }).unwrap_or(false);
+                if !active { break; }
+                cx.background_executor().timer(Duration::from_millis(8)).await;
+            }
+        }).detach();
+    }
 
-        if self.drag.is_none() && self.resize.is_none() && self.floating_seek.is_none() { return; }
+    fn tick_floating_gesture(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
         if !self.overlay_shown || !FLOATING_MODE.load(Ordering::SeqCst) || self.is_floating_locked() {
             self.drag = None;
             self.resize = None;
-            self.floating_seek = None;
-            return;
+            return false;
         }
-        let (cursor_x, cursor_y) = cursor_screen();
+        let (x, y) = cursor_screen();
         let held = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0;
-        if let Some(mut seek) = self.floating_seek.take() {
-            if self.floating_can_seek && self.track.as_ref().is_some_and(|track| track.key() == seek.track) {
-                seek.position = seek_position(cursor_x - seek.left, seek.width, seek.duration).unwrap_or(seek.position);
-                if held {
-                    self.floating_seek = Some(seek);
-                } else {
-                    SEEK_MS.store(seek.position as i64, Ordering::SeqCst);
-                }
+        self.tick_floating_gesture_at(window, cx, x, y, held)
+    }
+
+    fn tick_floating_gesture_at(&mut self, window: &mut Window, cx: &mut Context<Self>, x: f32, y: f32, held: bool) -> bool {
+        if held && self.floating_gesture_cursor == Some((x, y)) {
+            return self.drag.is_some() || self.resize.is_some();
+        }
+        self.floating_gesture_cursor = Some((x, y));
+        if let Some(drag) = self.drag {
+            self.drag_floating_group(drag.win_x + (x - drag.grab_x).round() as i32,
+                drag.win_y + (y - drag.grab_y).round() as i32);
+        } else if self.resize.is_some() {
+            let old = self.placement;
+            let _ = self.position_overlay_native();
+            if old != self.placement {
+                window.bounds_changed(cx);
+                self.sync_floating_composition(cx);
             }
+            self.notify_visible(cx);
+        } else {
+            return false;
         }
-        if let (Some(drag), Some(placement)) = (&self.drag, self.placement) {
-            let x = drag.win_x + (cursor_x - drag.grab_x).round() as i32;
-            let y = drag.win_y + (cursor_y - drag.grab_y).round() as i32;
-            overlay::position_floating_companion(self.lyrics_title(), (x, y, placement.width, placement.height));
-        }
-        if held { return; }
-        if self.drag.take().is_some() {
-            if let Some((x, y, width, height)) = overlay::window_rect(self.lyrics_title()) {
-                let home = self.floating_home.as_ref().map(|display| display.id.clone());
-                let displays = floating_displays::connected();
-                let position = floating_displays::display_at(&displays, x + width / 2, y + height / 2)
-                    .map(|display| floating_displays::Position::capture(display, x, y, width, height));
-                config::with(true, |c| {
-                    if let (Some(home), Some(position)) = (home, position) {
-                        c.floating_display_positions.insert(home, position);
-                    } else if self.floating_secondary_title.is_none() {
-                        c.floating_pos = Some((x, y));
-                    }
-                });
+        if held { return true; }
+
+        let resize = self.resize.take().map(|gesture| gesture.dimensions_at(x, y));
+        self.drag = None;
+        let current = overlay::window_rect(self.lyrics_title());
+        let home = self.floating_home.as_ref().map(|display| display.id.clone());
+        let displays = floating_displays::connected();
+        let position = current.and_then(|(x, y, width, height)| {
+            floating_displays::display_at(&displays, x + width / 2, y + height / 2)
+                .map(|display| floating_displays::Position::capture(display, x, y, width, height))
+        });
+        config::with(true, |cfg| {
+            if let Some((width, scale)) = resize {
+                cfg.floating_width = width;
+                cfg.set_layout_scale_percent(scale);
             }
-        }
-        if let Some(resize) = self.resize.take() {
-            let (width, scale) = resize.dimensions(self.device_scale);
-            config::with(true, |c| {
-                c.floating_width = width;
-                c.set_layout_scale_percent(scale);
-            });
-        }
+            if let (Some(home), Some(position)) = (home, position) {
+                cfg.floating_display_positions.insert(home, position);
+            } else if self.floating_secondary_title.is_none() {
+                cfg.floating_pos = current.map(|(x, y, _, _)| (x, y));
+            }
+        });
         self.overlay_pinned = false;
+        false
+    }
+
+    fn drag_floating_group(&mut self, x: i32, y: i32) {
+        let Some((old_x, old_y, _, _)) = overlay::window_rect(self.lyrics_title()) else { return; };
+        let (dx, dy) = (x - old_x, y - old_y);
+        if dx == 0 && dy == 0 { return; }
+        let Some(lyrics) = overlay::own_window(self.lyrics_title()) else { return; };
+        let handles = [
+            Some(lyrics),
+            self.floating_window_bounds.and_then(|_| overlay::own_window(&self.floating_title())),
+            self.floating_grip_bounds.and_then(|_| overlay::own_window(&self.floating_grip_title())),
+            self.floating_material.as_ref().and_then(|material| material.visible_hwnd()),
+        ];
+        if overlay::translate_floating_group(handles, dx, dy) {
+            for bounds in [&mut self.floating_window_bounds, &mut self.floating_grip_bounds].into_iter().flatten() {
+                bounds.0 += dx;
+                bounds.1 += dy;
+            }
+            if let Some(material) = &self.floating_material { material.note_translation(dx, dy); }
+            if let Some(placement) = &mut self.placement {
+                placement.x = x;
+                placement.y = y;
+            }
+        }
+    }
+
+    fn sync_floating_seek(&mut self) {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+        let Some(mut seek) = self.floating_seek.take() else { return; };
+        if !self.overlay_shown || !self.floating_can_seek || self.is_floating_locked()
+            || self.track.as_ref().is_none_or(|track| track.key() != seek.track) { return; }
+        let (x, _) = cursor_screen();
+        seek.position = seek_position(x - seek.left, seek.width, seek.duration).unwrap_or(seek.position);
+        if unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0 {
+            self.floating_seek = Some(seek);
+        } else {
+            SEEK_MS.store(seek.position as i64, Ordering::SeqCst);
+        }
     }
 
     /// 定位歌词窗口；若需要退出跨进程嵌入或跨任务栏换宿主，返回目标 `Placement` 请求重建窗口。
@@ -1192,7 +1411,8 @@ impl LyricOverlay {
         };
         let mut desired = config::peek(|c| Placement::from_config(c, rect));
         if let Some(resize) = self.resize {
-            let (width, scale_percent) = resize.dimensions(self.device_scale);
+            let (x, y) = self.floating_gesture_cursor.unwrap_or((resize.start_x, resize.start_y));
+            let (width, scale_percent) = resize.dimensions_at(x, y);
             desired.width = width;
             desired.height = config::peek(|cfg| overlay::desired_overlay_height(
                 if cfg.single_line { 1 } else { 2 },
@@ -1208,13 +1428,29 @@ impl LyricOverlay {
             let width_dip = desired.width;
             desired.width = (width_dip as f32 * scale).round() as i32;
             desired.height = (desired.height as f32 * scale).round() as i32;
-            let (area, work) = self.resolve_floating_position(&mut desired);
-            desired.width = desired.width.min((area.right - area.left).max(1));
-            desired.height = desired.height.min((area.bottom - area.top).max(1));
-            (desired.x, desired.y) = overlay::clamp_rect_origin(desired.x, desired.y, desired.width, desired.height, area);
+            let work = if let Some(resize) = self.resize {
+                (desired.x, desired.y, desired.width, desired.height) =
+                    bottom_anchored_resize(resize, desired.width, desired.height);
+                overlay::work_area_at(desired.x, desired.y)
+            } else {
+                let (area, work) = self.resolve_floating_position(&mut desired);
+                desired.width = desired.width.min((area.right - area.left).max(1));
+                desired.height = desired.height.min((area.bottom - area.top).max(1));
+                (desired.x, desired.y) = overlay::clamp_rect_origin(desired.x, desired.y, desired.width, desired.height, area);
+                work
+            };
             if expanded {
                 let ideal = (floating_panel_height(width_dip) as f32 * scale).round() as i32;
-                (panel_above, panel_height) = floating_panel_layout(desired.y, desired.height, ideal, work);
+                (panel_above, panel_height) = if let Some(resize) = self.resize {
+                    let space = if resize.panel_above {
+                        desired.y - resize.display_bounds.top
+                    } else {
+                        resize.display_bounds.bottom - desired.y - desired.height
+                    };
+                    (resize.panel_above, ideal.min(space.max(0)))
+                } else {
+                    floating_panel_layout(desired.y, desired.height, ideal, work)
+                };
             }
         } else {
             let scaled_w = (desired.width as f32 * scale).round() as i32;
@@ -1241,7 +1477,16 @@ impl LyricOverlay {
             if !desired.floating {
                 if let Some(material) = &self.floating_material { material.hide(); }
             }
-            match overlay::place_lyrics(self.lyrics_title(), desired.x, desired.y, desired.width, desired.height, desired.floating) {
+            let placed = if desired.floating && self.resize.is_some() {
+                if overlay::position_floating_companion(self.lyrics_title(), (desired.x, desired.y, desired.width, desired.height)).is_some() {
+                    overlay::PlaceResult::Placed
+                } else {
+                    overlay::PlaceResult::Failed
+                }
+            } else {
+                overlay::place_lyrics(self.lyrics_title(), desired.x, desired.y, desired.width, desired.height, desired.floating)
+            };
+            match placed {
                 overlay::PlaceResult::Placed => {
                     self.overlay_pinned = true;
                     self.placement = Some(desired);
@@ -1701,6 +1946,7 @@ impl LyricOverlay {
         for (id, handle) in &self.floating_children {
             let Some(display) = self.floating_displays.iter().find(|display| display.id == *id) else { continue; };
             let _ = handle.update(cx, |child, window, cx| {
+                child.lyrics_window = Some(*handle);
                 child.device_scale = window.scale_factor();
                 if child.floating_home.as_ref() != Some(display) || *child.floating_displays != *self.floating_displays {
                     child.overlay_pinned = false;
@@ -1723,17 +1969,20 @@ impl LyricOverlay {
                 } else {
                     child.sync_floating_hover();
                 }
-                child.sync_floating_gesture();
+                child.sync_floating_seek();
                 if show {
                     let old = child.placement;
-                    let _ = child.position_overlay_native();
+                    if !child.floating_gesture_running {
+                        let _ = child.position_overlay_native();
+                    }
                     if child.placement != old { window.bounds_changed(cx); }
-                    child.apply_floating_layer();
+                    if !child.floating_gesture_running { child.apply_floating_layer(); }
                     child.notify_visible(cx);
                 }
                 if changed && !show { overlay::set_visible(child.lyrics_title(), false); }
                 child.sync_floating_lock();
                 child.config_revision = revision;
+                child.sync_background_foreground(cx);
                 child.sync_floating_composition(cx);
                 child.release_retired_covers(window);
             });
@@ -1808,6 +2057,7 @@ impl LyricOverlay {
         let opacity = self.floating_panel_fade.value(Instant::now());
         let material_opacity = if persistent_background { 1.0 } else { opacity };
         let scale = self.device_scale.max(1.0);
+        let material_light = self.material_light();
         let Some(owner) = overlay::own_window(self.lyrics_title()) else { return; };
         if !show_panel {
             self.close_floating_window(cx);
@@ -1843,7 +2093,7 @@ impl LyricOverlay {
         }
 
         if self.floating_material.is_none() && !self.floating_material_unavailable {
-            match crate::material::Material::new(self.light_ui, true, scale) {
+            match crate::material::Material::new(material_light, true, scale) {
                 Ok(material) => self.floating_material = Some(material),
                 Err(error) => {
                     self.floating_material_unavailable = true;
@@ -1865,7 +2115,7 @@ impl LyricOverlay {
             self.sync_floating_grip(grip, anchor, cx);
         }
         let ready = self.floating_material.as_ref().is_some_and(|material| {
-            material.configure(self.light_ui, true).is_ok()
+            material.configure(material_light, true).is_ok()
                 && material.update_bounds(owner, rect, material_opacity, scale).is_ok()
         });
         if self.floating_material_ready != ready {
@@ -1876,9 +2126,9 @@ impl LyricOverlay {
 
     fn sync_floating_grip(&mut self, bounds: (i32, i32, i32, i32), anchor: windows::Win32::Foundation::HWND, cx: &mut Context<Self>) {
         let title = self.floating_grip_title();
+        let light = self.material_light();
         if self.floating_grip.is_none() {
             let source = cx.weak_entity();
-            let light = self.light_ui;
             let opts = floating_companion_options(&title, bounds, self.device_scale.max(1.0));
             self.floating_grip = cx.open_window(opts, |_, cx| cx.new(|_| FloatingResizeWindow { source, light, hovered: false, dragging: false })).ok();
         }
@@ -1894,8 +2144,8 @@ impl LyricOverlay {
             }
             if handle.update(cx, |view, _, cx| {
                 let dragging = self.resize.is_some();
-                if view.light != self.light_ui || view.dragging != dragging {
-                    view.light = self.light_ui;
+                if view.light != light || view.dragging != dragging {
+                    view.light = light;
                     view.dragging = dragging;
                     cx.notify();
                 }
@@ -1906,11 +2156,25 @@ impl LyricOverlay {
         }
     }
 
-    fn begin_floating_resize(&mut self) {
+    fn begin_floating_resize(&mut self, cx: &mut Context<Self>) {
+        if self.drag.is_some() { return; }
         let (start_x, start_y) = cursor_screen();
-        self.resize = Some(config::peek(|c| FloatingResize {
-            start_x, start_y, width: c.floating_width, scale: c.layout_scale_percent(),
-        }));
+        self.resize = self.floating_resize_at(start_x, start_y);
+        if self.resize.is_some() { self.start_floating_gesture(cx); }
+    }
+
+    fn floating_resize_at(&self, start_x: f32, start_y: f32) -> Option<FloatingResize> {
+        let (x, y, width, height) = overlay::window_rect(self.lyrics_title())?;
+        let dpi = self.device_scale.max(1.0);
+        let display = floating_displays::display_at(&self.floating_displays, x + width / 2, y + height / 2);
+        let display_bounds = display.map_or_else(|| overlay::work_area_at(x, y), |display| display.screen);
+        Some(config::peek(|c| FloatingResize {
+            start_x, start_y, dpi, display_bounds,
+            visible_width: (width as f32 / dpi).round() as i32,
+            width: c.floating_width, scale: c.layout_scale_percent(),
+            anchor_x: x, anchor_bottom: y + height,
+            panel_above: self.floating_panel_above,
+        }))
     }
 
     fn close_panel(&mut self, cx: &mut Context<Self>) {
@@ -1961,18 +2225,31 @@ impl Render for LyricOverlay {
         };
         let _ = crate::fonts::ensure_weight(cx, weight);
         Colors::set_font_weight(weight);
-        let mut pal = palette(self.light_ui);
+        let light_background = match color_mode.as_str() {
+            "Light" => false,
+            "Dark" => true,
+            "Background" => self.material_light(),
+            _ => self.light_ui,
+        };
+        let mut pal = palette(light_background);
         if color_mode.eq_ignore_ascii_case("Custom") {
             if let Some(rgb) = parse_hex_color(&custom_color) {
-                pal.unsung = rgb;
-                pal.dim = rgb;
+                pal.sung = rgb;
+                let background: u32 = if light_background { 0xFFFFFF } else { 0 };
+                let channel = |shift: u32| (((rgb >> shift) & 255) * 3_u32 + ((background >> shift) & 255)) / 4_u32;
+                let dim = (channel(16) << 16) | (channel(8) << 8) | channel(0);
+                pal.unsung = dim;
+                pal.dim = dim;
             }
         }
         let track = self.track.clone();
         let lyrics = self.lyrics.clone();
         let scale = self.resize.map_or_else(
             || SCALE_PERCENT.load(Ordering::SeqCst),
-            |resize| resize.dimensions(self.device_scale).1,
+            |resize| {
+                let (x, y) = self.floating_gesture_cursor.unwrap_or((resize.start_x, resize.start_y));
+                resize.dimensions_at(x, y).1
+            },
         ) as f32 / 100.0;
         // 尺寸全部来自"高级尺寸调整"基础值 × 整体缩放（对齐原版）
         let (cover_base, gap_base, radius_base, show_cover, single_line) = config::peek(|c| {
@@ -2188,7 +2465,7 @@ impl Render for LyricOverlay {
             if !bars.is_empty() {
                 let (min_h, range, opacity) = crate::spectrum::bar_style();
                 let alpha = (opacity.clamp(0.0, 1.0) * 255.0).round() as u32;
-                let dim_alpha = ((if self.light_ui { 0x2B2B2Bu32 } else { 0xFFFFFFu32 }) << 8) | alpha;
+                let dim_alpha = ((if light_background { 0x2B2B2Bu32 } else { 0xFFFFFFu32 }) << 8) | alpha;
                 let mut strip = gpui::div()
                     .absolute()
                     .left_0()
@@ -2235,7 +2512,7 @@ impl Render for LyricOverlay {
                 .cursor(gpui::CursorStyle::ClosedHand)
                 .on_mouse_down(MouseButton::Left, cx.listener(
                     |this, _ev: &gpui::MouseDownEvent, _window, cx| {
-                        this.begin_floating_drag();
+                        this.begin_floating_drag(cx);
                         this.notify_visible(cx);
                     },
                 ));
@@ -2274,7 +2551,7 @@ impl Render for LyricOverlay {
         let card = gpui::div().id("floating-card").relative().flex().flex_col().size_full().overflow_hidden()
             .when(floating && !locked, |card| card.bg(rgba(0x00000001)))
             .when(needs_floating_material && !material_visible, |card| {
-                let base = if self.light_ui { 0xF1F1F1 } else { 0x202124 };
+                let base = if self.material_light() { 0xF1F1F1 } else { 0x202124 };
                 let alpha = config::peek(|c| c.floating_panel_opacity.clamp(0.0, 1.0));
                 card.rounded(px(12.0)).bg(rgba((base << 8) | (255.0 * alpha * material_opacity).round() as u32))
             });
@@ -2300,7 +2577,7 @@ impl FloatingControlsData {
             title: owner.floating_title(),
             track: owner.track.clone(),
             narrow: owner.placement.is_some_and(|rect| rect.width as f32 / owner.device_scale.max(1.0) < 220.0),
-            light: owner.light_ui,
+            light: owner.material_light(),
             can_seek: owner.floating_can_seek,
             seek_position: owner.floating_seek.as_ref().map(|seek| seek.position),
             seek_bounds: owner.floating_seek_bounds.clone(),
@@ -2392,7 +2669,7 @@ impl FloatingControlsWindow {
                 let source = self.source.clone();
                 move |_, _, cx| {
                     let _ = source.update(cx, |owner, cx| {
-                        owner.begin_floating_drag();
+                        owner.begin_floating_drag(cx);
                         owner.notify_visible(cx);
                     });
                 }
@@ -2480,7 +2757,7 @@ impl Render for FloatingResizeWindow {
                 cx.notify();
             }))
             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                let _ = source.update(cx, |owner, _| owner.begin_floating_resize());
+                let _ = source.update(cx, |owner, cx| owner.begin_floating_resize(cx));
             })
             .child(gpui::canvas(|_, _, _| (), move |bounds, _, window, _| {
                 let origin = point(bounds.right() - px(16.0), bounds.top() + px(6.0));
@@ -3144,6 +3421,23 @@ fn seek_position(x: f32, width: f32, duration_ms: u64) -> Option<u64> {
 
 #[cfg(test)]
 mod panel_tests {
+    #[test]
+    fn floating_resize_uses_visible_width_and_keeps_bottom_anchor() {
+        let gesture = super::FloatingResize {
+            start_x: -40.0, start_y: 430.0, width: 1200, visible_width: 300,
+            scale: 100, dpi: 1.5, anchor_x: -450, anchor_bottom: 500,
+            display_bounds: windows::Win32::Foundation::RECT {
+                left: -1600, top: -120, right: 0, bottom: 900,
+            },
+            panel_above: true,
+        };
+        assert_eq!(gesture.dimensions_at(-40.0, 400.0), (1200, 120));
+        assert_eq!(gesture.dimensions_at(-70.0, 460.0), (280, 80));
+        assert_eq!(gesture.dimensions_at(200.0, 430.0), (300, 100));
+        assert_eq!(super::bottom_anchored_resize(gesture, 420, 180), (-450, 320, 420, 180));
+        assert_eq!(super::bottom_anchored_resize(gesture, 520, 90), (-450, 410, 450, 90));
+    }
+
     #[test]
     fn floating_panel_chooses_the_available_side_without_moving_lyrics() {
         let work = windows::Win32::Foundation::RECT { left: -1920, top: -100, right: 0, bottom: 980 };

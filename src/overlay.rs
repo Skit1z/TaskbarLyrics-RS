@@ -259,6 +259,39 @@ pub(crate) fn position_floating_companion(title: &str, bounds: (i32, i32, i32, i
     Some(hwnd)
 }
 
+pub(crate) fn translate_floating_group(
+    windows: [Option<HWND>; 4],
+    dx: i32,
+    dy: i32,
+) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos,
+    };
+
+    let windows = windows.into_iter().flatten();
+    let mut batch = match unsafe { BeginDeferWindowPos(windows.clone().count() as i32) } {
+        Ok(batch) => batch,
+        Err(_) => return false,
+    };
+    for hwnd in windows {
+        let mut rect = RECT::default();
+        let result = unsafe { GetWindowRect(hwnd, &mut rect) };
+        let (x, y) = if result.is_ok() {
+            (rect.left.saturating_add(dx), rect.top.saturating_add(dy))
+        } else {
+            (0, 0)
+        };
+        // A vanished companion still has to be submitted to close the batch on error.
+        let flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE | SWP_NOOWNERZORDER
+            | if result.is_err() { SWP_NOMOVE } else { Default::default() };
+        let Ok(next) = (unsafe { DeferWindowPos(batch, hwnd, None, x, y, 0, 0, flags) }) else {
+            return false;
+        };
+        batch = next;
+    }
+    unsafe { EndDeferWindowPos(batch) }.is_ok()
+}
+
 /// The floating controls must inherit the lyrics window's native topmost band,
 /// then sit immediately above the visible lyrics without activating either HWND.
 pub(crate) fn order_floating_controls(controls: HWND, lyrics: HWND) -> bool {
@@ -437,10 +470,22 @@ pub fn place_lyrics(title: &str, x: i32, y: i32, w: i32, h: i32, floating: bool)
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, child_ex);
             let child_style = (style & !(WS_POPUP.0 as isize)) | WS_CHILD.0 as isize | WS_VISIBLE.0 as isize;
             SetWindowLongPtrW(hwnd, GWL_STYLE, child_style);
-            if SetParent(hwnd, Some(bar)).is_err() {
-                return PlaceResult::Failed;
-            }
-            if GetAncestor(hwnd, GA_PARENT) != bar {
+            let failure = match SetParent(hwnd, Some(bar)) {
+                Err(error) => Some(format!("SetParent error {}", error.code().0 as u32)),
+                Ok(_) if GetAncestor(hwnd, GA_PARENT) != bar => Some("parent mismatch".to_string()),
+                Ok(_) => None,
+            };
+            if let Some(reason) = failure {
+                // 回滚成顶层样式：残留 WS_CHILD 的无父窗口会被下一拍误判为“已嵌入别的任务栏”，
+                // 触发无限重建。回滚后保持隐藏，下一拍按首次嵌入重试。
+                SetWindowLongPtrW(hwnd, GWL_STYLE, (style & !(WS_CHILD.0 as isize)) | WS_POPUP.0 as isize);
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
+                let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !LOGGED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    crate::log_warn!("任务栏歌词嵌入失败，稍后重试：{reason}");
+                }
                 return PlaceResult::Failed;
             }
             flags |= SWP_FRAMECHANGED;

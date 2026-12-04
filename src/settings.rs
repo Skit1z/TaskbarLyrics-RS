@@ -14,7 +14,7 @@ use gpui::prelude::FluentBuilder;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::StatefulInteractiveElement;
-use gpui_kit::base::Disableable;
+use gpui_kit::base::{Disableable, ElementExt};
 use gpui_kit::component::{button::{Button, ButtonVariants}, WindowExt};
 use crate::config::{SpectrumParam, TrackOffsetSort};
 use crate::motion::{ease_out_cubic, Easing, Motion};
@@ -22,8 +22,14 @@ use crate::ui::{FLOATING_MODE, OVERLAY_WIDTH, SCALE_PERCENT};
 
 const SIDEBAR_W: f32 = 220.0;
 const COMPACT_SIDEBAR_W: f32 = 68.0;
-const SIDEBAR_BREAKPOINT: f32 = 800.0;
-const PAGE_ENTER: Duration = Duration::from_millis(200);
+const SIDEBAR_COLLAPSE_WIDTH: f32 = 800.0;
+const SIDEBAR_EXPAND_WIDTH: f32 = 816.0;
+
+fn auto_compact_sidebar(width: f32, was_compact: bool) -> bool {
+    width < if was_compact { SIDEBAR_EXPAND_WIDTH } else { SIDEBAR_COLLAPSE_WIDTH }
+}
+const PAGE_ENTER: Duration = Duration::from_millis(220);
+const PAGE_EXIT: Duration = Duration::from_millis(180);
 const TITLE_OUT: Duration = Duration::from_millis(100);
 const TITLE_IN: Duration = Duration::from_millis(160);
 
@@ -51,6 +57,7 @@ struct PageMotion {
     from_title_opacity: f32,
     from_body_opacity: f32,
     offset: f32,
+    outgoing_offset: f32,
 }
 
 impl PageMotion {
@@ -61,6 +68,11 @@ impl PageMotion {
         } else {
             (page, ease_out_cubic((elapsed - TITLE_OUT).as_secs_f32() / TITLE_IN.as_secs_f32()))
         }
+    }
+
+    fn outgoing(&self, now: Instant) -> Option<(f32, f32)> {
+        let progress = now.saturating_duration_since(self.started).as_secs_f32() / PAGE_EXIT.as_secs_f32();
+        (progress < 1.0).then(|| (self.outgoing_offset * progress * progress, 1.0 - progress))
     }
 
     fn body(&self, now: Instant) -> (f32, f32) {
@@ -183,8 +195,10 @@ pub struct SettingsWindow {
     sidebar_collapsed: bool,
     sidebar_width: Motion,
     sidebar_labels: Motion,
-    sidebar_auto_compact: bool,
+    sidebar_auto_compact: Option<bool>,
     page_motion: Option<PageMotion>,
+    page_viewport: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
+    outgoing_page: Option<std::sync::Arc<gpui::RenderImage>>,
     page_heading: gpui::FocusHandle,
     pub(crate) content_narrow: bool,
     pub(crate) content_width: f32,
@@ -509,8 +523,10 @@ impl SettingsWindow {
             sidebar_collapsed: false,
             sidebar_width: Motion::new(SIDEBAR_W),
             sidebar_labels: Motion::new(1.0),
-            sidebar_auto_compact: false,
+            sidebar_auto_compact: None,
             page_motion: None,
+            page_viewport: Default::default(),
+            outgoing_page: None,
             page_heading: cx.focus_handle(),
             content_narrow: false,
             content_width: 900.0,
@@ -572,12 +588,46 @@ fn nav_icon(index: usize, color: u32) -> gpui::AnyElement {
 }
 
 impl SettingsWindow {
+    fn animate_sidebar(&mut self, compact: bool, now: Instant, immediate: bool) {
+        self.sidebar_width.target(
+            if compact { COMPACT_SIDEBAR_W } else { SIDEBAR_W },
+            220, Easing::EaseOut, now, immediate,
+        );
+        self.sidebar_labels.target(
+            if compact { 0.0 } else { 1.0 },
+            130, Easing::Linear, now, immediate,
+        );
+    }
+
+    fn capture_page(&self, window: &Window) -> Option<std::sync::Arc<gpui::RenderImage>> {
+        let bounds = self.page_viewport.get()?;
+        let hwnd = crate::overlay::own_window(&crate::i18n::text("TaskbarLyrics 设置"))?;
+        let scale = window.scale_factor();
+        let px = |value: gpui::Pixels| (f32::from(value) * scale).round() as i32;
+        #[cfg(debug_assertions)]
+        let started = Instant::now();
+        let image = crate::desktop_pixels::capture_foreground_client(
+            hwnd, px(bounds.origin.x), px(bounds.origin.y), px(bounds.size.width), px(bounds.size.height),
+        )?;
+        #[cfg(debug_assertions)]
+        if std::env::var_os("TLR_PERF_TRACE").is_some() {
+            eprintln!("[settings] captured outgoing page {}x{} in {:.1} ms",
+                image.width(), image.height(), started.elapsed().as_secs_f64() * 1000.0);
+        }
+        Some(std::sync::Arc::new(gpui::RenderImage::new(vec![image::Frame::new(image)])))
+    }
+
     pub(crate) fn navigate(&mut self, page: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.page == page {
             return;
         }
+        let reduce_motion = cx.reduce_motion() || system_reduces_motion();
+        let outgoing = (!reduce_motion).then(|| self.capture_page(window)).flatten();
+        if let Some(retired) = std::mem::replace(&mut self.outgoing_page, outgoing) {
+            let _ = window.drop_image(retired);
+        }
         let now = Instant::now();
-        self.page_motion = if cx.reduce_motion() || system_reduces_motion() {
+        self.page_motion = if reduce_motion {
             None
         } else {
             let (from_title, from_title_opacity) = self.page_motion.as_ref()
@@ -585,8 +635,11 @@ impl SettingsWindow {
             let direction = if page > self.page { 1.0 } else { -1.0 };
             let (offset, from_body_opacity) = self.page_motion.as_ref()
                 .filter(|motion| now.saturating_duration_since(motion.started) < PAGE_ENTER)
-                .map_or((18.0 * direction, 0.74), |motion| motion.body(now));
-            Some(PageMotion { started: now, from_title, from_title_opacity, from_body_opacity, offset })
+                .map_or((28.0 * direction, 0.85), |motion| motion.body(now));
+            Some(PageMotion {
+                started: now, from_title, from_title_opacity, from_body_opacity, offset,
+                outgoing_offset: -28.0 * direction,
+            })
         };
         self.page = page;
         self.scroll.set_offset(gpui::point(px(0.0), px(0.0)));
@@ -605,12 +658,12 @@ impl Render for SettingsWindow {
         self.demo.update(cx, |demo, cx| demo.set_mode(demo_mode, window, cx));
         let now = Instant::now();
         let viewport_width = f32::from(window.viewport_size().width);
-        let auto_compact = viewport_width < SIDEBAR_BREAKPOINT;
+        let auto_compact = auto_compact_sidebar(viewport_width, self.sidebar_auto_compact.unwrap_or(false));
         let compact = self.sidebar_collapsed || auto_compact;
-        if auto_compact != self.sidebar_auto_compact {
-            self.sidebar_auto_compact = auto_compact;
-            self.sidebar_width.target(if compact { COMPACT_SIDEBAR_W } else { SIDEBAR_W }, 0, Easing::Linear, now, true);
-            self.sidebar_labels.target(if compact { 0.0 } else { 1.0 }, 0, Easing::Linear, now, true);
+        if self.sidebar_auto_compact != Some(auto_compact) {
+            let initial = self.sidebar_auto_compact.replace(auto_compact).is_none();
+            let immediate = initial || cx.reduce_motion() || system_reduces_motion();
+            self.animate_sidebar(compact, now, immediate);
         }
         let sidebar_width = self.sidebar_width.value(now);
         let label_opacity = self.sidebar_labels.value(now);
@@ -624,6 +677,12 @@ impl Render for SettingsWindow {
             cx.reduce_motion() || now.saturating_duration_since(motion.started) >= TITLE_OUT + TITLE_IN
         }) {
             self.page_motion = None;
+        }
+        let outgoing = self.page_motion.as_ref().and_then(|motion| motion.outgoing(now));
+        if outgoing.is_none() {
+            if let Some(retired) = self.outgoing_page.take() {
+                let _ = window.drop_image(retired);
+            }
         }
         let (title_page, title_opacity) = self.page_motion.as_ref()
             .map_or((page, 1.0), |motion| motion.title(now, page));
@@ -744,8 +803,10 @@ impl Render for SettingsWindow {
                 .border_color(rgba(colors().card_border << 8 | 0xFF))
                 .flex()
                 .items_center()
-                .when(compact, |row| row.justify_center())
-                .when(!compact, |row| row.px_2().justify_start())
+                .gap_1()
+                .pl(px(8.0 + 2.0 * compact_progress))
+                .whitespace_nowrap()
+                .overflow_hidden()
                 .text_size(px(12.0))
                 .text_color(rgb(colors().text_sub))
                 .hover(|s| s.bg(rgba(colors().sidebar_item_hover)))
@@ -758,7 +819,10 @@ impl Render for SettingsWindow {
                         .button_props(gpui::component::dialog::DialogButtonProps::default().ok_text(crate::i18n::text("恢复默认")).cancel_text(crate::i18n::text("取消")))
                         .on_ok({let weak = weak.clone(); move |_, window, cx| {let _ = weak.update(cx, |state, cx| state.restore_defaults(window, cx)); true}}));
                 }))
-                .child(crate::i18n::text(if compact { "⟳" } else { "⟳ 恢复默认" })),
+                .child("⟳")
+                .when(show_labels, |row| row.child(
+                    gpui::div().opacity(label_opacity).child(crate::i18n::text("恢复默认"))
+                )),
         );
 
         sidebar = sidebar.child(Button::new("sidebar-collapse")
@@ -770,9 +834,7 @@ impl Render for SettingsWindow {
                 this.sidebar_collapsed = !this.sidebar_collapsed;
                 let immediate = cx.reduce_motion() || system_reduces_motion();
                 let now = Instant::now();
-                let collapsed = this.sidebar_collapsed;
-                this.sidebar_width.target(if collapsed { COMPACT_SIDEBAR_W } else { SIDEBAR_W }, 220, Easing::EaseOut, now, immediate);
-                this.sidebar_labels.target(if collapsed { 0.0 } else { 1.0 }, 130, Easing::Linear, now, immediate);
+                this.animate_sidebar(this.sidebar_collapsed, now, immediate);
                 cx.notify();
             })));
 
@@ -858,6 +920,22 @@ impl Render for SettingsWindow {
             _ => content = content.child(placeholder_body()),
         }
 
+        let page_viewport = self.page_viewport.clone();
+        let body = gpui::div()
+            .id("settings-page-viewport")
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .on_prepaint(move |bounds, _, _| page_viewport.set(Some(bounds)))
+            .child(main.child(content))
+            .when_some(outgoing.zip(self.outgoing_page.clone()), |body, ((offset, opacity), image)| {
+                body.child(gpui::img(image)
+                    .absolute().left(px(offset)).top_0().size_full().opacity(opacity))
+            });
+
         let workspace = gpui::div()
             .flex()
             .flex_col()
@@ -865,7 +943,7 @@ impl Render for SettingsWindow {
             .min_w_0()
             .h_full()
             .child(topbar)
-            .child(main.child(content));
+            .child(body);
 
         root = root
             .child(sidebar)
@@ -3224,3 +3302,17 @@ pub(crate) fn available_displays() -> Vec<String> {
 }
 
 impl Drop for SettingsWindow { fn drop(&mut self) { crate::spectrum::set_settings_demand(false); } }
+
+#[cfg(test)]
+mod responsive_sidebar_tests {
+    use super::auto_compact_sidebar;
+
+    #[test]
+    fn threshold_has_room_to_reverse_without_flicker() {
+        assert!(!auto_compact_sidebar(800.0, false));
+        assert!(auto_compact_sidebar(799.0, false));
+        assert!(auto_compact_sidebar(801.0, true));
+        assert!(auto_compact_sidebar(815.0, true));
+        assert!(!auto_compact_sidebar(816.0, true));
+    }
+}

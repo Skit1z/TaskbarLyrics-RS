@@ -6,10 +6,12 @@
 //! gpui-kit 0.11（gpui-pre 快照）为唯一 gpui 来源；窗口 PopUp 无边框置顶，
 //! 启动后由 overlay.rs 用 Win32 物理像素贴到任务栏左侧并设为点击穿透。
 
+mod adaptive_foreground;
 mod config;
 mod i18n;
 mod performance;
 mod demo;
+mod desktop_pixels;
 mod sticky;
 mod config_migration;
 mod fonts;

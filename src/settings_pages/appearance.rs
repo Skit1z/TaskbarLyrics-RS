@@ -689,7 +689,7 @@ pub(crate) fn appearance_page(
             "浮窗宽度",
             "悬浮窗口模式的宽度",
             format!("{} px", cfg.floating_width),
-            |cfg| cfg.floating_width = (cfg.floating_width - 20).max(200),
+            |cfg| cfg.floating_width = (cfg.floating_width - 20).max(100),
             |cfg| cfg.floating_width = (cfg.floating_width + 20).min(2000),
         ));
     }
