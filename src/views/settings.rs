@@ -1111,6 +1111,7 @@ pub(crate) fn subtitle_for(page: usize) -> String {
         12 => "切换工具窗口主题与预设色板。".to_string(),
         13 => "23 项频调参数实时调整，改动自动保存。".to_string(),
         14 => "选择歌词显示所在的显示器。".to_string(),
+        15 => "查看软件实时 CPU 与内存占用，并切换设置窗口渲染后端。".to_string(),
         _ => "更多设置。".to_string(),
     }
 }

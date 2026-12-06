@@ -31,6 +31,73 @@ pub(crate) fn performance_page(
 
     let mut col = gpui::div().flex().flex_col().gap(px(12.0));
 
+    // 设置窗口渲染后端切换（默认自动，支持 GPUI / CPUI）
+    let backend = crate::config::peek(|c| c.settings_backend.clone());
+    let mut backend_segments = gpui::div().flex().items_center().gap(px(4.0));
+    for (value, label) in [("Auto", "自动"), ("Gpui", "GPUI"), ("Cpui", "CPUI")] {
+        let selected = backend.eq_ignore_ascii_case(value) || (backend.is_empty() && value == "Auto");
+        backend_segments = backend_segments.child(
+            gpui::div()
+                .id(gpui::SharedString::from(format!("perf-settings-backend-{value}")))
+                .px(px(10.0))
+                .py(px(5.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(if selected {
+                    rgb(colors().toggle_on)
+                } else {
+                    rgb(colors().card_border)
+                })
+                .bg(if selected {
+                    rgba(colors().sidebar_item_active)
+                } else {
+                    rgba(0x00000000)
+                })
+                .text_size(px(11.0))
+                .text_color(if selected {
+                    rgb(colors().text_main)
+                } else {
+                    rgb(colors().text_sub)
+                })
+                .cursor_pointer()
+                .hover(|s| s.bg(rgba(colors().sidebar_item_hover)))
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    crate::config::with(false, |c| c.settings_backend = value.to_string());
+                    cx.notify();
+                }))
+                .child(crate::i18n::text(label)),
+        );
+    }
+    col = col.child(
+        card()
+            .p_3()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .child(
+                gpui::div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        gpui::div()
+                            .text_size(px(13.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(colors().text_main))
+                            .child("设置窗口后端"),
+                    )
+                    .child(
+                        gpui::div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(colors().text_sub))
+                            .child("默认自动（GPUI）；切换为 CPUI 可使用 CPU 渲染设置窗口，下次打开设置时生效"),
+                    ),
+            )
+            .child(backend_segments),
+    );
+
     // 顶部概览与操作栏
     col = col.child(
         card()
