@@ -121,7 +121,7 @@ pub(crate) fn sources_page(this: &mut SettingsWindow, cx: &mut Context<SettingsW
         let name = source_name(&key);
         let icon = if let Some(path) = cfg.player_icons.get(&key) {
             gpui::img(std::path::PathBuf::from(path)).size_8().into_any_element()
-        } else {gpui::img(crate::icons::player_icon_asset(&key)).size_8().into_any_element()};
+        } else {gpui::img(crate::icons::player_icon_source(&key)).size_8().into_any_element()};
         let header = gpui::div().h_flex().gap_3().w_full().min_w_0().child(icon)
             .child(gpui::div().v_flex().flex_1().min_w_0().gap_1()
                 .child(gpui::div().text_size(px(13.0)).child(name.clone()))

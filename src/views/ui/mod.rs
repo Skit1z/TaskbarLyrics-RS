@@ -131,6 +131,9 @@ pub struct LyricOverlay {
     previous_cover: Option<Arc<gpui::RenderImage>>,
     retired_covers: Vec<Arc<gpui::RenderImage>>,
     cover_changed: Option<Instant>,
+    searching_since: Option<Instant>,
+    scene_kind: u8,
+    scene_fade: Motion,
     lyrics_key: String,
     lyric_source: String,
     cover_key: String,
@@ -427,6 +430,9 @@ impl LyricOverlay {
             previous_cover: None,
             retired_covers: Vec::new(),
             cover_changed: None,
+            searching_since: None,
+            scene_kind: 0,
+            scene_fade: Motion::new(1.0),
             lyrics_key: String::new(),
             cover_key: String::new(),
             remote_cover_retry_at: None,
@@ -993,10 +999,11 @@ impl LyricOverlay {
             _ => {}
         }
 
-        // 托盘通知队列：本版本无原生气泡 API，写入日志供诊断。
+        // 托盘通知队列：优先投递原生托盘气泡，同时同步一份到设置页应用内提醒。
         while let Some(notification) = tray::take_notification() {
+            crate::settings::feedback(format!("{}: {}", notification.title, notification.message));
             if !tray::show_balloon(&notification.title, &notification.message) {
-                crate::log_warn!("notification unavailable: {} - {}", notification.title, notification.message);
+                crate::log_warn!("balloon unavailable: {} - {}", notification.title, notification.message);
             }
         }
 
@@ -1128,10 +1135,11 @@ impl LyricOverlay {
         let region = (if right { x } else { x + cover }, y, width - cover, height);
         self.background_sample = Some(now);
         self.background_sampling = true;
+        let spectrum_active = SPECTRUM_MODE.load(Ordering::SeqCst) != 0 && crate::spectrum::has_signal();
         let generation = self.background_generation;
         cx.spawn(async move |owner, cx| {
             let value = cx.background_executor().spawn(async move {
-                crate::adaptive_foreground::sample(region)
+                crate::adaptive_foreground::sample_region(region, spectrum_active)
             }).await;
             let _ = owner.update(cx, |view, cx| {
                 view.background_sampling = false;

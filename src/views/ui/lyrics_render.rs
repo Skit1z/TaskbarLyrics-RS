@@ -147,8 +147,8 @@ impl Render for LyricOverlay {
             } else {
                 track
                     .as_ref()
-                    .map(|t| crate::icons::player_icon_asset(&t.source))
-                    .filter(|asset| asset.ends_with(".png"))
+                    .map(|t| crate::icons::player_icon_source(&t.source))
+                    .filter(|asset| asset.as_ref() != "player-other.svg")
             };
             if let Some(asset) = fallback_asset {
                 cover_cell = cover_cell.child(
@@ -215,30 +215,36 @@ impl Render for LyricOverlay {
                 None => "等待播放…".into(),
             })
         };
+        let now = std::time::Instant::now();
+        if self.fetching {
+            self.searching_since.get_or_insert(now);
+        } else if self
+            .searching_since
+            .is_some_and(|since| now.saturating_duration_since(since) >= Duration::from_millis(450))
+        {
+            self.searching_since = None;
+        }
+        let hold_searching = self.searching_since.is_some()
+            && self
+                .searching_since
+                .is_some_and(|since| now.saturating_duration_since(since) < Duration::from_millis(450));
+        if hold_searching && lyrics.is_some() && !self.fetching {
+            if let Some(t) = track.as_ref() {
+                frame = Frame::placeholder(format!("{} - {}　·　找歌词中", t.title, t.artist));
+            }
+        }
         let policy = config::peek(|c| c.lyric_policy);
-        let fallback = policy.and_then(|p| p.resolve(self.fetching, self.pure_music, lyrics.is_some())).unwrap_or(255);
+        let fallback = policy.and_then(|p| p.resolve(self.fetching || hold_searching, self.pure_music, lyrics.is_some())).unwrap_or(255);
         if fallback != 255 {
             frame = Frame::placeholder(match fallback {
-                0 => if self.fetching { "正在检索歌词…" } else if self.pure_music { "纯音乐" } else { "暂未找到歌词" }.into(),
+                0 => if self.fetching || hold_searching { "正在检索歌词…" } else if self.pure_music { "纯音乐" } else { "暂未找到歌词" }.into(),
                 2 => track.as_ref().map(|t| format!("{} - {}", t.title, t.artist)).unwrap_or_else(|| "等待播放…".into()),
                 _ => String::new(),
             });
         }
         let scanning = frame.scan;
         let next_line_ms = frame.next_start.map(|next| next.saturating_sub(frame.position_ms));
-        let now = std::time::Instant::now();
         self.presentation.update(frame, now);
-        let moving = self.presentation.animating(now) || self.cover_mask.active(now)
-            || self.cover_icon.active(now) || self.cover_changed.is_some();
-        // 频谱背景层（画在文字下层——gpui 后画的子元素在上，故先放频谱）
-        let mut lyrics_col = gpui::div()
-            .id("overlay-lyrics")
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .pl_1()
-            .overflow_hidden()
-            .relative();
         // 托盘"显示频谱"四档门控
         let mode = SPECTRUM_MODE.load(Ordering::SeqCst);
         let spectrum_on = if policy.is_some() { fallback == 1 } else { match mode {
@@ -253,6 +259,38 @@ impl Render for LyricOverlay {
             }
             _ => false,
         }};
+        let next_scene = if self.fetching || hold_searching {
+            1
+        } else if spectrum_on && (lyrics.is_none() || self.pure_music || fallback == 1) {
+            2
+        } else if lyrics.is_some() {
+            0
+        } else {
+            3
+        };
+        if next_scene != self.scene_kind {
+            self.scene_kind = next_scene;
+            if cx.reduce_motion() {
+                self.scene_fade = Motion::new(1.0);
+            } else {
+                self.scene_fade = Motion::new(0.0);
+                self.scene_fade.target(1.0, 180, Easing::EaseOut, now, false);
+            }
+        }
+        let scene_opacity = self.scene_fade.value(now);
+        let moving = self.presentation.animating(now) || self.cover_mask.active(now)
+            || self.cover_icon.active(now) || self.cover_changed.is_some()
+            || self.scene_fade.active(now) || hold_searching;
+        // 频谱背景层（画在文字下层——gpui 后画的子元素在上，故先放频谱）
+        let mut lyrics_col = gpui::div()
+            .id("overlay-lyrics")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .pl_1()
+            .overflow_hidden()
+            .opacity(scene_opacity)
+            .relative();
         if self.floating_secondary_title.is_none() {
             crate::spectrum::set_display_demand(spectrum_on && self.overlay_shown);
         }

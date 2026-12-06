@@ -100,6 +100,11 @@ pub fn map_legacy(root: &Value) -> Value {
     copy_bool(&mut out, root, "SingleLineLyrics", "single_line");
     copy_bool(&mut out, root, "ShowBackground", "show_background");
     copy_bool(&mut out, root, "ShowBorder", "show_border");
+    if let Some(ignored) = get(root, "IgnoredUpdateVersion", "ignored_update_version").and_then(Value::as_str) {
+        if !ignored.trim().is_empty() {
+            out.insert("ignored_update_version".into(), json!(ignored.trim()));
+        }
+    }
 
     copy_int(&mut out, root, "WindowWidth", "overlay_width");
     copy_int(&mut out, root, "FloatingWindowWidth", "floating_width");

@@ -143,22 +143,25 @@ pub fn show_balloon(title: &str, message: &str) -> bool {
             Shell_NotifyIconW, NIF_GUID, NIF_INFO, NIIF_INFO, NIM_MODIFY, NOTIFYICONDATAW,
             NOTIFYICONDATAW_0,
         };
+        let Some(hwnd) = tray_window_handle() else { return false; };
         let mut data = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-            // GUID 指定图标身份；能找到 tray-icon 的隐藏窗口时把 hWnd 也填上，
-            // 找不到时保留空句柄（NIF_GUID 下 Shell 以 guidItem 为准）。
+            hWnd: hwnd,
             uFlags: NIF_INFO | NIF_GUID,
             ..Default::default()
         };
-        if let Some(hwnd) = tray_window_handle() {
-            data.hWnd = hwnd;
-        }
         data.guidItem = GUID::from_u128(*TRAY_GUID);
         data.dwInfoFlags = NIIF_INFO;
         data.Anonymous = NOTIFYICONDATAW_0 { uTimeout: 5_000 };
         copy_wide(&mut data.szInfoTitle, &crate::i18n::text(title));
         copy_wide(&mut data.szInfo, &crate::i18n::text(message));
-        
+        if unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool() {
+            return true;
+        }
+        // tray-icon 注册的图标默认使用 uID = 1，不带 NIF_GUID；回退到 uID = 1 投递原生气泡。
+        data.uFlags = NIF_INFO;
+        data.guidItem = GUID::zeroed();
+        data.uID = 1;
         unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool()
     }
     #[cfg(not(target_os = "windows"))]

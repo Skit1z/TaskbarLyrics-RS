@@ -62,32 +62,50 @@ impl AdaptiveForeground {
     }
 }
 
-pub(crate) fn sample((x, y, width, height): (i32, i32, i32, i32)) -> Option<f32> {
+pub(crate) fn sample_region(
+    (x, y, width, height): (i32, i32, i32, i32),
+    spectrum_active: bool,
+) -> Option<f32> {
     let pixels = crate::desktop_pixels::capture_bgra(x, y, width, height)?;
-    sample_margins(&pixels)
+    sample_margins(&pixels, spectrum_active)
 }
 
-fn sample_margins(pixels: &image::RgbaImage) -> Option<f32> {
+fn sample_margins(pixels: &image::RgbaImage, spectrum_active: bool) -> Option<f32> {
     let (width, height) = pixels.dimensions();
     if width < 8 || height < 7 {
         return None;
     }
-    // The cover is cropped by the caller. Read the upper and lower padding
-    // inside the lyrics region, away from the usual text baselines.
-    let rows = [
-        2,
-        (height / 8).max(2),
-        height - 3,
-        height - 1 - (height / 8).max(2),
-    ];
-    let mut dark = Vec::with_capacity(120);
-    let mut light = Vec::with_capacity(120);
-    for row in rows {
-        for col in (2..width - 2).step_by((width / 30).max(1) as usize) {
+    // 避开中间歌词文字基线区；当频谱激活时同时避开底部频谱条区，按多频带采样背景亮度。
+    let text_top = (height as f32 * 0.22).round() as u32;
+    let text_bottom = (height as f32 * 0.78).round() as u32;
+    let spectrum_top = if spectrum_active {
+        (height as f32 * 0.74).round() as u32
+    } else {
+        height
+    };
+    let row_step = (height / 20).max(1) as usize;
+    let col_step = ((width - 4) / 24).max(1) as usize;
+    let mut dark = Vec::with_capacity(160);
+    let mut light = Vec::with_capacity(160);
+    for row in (2..height - 2).step_by(row_step) {
+        if (row >= text_top && row <= text_bottom) || row >= spectrum_top {
+            continue;
+        }
+        for col in (2..width - 2).step_by(col_step) {
             let [b, g, r, _] = pixels.get_pixel(col, row).0;
             let background = [r, g, b];
             dark.push(contrast([17, 24, 39], background));
             light.push(contrast([255, 255, 255], background));
+        }
+    }
+    if dark.is_empty() {
+        for row in [2, height - 3] {
+            for col in (2..width - 2).step_by(col_step) {
+                let [b, g, r, _] = pixels.get_pixel(col, row).0;
+                let background = [r, g, b];
+                dark.push(contrast([17, 24, 39], background));
+                light.push(contrast([255, 255, 255], background));
+            }
         }
     }
     if dark.len() < 8 {
@@ -137,8 +155,8 @@ mod tests {
             })
         });
         let black = image::RgbaImage::from_pixel(80, 30, image::Rgba([0, 0, 0, 255]));
-        assert!(sample_margins(&white).unwrap() > 0.25);
-        assert!(sample_margins(&black).unwrap() < -0.25);
+        assert!(sample_margins(&white, false).unwrap() > 0.25);
+        assert!(sample_margins(&black, false).unwrap() < -0.25);
     }
 
     #[test]

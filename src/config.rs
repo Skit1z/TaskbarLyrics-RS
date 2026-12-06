@@ -206,6 +206,8 @@ impl Config {
 pub struct Config {
     #[serde(default)]
     pub ui_language: String,
+    #[serde(default)]
+    pub ignored_update_version: String,
     #[serde(default = "default_true")]
     pub enable_local_lyrics: bool,
     #[serde(default)]
@@ -565,6 +567,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             ui_language: String::new(),
+            ignored_update_version: String::new(),
             enable_local_lyrics: true,
             player_settings: BTreeMap::new(),
             player_icons: BTreeMap::new(),

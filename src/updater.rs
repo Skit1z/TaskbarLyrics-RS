@@ -88,6 +88,39 @@ pub fn latest_ui_state() -> UpdateUiState {
     UPDATE_UI_STATE.lock().unwrap().clone()
 }
 
+fn normalize_version_tag(v: &str) -> String {
+    v.trim().trim_start_matches(['v', 'V']).to_string()
+}
+
+pub fn is_version_ignored(version: &str) -> bool {
+    let target = normalize_version_tag(version);
+    if target.is_empty() {
+        return false;
+    }
+    crate::config::peek(|c| {
+        let ignored = normalize_version_tag(&c.ignored_update_version);
+        !ignored.is_empty() && ignored.eq_ignore_ascii_case(&target)
+    })
+}
+
+pub fn ignore_version(version: &str) {
+    let normalized = normalize_version_tag(version);
+    crate::config::with(false, |c| c.ignored_update_version = normalized);
+    UPDATE_UI_VERSION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn clear_ignored_version() {
+    crate::config::with(false, |c| c.ignored_update_version.clear());
+    UPDATE_UI_VERSION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn pending_update_banner() -> Option<UpdateInfo> {
+    match latest_ui_state() {
+        UpdateUiState::Available(info) if !is_version_ignored(&info.version) => Some(info),
+        _ => None,
+    }
+}
+
 /// 在后台线程发起一次 GitHub Releases 检查；若正在检查或下载安装中则忽略重复请求。
 pub fn trigger_check_async() {
     {
@@ -319,8 +352,9 @@ pub fn start_auto_check_scheduler(initial_delay_secs: u64, interval_secs: u64) {
                 match check_latest() {
                     Ok(Some(info)) if info.has_update => {
                         let tag = info.tag.clone();
+                        let ignored = is_version_ignored(&info.version);
                         let published = publish_check_result(expected_version, UpdateUiState::Available(info));
-                        if published && last_notified_tag != tag {
+                        if published && !ignored && last_notified_tag != tag {
                             last_notified_tag = tag.clone();
                             crate::tray::notify_info(
                                 "发现新版本",

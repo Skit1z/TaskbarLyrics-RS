@@ -375,9 +375,9 @@ impl Render for ControlPanel {
                 .child(artist),
         );
         // 来源行：优先播放器图标，无匹配时回退红色音符
-        let source_icon = crate::icons::player_icon_asset(&source_name);
-        let source_badge = if source_icon.ends_with(".png") {
-            gpui::img(source_icon)
+        let source_icon = crate::icons::player_icon_source(&source_name);
+        let source_badge = if source_icon.as_ref() != "player-other.svg" {
+            gpui::img(source_icon.clone())
                 .w(px(12.0))
                 .h(px(12.0))
                 .rounded(px(3.0))
@@ -460,7 +460,7 @@ impl Render for ControlPanel {
                             gpui::img(img.clone()).w(px(64.0)).h(px(64.0)).into_any_element()
                         }
                         None => {
-                            if source_icon.ends_with(".png") {
+                            if source_icon.as_ref() != "player-other.svg" {
                                 gpui::img(source_icon)
                                     .w(px(64.0))
                                     .h(px(64.0))

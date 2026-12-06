@@ -159,6 +159,10 @@ pub fn friendly_player_name(app_id: &str) -> String {
         return "Windows 媒体播放器".to_string();
     }
 
+    if let Some(resolved) = crate::icons::native_player_display_name(id) {
+        return resolved.chars().take(80).collect();
+    }
+
     let raw = if let Some((pkg, tail)) = id.rsplit_once('!') {
         let tail_lower = tail.trim().to_ascii_lowercase();
         if tail_lower.is_empty() || tail_lower == "app" || tail_lower == "application" || tail_lower == "player" {

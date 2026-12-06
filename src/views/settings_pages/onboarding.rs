@@ -600,6 +600,10 @@ pub(crate) fn about_page(narrow: bool, window: &mut gpui::Window, cx: &mut Conte
         }));
     if can_install {
         let ready = matches!(update_state, crate::updater::UpdateUiState::Ready { .. });
+        let available_ver = match &update_state {
+            crate::updater::UpdateUiState::Available(info) => Some(info.version.clone()),
+            _ => None,
+        };
         update_row = update_row
             .child(primary_button(
                 if ready { "重启并更新" } else if is_retry { "重试下载" } else { "下载更新" },
@@ -609,6 +613,21 @@ pub(crate) fn about_page(narrow: bool, window: &mut gpui::Window, cx: &mut Conte
                     cx.notify();
                 },
             ));
+        if let Some(ver) = available_ver {
+            let ignored = crate::updater::is_version_ignored(&ver);
+            update_row = update_row.child(ghost_button(
+                if ignored { "恢复此版本提醒" } else { "忽略此版本" },
+                cx,
+                move |_, cx| {
+                    if ignored {
+                        crate::updater::clear_ignored_version();
+                    } else {
+                        crate::updater::ignore_version(&ver);
+                    }
+                    cx.notify();
+                },
+            ));
+        }
     } else if is_busy {
         let busy_label = match &update_state {
             crate::updater::UpdateUiState::Checking => "检查中…",

@@ -76,8 +76,248 @@ pub fn player_icon_asset(key: &str) -> &'static str {
     }
 }
 
+/// 播放器 key/AUMID → GPUI 资源路径：优先内嵌资源，未知播放器尝试从 AppsFolder 或进程 exe 提取原生图标。
+pub fn player_icon_source(key: &str) -> SharedString {
+    let builtin = player_icon_asset(key);
+    if builtin != "player-other.svg" {
+        return SharedString::from(builtin);
+    }
+    if !key.trim().is_empty() && native_player_icon_png(key).is_some() {
+        return SharedString::from(format!("native-player-icon/{}", key.trim()));
+    }
+    SharedString::from("player-other.svg")
+}
+
+#[derive(Clone)]
+struct ResolvedShellApp {
+    display_name: Option<String>,
+    icon_png: Option<Vec<u8>>,
+}
+
+static SHELL_APP_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<String, Option<ResolvedShellApp>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+pub fn native_player_display_name(app_id: &str) -> Option<String> {
+    resolve_shell_app(app_id).and_then(|app| app.display_name)
+}
+
+pub fn native_player_icon_png(app_id: &str) -> Option<Vec<u8>> {
+    resolve_shell_app(app_id).and_then(|app| app.icon_png)
+}
+
+fn resolve_shell_app(app_id: &str) -> Option<ResolvedShellApp> {
+    let key = app_id.trim();
+    if key.is_empty() {
+        return None;
+    }
+    if let Ok(cache) = SHELL_APP_CACHE.lock() {
+        if let Some(cached) = cache.get(key) {
+            return cached.clone();
+        }
+    }
+    let resolved = query_shell_app_windows(key);
+    if let Ok(mut cache) = SHELL_APP_CACHE.lock() {
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        cache.insert(key.to_string(), resolved.clone());
+    }
+    resolved
+}
+
+fn query_shell_app_windows(app_id: &str) -> Option<ResolvedShellApp> {
+    use windows::core::{HSTRING, Interface, PWSTR};
+    use windows::Win32::Foundation::SIZE;
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::Shell::{
+        IShellItem, IShellItemImageFactory, SHCreateItemFromParsingName, SIGDN_NORMALDISPLAY,
+        SIIGBF_ICONONLY,
+    };
+
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let apps_folder_path = format!("shell:AppsFolder\\{app_id}");
+    let item: Option<IShellItem> = unsafe {
+        SHCreateItemFromParsingName(&HSTRING::from(&apps_folder_path), None).ok()
+    };
+    let is_apps_folder = item.is_some();
+    let item = item.or_else(|| {
+        let exe_path = resolve_process_exe_path(app_id)?;
+        unsafe { SHCreateItemFromParsingName(&HSTRING::from(&exe_path), None).ok() }
+    })?;
+
+    let display_name = if is_apps_folder {
+        unsafe { item.GetDisplayName(SIGDN_NORMALDISPLAY) }
+            .ok()
+            .map(|pw: PWSTR| {
+                let s = unsafe { pw.to_string() }.unwrap_or_default();
+                unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(pw.0.cast())) };
+                s.trim().to_string()
+            })
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+
+    let icon_png = item
+        .cast::<IShellItemImageFactory>()
+        .ok()
+        .and_then(|factory| {
+            unsafe { factory.GetImage(SIZE { cx: 64, cy: 64 }, SIIGBF_ICONONLY) }.ok()
+        })
+        .and_then(hbitmap_to_png);
+
+    Some(ResolvedShellApp {
+        display_name,
+        icon_png,
+    })
+}
+
+fn resolve_process_exe_path(app_id: &str) -> Option<String> {
+    use std::path::Path;
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    let candidate = Path::new(app_id);
+    if candidate.is_absolute() && candidate.is_file() {
+        return Some(app_id.to_string());
+    }
+    let stem = candidate
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(app_id)
+        .trim();
+    if stem.is_empty() {
+        return None;
+    }
+    let target_exe = format!("{}.exe", stem.to_ascii_lowercase());
+
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.ok()?;
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut found = None;
+    let mut has_entry = unsafe { Process32FirstW(snap, &mut entry) }.is_ok();
+    while has_entry {
+        let len = entry
+            .szExeFile
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(entry.szExeFile.len());
+        let exe_name = String::from_utf16_lossy(&entry.szExeFile[..len]).to_ascii_lowercase();
+        if exe_name == target_exe {
+            if let Ok(proc_handle) =
+                unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, entry.th32ProcessID) }
+            {
+                let mut buf = [0u16; 1024];
+                let mut size = buf.len() as u32;
+                let ok = unsafe {
+                    QueryFullProcessImageNameW(
+                        proc_handle,
+                        PROCESS_NAME_WIN32,
+                        PWSTR(buf.as_mut_ptr()),
+                        &mut size,
+                    )
+                }
+                .is_ok();
+                let _ = unsafe { CloseHandle(proc_handle) };
+                if ok && size > 0 {
+                    found = Some(String::from_utf16_lossy(&buf[..size as usize]));
+                    break;
+                }
+            }
+        }
+        has_entry = unsafe { Process32NextW(snap, &mut entry) }.is_ok();
+    }
+    let _ = unsafe { CloseHandle(snap) };
+    found
+}
+
+fn hbitmap_to_png(hbmp: windows::Win32::Graphics::Gdi::HBITMAP) -> Option<Vec<u8>> {
+    use image::ImageEncoder;
+    use windows::Win32::Graphics::Gdi::{
+        CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
+        BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+    };
+
+    let mut bmp = BITMAP::default();
+    let got = unsafe {
+        GetObjectW(
+            hbmp.into(),
+            size_of::<BITMAP>() as i32,
+            Some((&mut bmp as *mut BITMAP).cast()),
+        )
+    };
+    let w = bmp.bmWidth.clamp(1, 256) as u32;
+    let h = bmp.bmHeight.abs().clamp(1, 256) as u32;
+    if got == 0 || bmp.bmWidth <= 0 || bmp.bmHeight == 0 {
+        let _ = unsafe { DeleteObject(hbmp.into()) };
+        return None;
+    }
+
+    let mut bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w as i32,
+            biHeight: -(h as i32), // top-down
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bgra = vec![0u8; (w * h * 4) as usize];
+    let hdc = unsafe { CreateCompatibleDC(None) };
+    let lines = if !hdc.is_invalid() {
+        unsafe {
+            GetDIBits(
+                hdc,
+                hbmp,
+                0,
+                h,
+                Some(bgra.as_mut_ptr().cast()),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            )
+        }
+    } else {
+        0
+    };
+    if !hdc.is_invalid() {
+        let _ = unsafe { DeleteDC(hdc) };
+    }
+    let _ = unsafe { DeleteObject(hbmp.into()) };
+    if lines == 0 {
+        return None;
+    }
+    for px in bgra.as_chunks_mut::<4>().0 {
+        px.swap(0, 2); // BGRA -> RGBA
+    }
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png)
+        .write_image(&bgra, w, h, image::ExtendedColorType::Rgba8)
+        .ok()?;
+    Some(png)
+}
+
 impl AssetSource for PanelAssets {
     fn load(&self, path: &str) -> anyhow::Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        if let Some(app_id) = path.strip_prefix("native-player-icon/") {
+            if let Some(png) = native_player_icon_png(app_id) {
+                return Ok(Some(std::borrow::Cow::Owned(png)));
+            }
+            return Ok(Some(std::borrow::Cow::Borrowed(PLAYER_OTHER)));
+        }
         match path {
             "lock.svg" => return Ok(Some(std::borrow::Cow::Borrowed(include_bytes!("../assets/lock.svg")))),
             "unlock.svg" => return Ok(Some(std::borrow::Cow::Borrowed(include_bytes!("../assets/unlock.svg")))),

@@ -999,7 +999,7 @@ impl Render for SettingsWindow {
 
         // ===== 顶部标题区（固定，不随内容滚动） =====
         let page_title = PAGES.get(title_page).copied().unwrap_or("设置");
-        let topbar = gpui::div()
+        let mut topbar = gpui::div()
             .id("settings-page-heading")
             .track_focus(&self.page_heading)
             .flex()
@@ -1033,6 +1033,16 @@ impl Render for SettingsWindow {
                             .child(crate::i18n::text(subtitle_for(title_page))),
                     ),
             );
+        if page != 9 {
+            if let Some(info) = crate::updater::pending_update_banner() {
+                topbar = topbar.child(
+                    Button::new("topbar-update-banner")
+                        .outline()
+                        .label(format!("发现新版本 {}", info.tag))
+                        .on_click(cx.listener(|this, _, window, cx| this.navigate(9, window, cx))),
+                );
+            }
+        }
 
         // ===== 内容区（p-6，可滚动） =====
         let mut content = gpui::div()
