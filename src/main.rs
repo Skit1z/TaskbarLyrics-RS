@@ -6,42 +6,80 @@
 //! gpui-kit 0.11（gpui-pre 快照）为唯一 gpui 来源；窗口 PopUp 无边框置顶，
 //! 启动后由 overlay.rs 用 Win32 物理像素贴到任务栏左侧并设为点击穿透。
 
+#[path = "views/adaptive_foreground.rs"]
 mod adaptive_foreground;
 mod config;
 mod i18n;
 mod performance;
+#[path = "views/demo.rs"]
 mod demo;
+#[path = "desktop/desktop_pixels.rs"]
 mod desktop_pixels;
 mod sticky;
 mod config_migration;
+#[path = "views/fonts.rs"]
 mod fonts;
+#[path = "desktop/floating_displays.rs"]
 mod floating_displays;
+#[path = "desktop/floating_lock.rs"]
 mod floating_lock;
+#[path = "desktop/hotkeys.rs"]
 mod hotkeys;
 mod icons;
+#[path = "media/lyrics.rs"]
 mod lyrics;
+#[path = "media/lyric_cache.rs"]
 mod lyric_cache;
+#[path = "media/lyric_resolution.rs"]
 mod lyric_resolution;
+#[path = "views/lyric_view.rs"]
 mod lyric_view;
+#[path = "media/local_lyrics.rs"]
 mod local_lyrics;
 mod logging;
+#[path = "desktop/material.rs"]
 mod material;
+#[path = "desktop/monitor.rs"]
 mod monitor;
+#[path = "views/motion.rs"]
 mod motion;
+#[path = "media/netease.rs"]
 mod netease;
+#[path = "media/online_sources.rs"]
 mod online_sources;
+#[path = "desktop/overlay/mod.rs"]
 mod overlay;
+#[path = "desktop/panel_probe.rs"]
 mod panel_probe;
+#[path = "views/panel_trace.rs"]
 mod panel_trace;
+#[path = "views/settings.rs"]
 mod settings;
+#[path = "views/settings_pages/mod.rs"]
 mod settings_pages;
+#[path = "desktop/single_instance.rs"]
 mod single_instance;
+#[path = "media/smtc.rs"]
 mod smtc;
+#[path = "media/spectrum.rs"]
 mod spectrum;
+#[path = "desktop/startup.rs"]
 mod startup;
+#[path = "desktop/tray.rs"]
 mod tray;
+#[path = "views/ui/mod.rs"]
 mod ui;
 mod updater;
+#[path = "media/playback_state.rs"]
+mod playback_state;
+#[path = "desktop/hotkey_bindings.rs"]
+mod hotkey_bindings;
+#[path = "media/player_identity.rs"]
+mod player_identity;
+#[path = "media/lyric_source.rs"]
+mod lyric_source;
+#[path = "media/text_encoding.rs"]
+mod text_encoding;
 
 use gpui_kit::{
     px, point, size, App, AppContext, Bounds, TitlebarOptions, WindowBackgroundAppearance,
@@ -128,10 +166,11 @@ fn main() {
         config::load();
         updater::restore_prepared_update();
         cx.on_app_quit(|_| async {if let Err(error) = config::flush() {crate::log_error!("save on quit: {error}");}}).detach();
-        if let Err(error) = fonts::register(cx) { crate::log_error!("font registration: {error}"); }
+        let use_bold_face = config::peek(|c| matches!(c.font_weight.as_str(), "Bold" | "SemiBold"));
+        if let Err(error) = fonts::register(cx, use_bold_face) { crate::log_error!("font registration: {error}"); }
         // Standalone, isolated UI preview for visual regression checks.
         if std::env::args().any(|a| a == "--preview-settings") {
-            settings::toggle_window(cx);
+            crate::settings_pages::toggle_window(cx);
             return;
         }
         if std::env::args().any(|a| a == "--preview-floating") {
@@ -235,7 +274,7 @@ fn main() {
 
         // 自动化测试入口（手册 14.3）
         if std::env::args().any(|a| a == "--settings") {
-            settings::toggle_window(cx);
+            crate::settings_pages::toggle_window(cx);
         }
 
     });

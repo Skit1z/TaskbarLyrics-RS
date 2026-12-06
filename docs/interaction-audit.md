@@ -25,7 +25,7 @@ P1：应优先修复，会造成设置丢失、操作不生效或功能不可用
 
 ### 2. P1：立即退出会丢设置，配置损坏也无恢复路径
 
-位置：`src/config.rs:1216`、`src/config.rs:1229`、`src/config.rs:1145`；`src/ui.rs:760`。
+位置：`src/config.rs:1216`、`src/config.rs:1229`、`src/config.rs:1145`；`src/views/ui/mod.rs:760`。
 
 配置延迟 150ms 写入，但托盘退出直接 `process::exit(0)`，没有等待或 flush。修改后立即退出可能丢失最后一次操作。配置文件又使用直接覆盖写入，写入中断可能留下无效 JSON；下次读取静默使用默认值，之后保存会覆盖原配置，且没有备份或错误提示。
 
@@ -33,7 +33,7 @@ P1：应优先修复，会造成设置丢失、操作不生效或功能不可用
 
 ### 3. P1：多项设置仅改变界面，没有控制实际功能
 
-位置：`src/settings_pages/general.rs:290`；`src/settings_pages/sources.rs:34`、`:37`、`:38`、`:71`、`:584`、`:784`；`src/netease.rs:1330` 附近。
+位置：`src/views/settings_pages/general.rs:290`；`src/views/settings_pages/sources.rs:34`、`:37`、`:38`、`:71`、`:584`、`:784`；`src/media/netease.rs:1330` 附近。
 
 “语言”只轮换静态索引，界面没有翻译和持久化；“本地优先”只改 LOCAL_FIRST；“在线歌词源信任顺序”只改 TRUST；“播放器歌词同步偏移”只改 OFFSETS。这些状态没有接入实际歌词解析或播放时间轴，重启后也会重置。用户会被误导为调节已经生效。
 
@@ -41,7 +41,7 @@ P1：应优先修复，会造成设置丢失、操作不生效或功能不可用
 
 ### 4. P1：关闭快捷键会在重启或重新注册后失效
 
-位置：`src/settings_pages/general.rs:330`、`:341`、`:371`；`src/hotkeys.rs:304`、`:369`；`src/main.rs` 的 `hotkeys::install()`。
+位置：`src/views/settings_pages/general.rs:330`、`:341`、`:371`；`src/desktop/hotkeys.rs:304`、`:369`；`src/main.rs` 的 `hotkeys::install()`。
 
 页面将总开关和单项开关写入保留键，并在页面内执行注销；但底层 install 不读取这些开关，启动时又无条件注册全部动作。关闭后重启可能重新生效；恢复或修改其他绑定触发 install 时，也可能把已经关闭的单项重新注册。
 
@@ -49,7 +49,7 @@ P1：应优先修复，会造成设置丢失、操作不生效或功能不可用
 
 ### 5. P1：清空一条快捷键可能导致全部快捷键启动失败
 
-位置：`src/settings_pages/general.rs:468` 附近；`src/hotkeys.rs:307`、`:329`。
+位置：`src/views/settings_pages/general.rs:468` 附近；`src/desktop/hotkeys.rs:307`、`:329`。
 
 “清空”把该条绑定保存为空字符串；install 把空字符串当作无效绑定，并在注册所有动作之前直接返回错误。因此清空一条、重启后，其他有效快捷键也可能全部没有注册。
 
@@ -57,7 +57,7 @@ P1：应优先修复，会造成设置丢失、操作不生效或功能不可用
 
 ### 6. P1：单曲偏移在设置页修改后不会立即用于当前歌曲
 
-位置：`src/settings_pages/general.rs:714`、`:746`；`src/config.rs:1088`；`src/ui.rs:886`、`:1021`、`:1532`。
+位置：`src/views/settings_pages/general.rs:714`、`:746`；`src/config.rs:1088`；`src/views/ui/mod.rs:886`、`:1021`、`:1532`。
 
 页面写入偏移并推进配置代次，但播放端只在切歌时读取 `track_offset_for`。配置代次变化只重绘，没有刷新 `self.track_offset_ms`。当前歌的加减、归零、删除记录可能要切歌再切回来才反映到实际歌词。
 
@@ -65,7 +65,7 @@ P1：应优先修复，会造成设置丢失、操作不生效或功能不可用
 
 ### 7. P1：偏移页面可能给错误播放器保存记录，最终效果也算错
 
-位置：`src/settings_pages/general.rs:644`、`:654`；`src/ui.rs:1021`。
+位置：`src/views/settings_pages/general.rs:644`、`:654`；`src/views/ui/mod.rs:1021`。
 
 页面取 `APP_IDS.first()` 作为当前歌曲来源，但该列表是所有会话的枚举结果，不是正在被选中的播放器；多播放器运行时可能写入错误的曲目键。页面显示“全局 + 单曲”，实际播放逻辑却是“有单曲则覆盖全局”，数字与实际效果不一致。
 
@@ -73,7 +73,7 @@ P1：应优先修复，会造成设置丢失、操作不生效或功能不可用
 
 ### 8. P1：托盘的“当前歌曲偏移”实际还修改全局，重置不清单曲记录
 
-位置：`src/ui.rs:773` 附近、`:789`、`:792`；`src/tray.rs` 偏移菜单。
+位置：`src/views/ui/mod.rs:773` 附近、`:789`、`:792`；`src/desktop/tray.rs` 偏移菜单。
 
 托盘标为调整当前歌曲，但每次先改全局 offset_ms，再写当前歌曲记录，可能影响下一首没有独立记录的歌。重置 delta 为 0，又被 `if delta != 0` 排除，不会清除或归零原单曲记录；切回来时旧偏移仍会恢复。正负方向的文案在播放器详情、单曲页面和托盘之间也不统一。
 
@@ -81,7 +81,7 @@ P1：应优先修复，会造成设置丢失、操作不生效或功能不可用
 
 ### 9. P1：添加播放器没有绑定所选会话，还可能挤掉默认播放器
 
-位置：`src/settings_pages/sources.rs:973`、`:1104`、`:1127`；`src/smtc.rs:238` 附近。
+位置：`src/views/settings_pages/sources.rs:973`、`:1104`、`:1127`；`src/media/smtc.rs:238` 附近。
 
 添加抽屉显示会话，却没有把某个会话身份选中并绑定。添加仅把显示名称去空格后追加到 source_order。默认 source_order 为空时，首次添加会把“默认列表”变成只含新名称的显式列表，原有已知播放器被排除。新增项又不在只枚举内置来源的管理网格里，难以再次管理。识别开关也没有被添加操作使用。
 
@@ -89,7 +89,7 @@ P1：应优先修复，会造成设置丢失、操作不生效或功能不可用
 
 ### 10. P2：关闭最后一个播放器会重新启用默认来源，默认浏览器状态也不一致
 
-位置：`src/settings_pages/sources.rs:138`、`:158`、`:168`；`src/smtc.rs:238` 附近。
+位置：`src/views/settings_pages/sources.rs:138`、`:158`、`:168`；`src/media/smtc.rs:238` 附近。
 
 空列表同时表示“从未设置”和“全部关闭”。移除最后一项后，页面和选择逻辑重新使用默认列表。页面默认把浏览器显示为关闭，但底层空列表仍会对浏览器会话排序并选用。
 
@@ -97,7 +97,7 @@ P1：应优先修复，会造成设置丢失、操作不生效或功能不可用
 
 ### 11. P2：播放器详情识别开关共用状态，显示与点击结果矛盾
 
-位置：`src/settings_pages/sources.rs:35`、`:862` 附近、`:915`。
+位置：`src/views/settings_pages/sources.rs:35`、`:862` 附近、`:915`。
 
 所有播放器详情共享 ADD_RECOGNITION；显示使用 `recognized || on`，点击却只取反 recognized。关闭一个播放器后切到另一个，开关可能仍显示开启，或第一次点击看起来没有变化；该状态还与添加抽屉共享。
 
@@ -105,7 +105,7 @@ P1：应优先修复，会造成设置丢失、操作不生效或功能不可用
 
 ### 12. P2：本地目录“浏览”实际只是打开资源管理器
 
-位置：`src/settings_pages/sources.rs:607`。
+位置：`src/views/settings_pages/sources.rs:607`。
 
 目录字段旁的“浏览”通常承诺选择目录，实际代码创建/取得当前目录后用 explorer 打开，没有选择结果回写。用户选完其他目录也不会更新配置。
 
@@ -113,7 +113,7 @@ P1：应优先修复，会造成设置丢失、操作不生效或功能不可用
 
 ### 13. P2：有可点击入口没有操作结果，也没有说明
 
-位置：`src/settings_pages/sources.rs:1083`；`src/settings_pages/general.rs:215` 附近；`src/settings.rs:2494` 附近。
+位置：`src/views/settings_pages/sources.rs:1083`；`src/views/settings_pages/general.rs:215` 附近；`src/views/settings.rs:2494` 附近。
 
 “上传图标”只写日志；自启写入失败只写日志；清除缓存按钮缺少完成/失败反馈。高级页面声称清除“歌词与封面缓存”，而调用的 clear_cache 只处理歌词内存与磁盘缓存。
 
@@ -121,7 +121,7 @@ P1：应优先修复，会造成设置丢失、操作不生效或功能不可用
 
 ### 14. P2：托盘通知被消费后仅写日志，用户收不到更新提醒
 
-位置：`src/updater.rs:273`；`src/tray.rs` 的 notify_info / show_balloon；`src/ui.rs:839`。
+位置：`src/updater.rs:273`；`src/desktop/tray.rs` 的 notify_info / show_balloon；`src/views/ui/mod.rs:839`。
 
 自动检查发现更新调用 notify_info，UI 取走后只写日志，没有展示气泡或应用通知。show_balloon 还以固定 GUID 定位，而创建托盘时明确没有绑定这个 GUID，不能直接认为已有气泡函数就能显示。
 
@@ -129,7 +129,7 @@ P1：应优先修复，会造成设置丢失、操作不生效或功能不可用
 
 ### 15. P2：无媒体会话的 5 秒宽限期没有生效
 
-位置：`src/ui.rs:1045` 附近。
+位置：`src/views/ui/mod.rs:1045` 附近。
 
 首次收到 None 时只设置 gap_since，却没有返回，随后立刻清空 track、歌词、封面并关闭面板。下一轮 `snapshot.is_none() && self.track.is_none()` 又提前返回，因此后面的 5 秒保留分支无法完成预期用途。
 
@@ -145,7 +145,7 @@ P1：应优先修复，会造成设置丢失、操作不生效或功能不可用
 
 ### 17. P2：重要设置和安装按钮缺少键盘操作路径
 
-位置：`src/settings_pages/general.rs:131`、`:170`；`src/settings.rs:523` 附近；`installer/taskbar-lyrics-rs.nsi` 安装/启动按钮。
+位置：`src/views/settings_pages/general.rs:131`、`:170`；`src/views/settings.rs:523` 附近；`installer/taskbar-lyrics-rs.nsi` 安装/启动按钮。
 
 许多开关、按钮和导航只是 div + on_mouse_down，没有可聚焦状态和键盘命令；按下鼠标即执行，无法通过拖出按钮取消。自制下拉有的点击直接轮换选项，而非展开选择。安装器主按钮用 Static Label，缺少标准按钮的 Tab/Enter/Space 行为。内置 Input/Slider 自身的键盘能力不代表整页操作可达。
 
@@ -153,7 +153,7 @@ P1：应优先修复，会造成设置丢失、操作不生效或功能不可用
 
 ### 18. P2：全局恢复默认和清除全部偏移没有撤销或确认
 
-位置：`src/settings.rs:565`；`src/settings_pages/general.rs:1119`。
+位置：`src/views/settings.rs:565`；`src/views/settings_pages/general.rs:1119`。
 
 侧栏“恢复默认”会重置多类设置，但没有说明作用范围、确认或撤销；“清除全部偏移”在鼠标按下时立即删除全部记录，同样没有恢复入口。重置也没有同步那些仅存在于静态变量的页面状态，容易造成恢复后仍显示旧选项。
 

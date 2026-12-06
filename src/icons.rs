@@ -99,13 +99,12 @@ impl AssetSource for PanelAssets {
 }
 
 /// Set both caption and Alt-Tab/taskbar icons from the executable's embedded resource.
-pub fn apply_native_icon(title: &str) {
+pub fn apply_native_icon(hwnd: windows::Win32::Foundation::HWND) {
     use std::sync::{Mutex, OnceLock};
     use windows::core::PCWSTR;
     use windows::Win32::{Foundation::*, System::LibraryLoader::GetModuleHandleW, UI::WindowsAndMessaging::*};
     static ICONS: OnceLock<(isize, isize)> = OnceLock::new();
     static ASSIGNED: Mutex<Vec<isize>> = Mutex::new(Vec::new());
-    let Some(hwnd) = crate::overlay::own_window(title) else { return; };
     let mut assigned = ASSIGNED.lock().unwrap();
     if assigned.contains(&(hwnd.0 as isize)) { return; }
     let (small, big) = *ICONS.get_or_init(|| unsafe {

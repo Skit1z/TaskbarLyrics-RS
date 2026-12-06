@@ -34,7 +34,7 @@
 
 GPUI 后端的 VSync 线程会通过 `RedrawWindow(RDW_INVALIDATE)` 驱动生成的 `WM_PAINT`；本次没有进一步证明该链路断档的每一个底层原因。修正针对已观察到的缺帧现象，并用故障注入验证替代唤醒路径。
 
-代码位置：`src/ui.rs`、`src/overlay.rs`、`src/panel_trace.rs`、`src/panel_probe.rs`。
+代码位置：`src/views/ui/mod.rs`、`src/desktop/overlay/mod.rs`、`src/views/panel_trace.rs`、`src/desktop/panel_probe.rs`。
 
 ### 2026-12-02：歌词也需要独立的帧唤醒与未服务重试
 
@@ -54,7 +54,7 @@ GPUI 后端的 VSync 线程会通过 `RedrawWindow(RDW_INVALIDATE)` 驱动生成
 
 输入修正有独立价值，但真实日志证明：只修激活和双击，仍不足以解决第 1 节的偶发缺帧。
 
-代码位置：`src/overlay.rs::nonactivating_proc`、`src/tray.rs`。
+代码位置：`src/desktop/overlay/mod.rs::nonactivating_proc`、`src/desktop/tray.rs`。
 
 ## 3. 隐藏创建不一定完成初始窗口布局，预热也不能只创建对象
 
@@ -68,7 +68,7 @@ GPUI 后端的 VSync 线程会通过 `RedrawWindow(RDW_INVALIDATE)` 驱动生成
 
 关闭时要区分“目标关闭”“淡出中”“原生窗口已隐藏”。快速再点时从当前透明度反向，不应重置到 0 或 1；旧动画的延后处理也不能把新打开的窗口再次隐藏。
 
-代码位置：`src/main.rs`、`src/ui.rs::prepare_panel`、`ControlPanel::set_open`、`hide_immediately`。
+代码位置：`src/main.rs`、`src/views/ui/mod.rs::prepare_panel`、`ControlPanel::set_open`、`hide_immediately`。
 
 ## 4. 真正嵌入任务栏、置顶覆盖和窗口几何是不同问题
 
@@ -85,7 +85,7 @@ GPUI 后端的 VSync 线程会通过 `RedrawWindow(RDW_INVALIDATE)` 驱动生成
 
 当前这部分主要覆盖主屏横向任务栏；多屏、边缘任务栏及所有 DPI 组合仍需验收。
 
-代码位置：`src/overlay.rs`、`src/ui.rs::Placement`、`position_overlay`、`sync_visibility`。
+代码位置：`src/desktop/overlay/mod.rs`、`src/views/ui/mod.rs::Placement`、`position_overlay`、`sync_visibility`。
 
 ## 5. 把耗时任务放进 async，不等于离开 UI 线程
 
@@ -102,7 +102,7 @@ GPUI 后端的 VSync 线程会通过 `RedrawWindow(RDW_INVALIDATE)` 驱动生成
 
 50ms 是调度周期，不是端到端延迟保证；CPU 解码离开前台也不代表 GPU 首次上传成本消失。封面仍可能等待歌词处理链，这个解耦尚未完整完成。
 
-代码位置：`src/ui.rs::start`、`read_cover_bytes`、`decode_cover`、`src/smtc.rs`。
+代码位置：`src/views/ui/mod.rs::start`、`read_cover_bytes`、`decode_cover`、`src/media/smtc.rs`。
 
 ## 6. 亚克力材质不能靠一个透明背景色替代
 
@@ -116,7 +116,7 @@ GPUI 后端的 VSync 线程会通过 `RedrawWindow(RDW_INVALIDATE)` 驱动生成
 
 动画透明度在准备和原生调用之后重新采样，避免耗时操作后仍把旧的、接近零的透明度画出来。但这些准备优化也不能替代第 1 节的持续帧投递。
 
-代码位置：`src/material.rs`、`ControlPanel::prepare_material`、`src/overlay.rs::disable_accent`。
+代码位置：`src/desktop/material.rs`、`ControlPanel::prepare_material`、`src/desktop/overlay/mod.rs::disable_accent`。
 
 ## 7. 同字体仍可能模糊：叠画、基线和字号缓存都要检查
 
@@ -134,7 +134,7 @@ GPUI 后端的 VSync 线程会通过 `RedrawWindow(RDW_INVALIDATE)` 驱动生成
 
 GPUI 透明窗口使用的抗锯齿路径与原版 WebView 不完全相同。不要强行开启依赖不透明背景的 ClearType，也不要据字体文件相同就宣称像素一致。随 EXE 内嵌约 32MiB 字体会增加体积，不能由“去掉 WebView”直接推断运行内存已达标。
 
-代码位置：`src/fonts.rs`、`assets/fonts/`、`src/lyric_view.rs::Row::paint`、`src/ui.rs::palette`。
+代码位置：`src/views/fonts.rs`、`assets/fonts/`、`src/views/lyric_view.rs::Row::paint`、`src/views/ui/mod.rs::palette`。
 
 ## 8. 逐词数据的一个词，可能包含多个汉字
 
@@ -146,7 +146,7 @@ GPUI 透明窗口使用的抗锯齿路径与原版 WebView 不完全相同。不
 
 媒体报告进度和界面动画帧率也要分离，使用时间外推，不能要求播放器每帧推送新时间。
 
-代码位置：`src/lyric_view.rs::scan_head`、`scroll_offset`、`Presentation`、`src/smtc.rs`。
+代码位置：`src/views/lyric_view.rs::scan_head`、`scroll_offset`、`Presentation`、`src/media/smtc.rs`。
 
 ## 9. 以后如何验证、复现和描述结果
 

@@ -8,84 +8,84 @@
 
 ## 后台任务与调度
 
-- [x] **01 / P1** SMTC 监视器的刷新任务随窗口销毁，停止关闭后的会话轮询。位置：`src/monitor.rs`。
-- [x] **02 / P1** 频谱调试窗口的刷新任务随窗口销毁，停止关闭后的计时唤醒。位置：`src/spectrum.rs`。
-- [x] **03 / P1** 旧封面回收不依赖可见渲染，防止窗口隐藏后持续切歌积累待释放图片。位置：`src/ui.rs`。
-- [ ] **04 / P1** 拆分媒体轮询、媒体命令、歌词及封面任务；按歌曲代数取消或丢弃过期结果。位置：`src/ui.rs`。
-- [x] **05 / P1** 匹配候选按需搜索，与正式取词复用结果；缓存命中时不额外搜索，不等待候选才发布歌词。位置：`src/ui.rs`、`src/netease.rs`。
-- [x] **06 / P2** 去掉无状态变化的鼠标移动重绘，保留拖动和悬停状态所需刷新。位置：`src/ui.rs`。
-- [x] **07 / P2** 将固定 50ms UI 心跳逐步改为事件唤醒与低频保底。位置：`src/ui.rs`。
-- [ ] **08 / P2** 共享任务栏、前台、全屏和显隐快照，减少 100ms 目标解析及重复原生探测。位置：`src/overlay.rs`、`src/ui.rs`。
-- [x] **09 / P2** 统一面板刷新与动画调度；隐藏时停计时，暂停且内容不变时停重绘。位置：`src/ui.rs`。
-- [ ] **10 / P2** 使用可调整期限的单一歌词帧调度器，减少异步任务创建，允许提前刷新。位置：`src/ui.rs`。
+- [x] **01 / P1** SMTC 监视器的刷新任务随窗口销毁，停止关闭后的会话轮询。位置：`src/desktop/monitor.rs`。
+- [x] **02 / P1** 频谱调试窗口的刷新任务随窗口销毁，停止关闭后的计时唤醒。位置：`src/media/spectrum.rs`。
+- [x] **03 / P1** 旧封面回收不依赖可见渲染，防止窗口隐藏后持续切歌积累待释放图片。位置：`src/views/ui/mod.rs`。
+- [ ] **04 / P1** 拆分媒体轮询、媒体命令、歌词及封面任务；按歌曲代数取消或丢弃过期结果。位置：`src/views/ui/mod.rs`。
+- [x] **05 / P1** 匹配候选按需搜索，与正式取词复用结果；缓存命中时不额外搜索，不等待候选才发布歌词。位置：`src/views/ui/mod.rs`、`src/media/netease.rs`。
+- [x] **06 / P2** 去掉无状态变化的鼠标移动重绘，保留拖动和悬停状态所需刷新。位置：`src/views/ui/mod.rs`。
+- [x] **07 / P2** 将固定 50ms UI 心跳逐步改为事件唤醒与低频保底。位置：`src/views/ui/mod.rs`。
+- [ ] **08 / P2** 共享任务栏、前台、全屏和显隐快照，减少 100ms 目标解析及重复原生探测。位置：`src/desktop/overlay/mod.rs`、`src/views/ui/mod.rs`。
+- [x] **09 / P2** 统一面板刷新与动画调度；隐藏时停计时，暂停且内容不变时停重绘。位置：`src/views/ui/mod.rs`。
+- [ ] **10 / P2** 使用可调整期限的单一歌词帧调度器，减少异步任务创建，允许提前刷新。位置：`src/views/ui/mod.rs`。
 
 ## 歌词渲染
 
-- [x] **11 / P1** 复用取词完成时的纯音乐判断，避免每帧遍历并拼接整份歌词。位置：`src/ui.rs`、`src/lyrics.rs`。
-- [x] **12 / P2** 二分定位当前行，一帧只定位一次并直接取得下一行。位置：`src/lyrics.rs`、`src/ui.rs`。
-- [ ] **13 / P2** 共享不可变行、词和副行，减少 Frame / Presentation 的逐帧深复制。位置：`src/ui.rs`、`src/lyric_view.rs`。
-- [ ] **14 / P2** 缓存词边界和字形位置，按时间定位扫描词，避免每帧从头累计。位置：`src/lyric_view.rs`。
-- [ ] **15 / P2** 跨帧保留行布局及必要样式，减少扫描条带的临时文本、样式和缓存分配；区分底层已有缓存。位置：`src/lyric_view.rs`。
-- [ ] **16 / P3** 评估以遮罩或着色器减少羽化扫描的整行重复绘制，保持现有抗锯齿。位置：`src/lyric_view.rs`。
-- [ ] **17 / P3** 评估字号动画的字形缓存压力，研究固定字形变换或减少字号档位，保持小字清晰度。位置：`src/lyric_view.rs`。
+- [x] **11 / P1** 复用取词完成时的纯音乐判断，避免每帧遍历并拼接整份歌词。位置：`src/views/ui/mod.rs`、`src/media/lyrics.rs`。
+- [x] **12 / P2** 二分定位当前行，一帧只定位一次并直接取得下一行。位置：`src/media/lyrics.rs`、`src/views/ui/mod.rs`。
+- [ ] **13 / P2** 共享不可变行、词和副行，减少 Frame / Presentation 的逐帧深复制。位置：`src/views/ui/mod.rs`、`src/views/lyric_view.rs`。
+- [ ] **14 / P2** 缓存词边界和字形位置，按时间定位扫描词，避免每帧从头累计。位置：`src/views/lyric_view.rs`。
+- [ ] **15 / P2** 跨帧保留行布局及必要样式，减少扫描条带的临时文本、样式和缓存分配；区分底层已有缓存。位置：`src/views/lyric_view.rs`。
+- [ ] **16 / P3** 评估以遮罩或着色器减少羽化扫描的整行重复绘制，保持现有抗锯齿。位置：`src/views/lyric_view.rs`。
+- [ ] **17 / P3** 评估字号动画的字形缓存压力，研究固定字形变换或减少字号档位，保持小字清晰度。位置：`src/views/lyric_view.rs`。
 
 ## 图片、显存与材质
 
-- [ ] **18 / P2** 根据封面实际尺寸和 DPI 选择解码目标，格式允许时在解码阶段降采样。位置：`src/ui.rs`。**部分完成：已按显示尺寸和 DPI 缩小上传纹理；解码器阶段的降采样仍待实现，因此不勾选整项。**
-- [x] **19 / P2** 按实际封面消费者延迟获取、解码和上传，无消费者时不做图片工作。位置：`src/ui.rs`。
-- [x] **20 / P2** GIF 根据窗口最小化、可见性和预览视口启停，保留原版 GIF。位置：`src/demo.rs`、`src/settings.rs`。
-- [ ] **21 / P2** 协调 GIF 解码和展示节奏，减少解码后未展示的帧。位置：`src/demo.rs`。
-- [ ] **22 / P3** 评估 GPUI 的纹理复用或有限缓冲能力，减少 GIF 每帧新图及上传抖动。位置：`src/demo.rs`。
-- [x] **23 / P2** 为隐藏面板和合成资源增加空闲回收，预热遵循实际触发配置。位置：`src/ui.rs`、`src/material.rs`。
-- [x] **24 / P2** 区分材质移动与尺寸变化，合并模糊滑杆更新，减少几何和效果工厂重建。位置：`src/material.rs`。
+- [ ] **18 / P2** 根据封面实际尺寸和 DPI 选择解码目标，格式允许时在解码阶段降采样。位置：`src/views/ui/mod.rs`。**部分完成：已按显示尺寸和 DPI 缩小上传纹理；解码器阶段的降采样仍待实现，因此不勾选整项。**
+- [x] **19 / P2** 按实际封面消费者延迟获取、解码和上传，无消费者时不做图片工作。位置：`src/views/ui/mod.rs`。
+- [x] **20 / P2** GIF 根据窗口最小化、可见性和预览视口启停，保留原版 GIF。位置：`src/views/demo.rs`、`src/views/settings.rs`。
+- [ ] **21 / P2** 协调 GIF 解码和展示节奏，减少解码后未展示的帧。位置：`src/views/demo.rs`。
+- [ ] **22 / P3** 评估 GPUI 的纹理复用或有限缓冲能力，减少 GIF 每帧新图及上传抖动。位置：`src/views/demo.rs`。
+- [x] **23 / P2** 为隐藏面板和合成资源增加空闲回收，预热遵循实际触发配置。位置：`src/views/ui/mod.rs`、`src/desktop/material.rs`。
+- [x] **24 / P2** 区分材质移动与尺寸变化，合并模糊滑杆更新，减少几何和效果工厂重建。位置：`src/desktop/material.rs`。
 
 ## 媒体与网络
 
-- [ ] **25 / P2** 缓存 SMTC 会话和稳定元数据，以变化事件更新，低频轮询兜底。位置：`src/smtc.rs`。
-- [ ] **26 / P2** 主程序、设置和监视器共享只读会话快照，只需 App ID 时不获取完整媒体属性，按变化刷新。位置：`src/smtc.rs`、`src/settings.rs`、`src/monitor.rs`。
-- [ ] **27 / P2** 评估歌词源分批启动，优先高成功率来源，保留当前高分早停。位置：`src/lyric_resolution.rs`。
-- [ ] **28 / P2** 分阶段展开搜索变体，并在正式取词与候选查询间合并相同请求。位置：`src/netease.rs`、`src/online_sources.rs`。
-- [ ] **29 / P2** 短期失败缓存、在途去重、按错误类型重试及跨歌曲取消。位置：`src/lyric_resolution.rs`、`src/ui.rs`。
-- [ ] **30 / P2** 限制在线响应体和解析预算，避免异常正文带来的内存峰值。位置：`src/online_sources.rs`、`src/netease.rs`。
-- [x] **31 / P3** 评估共用 Tokio runtime，减少独立线程和阻塞包装，保留足够并发。位置：`src/lyric_resolution.rs`、`src/netease.rs`。
+- [ ] **25 / P2** 缓存 SMTC 会话和稳定元数据，以变化事件更新，低频轮询兜底。位置：`src/media/smtc.rs`。
+- [ ] **26 / P2** 主程序、设置和监视器共享只读会话快照，只需 App ID 时不获取完整媒体属性，按变化刷新。位置：`src/media/smtc.rs`、`src/views/settings.rs`、`src/desktop/monitor.rs`。
+- [ ] **27 / P2** 评估歌词源分批启动，优先高成功率来源，保留当前高分早停。位置：`src/media/lyric_resolution.rs`。
+- [ ] **28 / P2** 分阶段展开搜索变体，并在正式取词与候选查询间合并相同请求。位置：`src/media/netease.rs`、`src/media/online_sources.rs`。
+- [ ] **29 / P2** 短期失败缓存、在途去重、按错误类型重试及跨歌曲取消。位置：`src/media/lyric_resolution.rs`、`src/views/ui/mod.rs`。
+- [ ] **30 / P2** 限制在线响应体和解析预算，避免异常正文带来的内存峰值。位置：`src/media/online_sources.rs`、`src/media/netease.rs`。
+- [x] **31 / P3** 评估共用 Tokio runtime，减少独立线程和阻塞包装，保留足够并发。位置：`src/media/lyric_resolution.rs`、`src/media/netease.rs`。
 
 ## 配置、磁盘与缓存
 
 - [x] **32 / P1** 配置修改只即时更新内存，后台单一写入者合并落盘；全局锁不覆盖序列化和磁盘 I/O，退出保存有保障。位置：`src/config.rs`。
-- [ ] **33 / P2** 跳过无变化配置写入，展开选项等临时界面状态不触发落盘。位置：`src/config.rs`、`src/settings_pages/appearance.rs`。
-- [ ] **34 / P2** 按领域拆分配置版本，避免无关设置引发布局失效或重新取词。位置：`src/config.rs`、`src/ui.rs`。
+- [ ] **33 / P2** 跳过无变化配置写入，展开选项等临时界面状态不触发落盘。位置：`src/config.rs`、`src/views/settings_pages/appearance.rs`。
+- [ ] **34 / P2** 按领域拆分配置版本，避免无关设置引发布局失效或重新取词。位置：`src/config.rs`、`src/views/ui/mod.rs`。
 - [ ] **35 / P2** 单曲偏移使用内存索引，合并偏移文件与配置镜像持久化。位置：`src/config.rs`。
-- [ ] **36 / P2** 缓存偏移页数据、归一化排序键和筛选结果，只在相关数据变化时重算。位置：`src/config.rs`、`src/settings_pages/general.rs`。
-- [ ] **37 / P2** 本地 LRC 建目录索引，先选文件再读取，并限制文本大小。位置：`src/netease.rs`。
-- [x] **38 / P2** 取词、内存缓存和 UI 贯穿使用 Arc，共享歌词；磁盘序列化借用歌词，减少整份深复制。位置：`src/netease.rs`、`src/ui.rs`。
-- [ ] **39 / P3** 内存歌词缓存改为有字节预算的 LRU，减少任意淘汰造成的重复工作。位置：`src/netease.rs`。
-- [x] **40 / P2** 实际取词缓存接入容量和过期策略，访问时间更新避免重写整份歌词。位置：`src/netease.rs`、`src/lyric_cache.rs`。
+- [ ] **36 / P2** 缓存偏移页数据、归一化排序键和筛选结果，只在相关数据变化时重算。位置：`src/config.rs`、`src/views/settings_pages/general.rs`。
+- [ ] **37 / P2** 本地 LRC 建目录索引，先选文件再读取，并限制文本大小。位置：`src/media/netease.rs`。
+- [x] **38 / P2** 取词、内存缓存和 UI 贯穿使用 Arc，共享歌词；磁盘序列化借用歌词，减少整份深复制。位置：`src/media/netease.rs`、`src/views/ui/mod.rs`。
+- [ ] **39 / P3** 内存歌词缓存改为有字节预算的 LRU，减少任意淘汰造成的重复工作。位置：`src/media/netease.rs`。
+- [x] **40 / P2** 实际取词缓存接入容量和过期策略，访问时间更新避免重写整份歌词。位置：`src/media/netease.rs`、`src/media/lyric_cache.rs`。
 
 ## 频谱计算
 
-- [ ] **41 / P2** 评估事件驱动采集，减少无音频包时的 10ms 轮询。位置：`src/spectrum.rs`。
-- [x] **42 / P2** 固定容量循环采样缓冲，避免 Vec 头部 drain 搬移。位置：`src/spectrum.rs`。
-- [x] **43 / P2** 按 FFT 长度、采样率和相关参数缓存频带边界、bin 映射、频率权重与增益。位置：`src/spectrum.rs`。
-- [x] **44 / P2** 复用后端条值和共享发布缓冲，减少逐帧数组分配和复制。位置：`src/spectrum.rs`。
-- [ ] **45 / P3** 使用参数版本快照，减少多次读取配置及分散共享锁。位置：`src/spectrum.rs`。
-- [ ] **46 / P3** 评估预计算 FFT 旋转因子或使用有计划缓存的 FFT，现有工作区及 Hann 复用继续保留。位置：`src/spectrum.rs`。
+- [ ] **41 / P2** 评估事件驱动采集，减少无音频包时的 10ms 轮询。位置：`src/media/spectrum.rs`。
+- [x] **42 / P2** 固定容量循环采样缓冲，避免 Vec 头部 drain 搬移。位置：`src/media/spectrum.rs`。
+- [x] **43 / P2** 按 FFT 长度、采样率和相关参数缓存频带边界、bin 映射、频率权重与增益。位置：`src/media/spectrum.rs`。
+- [x] **44 / P2** 复用后端条值和共享发布缓冲，减少逐帧数组分配和复制。位置：`src/media/spectrum.rs`。
+- [ ] **45 / P3** 使用参数版本快照，减少多次读取配置及分散共享锁。位置：`src/media/spectrum.rs`。
+- [ ] **46 / P3** 评估预计算 FFT 旋转因子或使用有计划缓存的 FFT，现有工作区及 Hann 复用继续保留。位置：`src/media/spectrum.rs`。
 
 ## 设置、启动与其他
 
-- [ ] **47 / P2** 设置控件和订阅按首次进入页面初始化。位置：`src/settings.rs`。
-- [ ] **48 / P3** 播放源输入实体随设置窗口释放，避免全局静态持有旧窗口实体。位置：`src/settings_pages/sources.rs`。
-- [x] **49 / P3** 系统主题、托盘勾选和窗口图标按变化或窗口创建更新。位置：`src/ui.rs`、`src/tray.rs`、`src/icons.rs`。
-- [ ] **50 / P2** 进一步按需注册内嵌字体，评估设置字体子集与完整歌词字体分离，保持中文、日文覆盖。位置：`src/fonts.rs`。
+- [ ] **47 / P2** 设置控件和订阅按首次进入页面初始化。位置：`src/views/settings.rs`。
+- [ ] **48 / P3** 播放源输入实体随设置窗口释放，避免全局静态持有旧窗口实体。位置：`src/views/settings_pages/sources.rs`。
+- [x] **49 / P3** 系统主题、托盘勾选和窗口图标按变化或窗口创建更新。位置：`src/views/ui/mod.rs`、`src/desktop/tray.rs`、`src/icons.rs`。
+- [ ] **50 / P2** 进一步按需注册内嵌字体，评估设置字体子集与完整歌词字体分离，保持中文、日文覆盖。位置：`src/views/fonts.rs`。
 - [ ] **51 / P3** 重复启动尽早执行单实例判断，避免无效日志和更新恢复检查，保留恢复语义。位置：`src/main.rs`。
 - [ ] **52 / P3** 低优先级评估日志后台缓冲，减少反复打开和检查文件。位置：`src/logging.rs`。
-- [ ] **53 / P3** 翻译使用有序匹配代替逐行全表扫描，保留 10ms 容差与重复时间戳语义。位置：`src/lyrics.rs`。
+- [ ] **53 / P3** 翻译使用有序匹配代替逐行全表扫描，保留 10ms 容差与重复时间戳语义。位置：`src/media/lyrics.rs`。
 - [ ] **54 / P3** 比较发布优化级别、代码生成设置和 PGO；以测量决定，不假设更高优化级别一定更优。位置：`Cargo.toml`。
 - [ ] **55 / 可选** 独立节能模式控制帧率、背景模糊和演示播放，保留默认原版视觉。
 
 ## 尚未接入实际主流程的备用路径
 
-- [ ] **R1** 音频内嵌歌词提取应限制元数据读取量，避免先读取完整音频文件。当前完整读取入口未接入实际取词主流程。位置：`src/local_lyrics.rs`。
-- [ ] **R2** 通用磁盘缓存接入前使用独立元数据索引，避免扫描和更新访问时间时读取或重写完整 JSON。位置：`src/lyric_cache.rs`。
+- [ ] **R1** 音频内嵌歌词提取应限制元数据读取量，避免先读取完整音频文件。当前完整读取入口未接入实际取词主流程。位置：`src/media/local_lyrics.rs`。
+- [ ] **R2** 通用磁盘缓存接入前使用独立元数据索引，避免扫描和更新访问时间时读取或重写完整 JSON。位置：`src/media/lyric_cache.rs`。
 
 ## 批次记录
 

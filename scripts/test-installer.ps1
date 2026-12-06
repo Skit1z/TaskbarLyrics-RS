@@ -50,7 +50,12 @@ public static class InstallerProbe {
 function Assert($condition, [string]$message) { if (-not $condition) { throw $message } }
 function Wait-Page([string]$expected) {
  $deadline = [DateTime]::UtcNow.AddSeconds(12)
- do { $state = if (Test-Path $stateFile) { [IO.File]::ReadAllText($stateFile).Trim() } else { '' }; if ($state -eq $expected) { return }; Start-Sleep -Milliseconds 30 } while ([DateTime]::UtcNow -lt $deadline)
+ do {
+  try { $state = [IO.File]::ReadAllText($stateFile).Trim() }
+  catch [IO.IOException] { $state = '' }
+  if ($state -eq $expected) { return }
+  Start-Sleep -Milliseconds 30
+ } while ([DateTime]::UtcNow -lt $deadline)
  throw "Expected $expected; last page=$state"
 }
 function Window([bool]$uninstall = $false) {
@@ -149,10 +154,14 @@ try {
   Assert ((Get-Item "$testRoot\desktop\TaskbarLyrics RS.lnk").LastWriteTimeUtc -eq $shortcutTime) 'Passive update rewrote the shortcut'
   Assert (Test-Path "$testRoot\roaming\keep.txt") 'Update removed settings'
   Set-ItemProperty -LiteralPath $registry -Name DisplayVersion -Value '0.3.0'
-  Remove-Item $stateFile -ErrorAction SilentlyContinue
+  Remove-Item $marker,$stateFile -ErrorAction SilentlyContinue
   $process = Start-Process $setup -PassThru -WindowStyle Hidden; $processes += $process
   Wait-Page main; Assert ([InstallerProbe]::Child((Window),'立即升级') -ne [IntPtr]::Zero) 'Upgrade action missing'
-  Capture upgrade; [InstallerProbe]::PostMessage((Window),0x10,[IntPtr]::Zero,[IntPtr]::Zero) | Out-Null; Finish-Process $process -Cancelled
+  Capture upgrade; Click '立即升级'; Wait-Page finish; Click '启动 TaskbarLyrics RS'; Finish-Process $process
+  $deadline = [DateTime]::UtcNow.AddSeconds(3)
+  while (-not (Test-Path $marker) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 30 }
+  Assert (Test-Path $marker) 'Launch did not start the upgraded app'
+  Assert (Test-Path "$testRoot\roaming\keep.txt") 'Manual upgrade removed settings'
   Set-ItemProperty -LiteralPath $registry -Name DisplayVersion -Value '99.0.0'
   Remove-Item $stateFile -ErrorAction SilentlyContinue
   $process = Start-Process $setup -PassThru -WindowStyle Hidden; $processes += $process

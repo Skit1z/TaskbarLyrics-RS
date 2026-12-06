@@ -9,10 +9,10 @@
 | 维度 | 原版 | RS 的处理与比较重点 |
 | --- | --- | --- |
 | 进程与内存 | WPF 主进程承载系统集成，主歌词窗及镜像歌词窗通过 WebView2 渲染。测量内存时需计入该实例使用的 WebView2 进程 | GPUI 原生渲染，无常驻 WebView2 进程组。比较两版的进程私有字节数和私有工作集，分别观察冷启动峰值、稳态和窗口关闭后的变化。 |
-| CPU、唤醒与帧调度 | 原版通过 Web 页面处理动画，已有可见性判断和频谱动画停止机制 | 逐字扫描与过渡的目标帧间隔约 16.7 ms。静止暂停时，歌词动画调度可停止主动请求帧；窗口隐藏、面板关闭且无活跃播放时，窗口维护循环由约 50 ms 放宽至 200 ms。多屏浮窗还有独立的窗口维护和重绘开销，应单列采样。 [RS 帧率与采集策略](../src/performance.rs) · [窗口维护](../src/ui.rs) |
-| 频谱与播放 | 原版系统音频服务管理采集会话，歌词页按需运行频谱动画 | RS 普通播放只有在频谱可见且实际播放时才请求 WASAPI 采集，预览可单独请求。分别测同一歌曲关闭频谱和开启频谱的资源变化，避免把效果设置差异算作重写收益。 [RS 频谱实现](../src/spectrum.rs) |
-| 封面、显存与交互延迟 | WPF 和 WebView2 各自管理界面资源 | RS 将封面解码与缩放移到后台，按显示尺寸生成上传图像，切换封面后从窗口图集中释放旧图。隐藏的设置演示会暂停解码并去掉已上传的纹理。GPUI 图集按页分配，单张纹理释放和整个进程显存下降需要分别观测。 [封面与窗口资源](../src/ui.rs) · [演示预览](../src/demo.rs) · [性能优化跟踪清单](performance-optimization-checklist.md) |
-| 窗口合成与多屏 | 镜像歌词窗使用 WebView2，各屏还可配套材质、控制和缩放窗口 | RS 共用一条媒体采集与歌词解析链路，各屏共享歌词与封面数据。各屏的歌词绘制、模糊材质和合成表面仍会消耗 CPU、GPU 和内存。测试时需固定屏幕数、DPI、窗口尺寸和模糊设置。 [显示器与窗口管理](../src/floating_displays.rs) · [材质窗口](../src/material.rs) |
+| CPU、唤醒与帧调度 | 原版通过 Web 页面处理动画，已有可见性判断和频谱动画停止机制 | 逐字扫描与过渡的目标帧间隔约 16.7 ms。静止暂停时，歌词动画调度可停止主动请求帧；窗口隐藏、面板关闭且无活跃播放时，窗口维护循环由约 50 ms 放宽至 200 ms。多屏浮窗还有独立的窗口维护和重绘开销，应单列采样。 [RS 帧率与采集策略](../src/performance.rs) · [窗口维护](../src/views/ui/mod.rs) |
+| 频谱与播放 | 原版系统音频服务管理采集会话，歌词页按需运行频谱动画 | RS 普通播放只有在频谱可见且实际播放时才请求 WASAPI 采集，预览可单独请求。分别测同一歌曲关闭频谱和开启频谱的资源变化，避免把效果设置差异算作重写收益。 [RS 频谱实现](../src/media/spectrum.rs) |
+| 封面、显存与交互延迟 | WPF 和 WebView2 各自管理界面资源 | RS 将封面解码与缩放移到后台，按显示尺寸生成上传图像，切换封面后从窗口图集中释放旧图。隐藏的设置演示会暂停解码并去掉已上传的纹理。GPUI 图集按页分配，单张纹理释放和整个进程显存下降需要分别观测。 [封面与窗口资源](../src/views/ui/mod.rs) · [演示预览](../src/views/demo.rs) · [性能优化跟踪清单](performance-optimization-checklist.md) |
+| 窗口合成与多屏 | 镜像歌词窗使用 WebView2，各屏还可配套材质、控制和缩放窗口 | RS 共用一条媒体采集与歌词解析链路，各屏共享歌词与封面数据。各屏的歌词绘制、模糊材质和合成表面仍会消耗 CPU、GPU 和内存。测试时需固定屏幕数、DPI、窗口尺寸和模糊设置。 [显示器与窗口管理](../src/desktop/floating_displays.rs) · [材质窗口](../src/desktop/material.rs) |
 
 ### 内存实测
 
@@ -57,21 +57,21 @@
 
 | 范围 | 当前 GPUI 版 | 仍需对齐原版的内容 | 主要依据 |
 | --- | --- | --- | --- |
-| 播放器识别与播放控制 | SMTC 会话识别、来源排序、Apple Music/通用外推时间轴策略、上一首/暂停/下一首/点击及拖拽定位、多播放器名称与图标映射 | WASAPI 进程/AppsFolder AUMID 深度解析 | `src/smtc.rs`、`src/icons.rs` |
-| 在线歌词 | 网易云 / QQ 音乐 / 酷狗 / LRCLIB 四源并发取词、80/95 分录用策略、搜索变体与超时取消、手工匹配记忆 | 原版 SQLite 映射库（当前使用 JSON 配置） | `src/online_sources.rs`、`src/lyric_resolution.rs`、`src/netease.rs` |
-| 本地歌词与封面 | 递归扫描 `.lrc`/`.qrc`/`.krc`、ID3/FLAC/MP4 内嵌歌词、SMTC 封面 + 本地旁置封面 + 无封面时播放器图标回退 | 本地音频内嵌封面（ID3 `APIC`/FLAC Picture） | `src/local_lyrics.rs`、`src/ui.rs`、`src/icons.rs` |
-| 缓存与匹配 | 内存缓存 + `lyric_cache` 磁盘缓存（TTL 过期、LRU 淘汰、parser/version 校验、自动清理）、JSON 匹配记忆 | 原版 SQLite 持久化 | `src/lyric_cache.rs`、`src/netease.rs`、`src/config.rs` |
-| 歌词时间校准 | 全局偏移、按播放器偏移、按单曲偏移管理页（搜索/排序/编辑） | 与原版 SQLite 偏移表结构保持扁平 JSON 替代 | `src/config.rs`、`src/settings_pages/general.rs` |
-| 歌词呈现 | 逐词卡拉 OK 羽化扫描、边缘渐隐、单/双行、翻译/下一行、文字阴影、物理像素基线对齐、多字体与字重选择、自定义色板与深浅主题 | 搜索态最短展示时长与帧队列 | `src/lyric_view.rs`、`src/fonts.rs`、`src/motion.rs` |
-| 封面与控制面板 | 360×124 面板、WinRT 高斯模糊材质与 250ms 回退、封面 440ms 交叉淡入、悬停遮罩、来源图标、点击及按住拖拽进度定位 | 键盘精细定位与完整触发区域/自动收起细分选项 | `src/ui.rs`、`src/material.rs` |
-| 窗口与任务栏 | 多显示器任务栏 `WS_CHILD` 嵌入、四边任务栏检测、应用按钮区避让、全屏隐藏、系统右键菜单转交、防抢焦点；悬浮窗口按目标屏幕构建独立窗口组、归一化记忆位置、跨屏拖放、独立锁定 | 物理多屏热插拔、混合 DPI 和真实媒体回归 | `src/overlay.rs`、`src/floating_displays.rs`、`src/floating_lock.rs` |
-| 频谱 | WASAPI loopback、原地 FFT、四档显示策略、空闲采集门控、完整参数调优页与调试窗口 | 歌词/搜索/频谱独立场景替换过渡（当前叠加于背景层） | `src/spectrum.rs`、`src/settings_pages/spectrum.rs` |
-| 设置、托盘、诊断 | 15 页完整响应式深/浅色设置界面、GIF 演示、实时诊断窗口、原生托盘菜单 | 原生 Win32 托盘菜单（非原版自绘 WPF 菜单）、UIA 无障碍 | `src/settings.rs`、`src/settings_pages/*.rs`、`src/tray.rs`、`src/monitor.rs` |
-| 生命周期与分发 | 命名管道单实例、全局自定义快捷键、开机启动、按日日志轮转、原版配置迁移、设置页/CLI GitHub Releases 更新检查与 SHA-256 事务安装/回滚、Inno Setup 简体中文安装器与 CI 发布流水线 | 后台定时自动检查更新调度器 | `src/single_instance.rs`、`src/hotkeys.rs`、`src/updater.rs`、`installer/` |
+| 播放器识别与播放控制 | SMTC 会话识别、来源排序、Apple Music/通用外推时间轴策略、上一首/暂停/下一首/点击及拖拽定位、多播放器名称与图标映射 | WASAPI 进程/AppsFolder AUMID 深度解析 | `src/media/smtc.rs`、`src/icons.rs` |
+| 在线歌词 | 网易云 / QQ 音乐 / 酷狗 / LRCLIB 四源并发取词、80/95 分录用策略、搜索变体与超时取消、手工匹配记忆 | 原版 SQLite 映射库（当前使用 JSON 配置） | `src/media/online_sources.rs`、`src/media/lyric_resolution.rs`、`src/media/netease.rs` |
+| 本地歌词与封面 | 递归扫描 `.lrc`/`.qrc`/`.krc`、ID3/FLAC/MP4 内嵌歌词、SMTC 封面 + 本地旁置封面 + 无封面时播放器图标回退 | 本地音频内嵌封面（ID3 `APIC`/FLAC Picture） | `src/media/local_lyrics.rs`、`src/views/ui/mod.rs`、`src/icons.rs` |
+| 缓存与匹配 | 内存缓存 + `lyric_cache` 磁盘缓存（TTL 过期、LRU 淘汰、parser/version 校验、自动清理）、JSON 匹配记忆 | 原版 SQLite 持久化 | `src/media/lyric_cache.rs`、`src/media/netease.rs`、`src/config.rs` |
+| 歌词时间校准 | 全局偏移、按播放器偏移、按单曲偏移管理页（搜索/排序/编辑） | 与原版 SQLite 偏移表结构保持扁平 JSON 替代 | `src/config.rs`、`src/views/settings_pages/general.rs` |
+| 歌词呈现 | 逐词卡拉 OK 羽化扫描、边缘渐隐、单/双行、翻译/下一行、文字阴影、物理像素基线对齐、多字体与字重选择、自定义色板与深浅主题 | 搜索态最短展示时长与帧队列 | `src/views/lyric_view.rs`、`src/views/fonts.rs`、`src/views/motion.rs` |
+| 封面与控制面板 | 360×124 面板、WinRT 高斯模糊材质与 250ms 回退、封面 440ms 交叉淡入、悬停遮罩、来源图标、点击及按住拖拽进度定位 | 键盘精细定位与完整触发区域/自动收起细分选项 | `src/views/ui/mod.rs`、`src/desktop/material.rs` |
+| 窗口与任务栏 | 多显示器任务栏 `WS_CHILD` 嵌入、四边任务栏检测、应用按钮区避让、全屏隐藏、系统右键菜单转交、防抢焦点；悬浮窗口按目标屏幕构建独立窗口组、归一化记忆位置、跨屏拖放、独立锁定 | 物理多屏热插拔、混合 DPI 和真实媒体回归 | `src/desktop/overlay/mod.rs`、`src/desktop/floating_displays.rs`、`src/desktop/floating_lock.rs` |
+| 频谱 | WASAPI loopback、原地 FFT、四档显示策略、空闲采集门控、完整参数调优页与调试窗口 | 歌词/搜索/频谱独立场景替换过渡（当前叠加于背景层） | `src/media/spectrum.rs`、`src/views/settings_pages/spectrum.rs` |
+| 设置、托盘、诊断 | 15 页完整响应式深/浅色设置界面、GIF 演示、实时诊断窗口、原生托盘菜单 | 原生 Win32 托盘菜单（非原版自绘 WPF 菜单）、UIA 无障碍 | `src/views/settings.rs`、`src/views/settings_pages/*.rs`、`src/desktop/tray.rs`、`src/desktop/monitor.rs` |
+| 生命周期与分发 | 命名管道单实例、全局自定义快捷键、开机启动、按日日志轮转、原版配置迁移、设置页/CLI GitHub Releases 更新检查与 SHA-256 事务安装/回滚、Inno Setup 简体中文安装器与 CI 发布流水线 | 后台定时自动检查更新调度器 | `src/desktop/single_instance.rs`、`src/desktop/hotkeys.rs`、`src/updater.rs`、`installer/` |
 
 ## 2026-12-01 验收与对齐更新
 
-- **磁盘缓存接线**：`src/netease.rs` 已切换至 `src/lyric_cache.rs`，具备 7 天 TTL、512 条 / 64 MB LRU 淘汰、parser/version 校验与定期自动清理。
+- **磁盘缓存接线**：`src/media/netease.rs` 已切换至 `src/media/lyric_cache.rs`，具备 7 天 TTL、512 条 / 64 MB LRU 淘汰、parser/version 校验与定期自动清理。
 - **更新器接线**：`src/updater.rs` 默认仓库对齐为 `Skit1z/TaskbarLyrics-RS`，并在设置“关于”页接入异步「检查更新」与实时状态展示。
 - **封面与面板体验**：无曲目封面时任务栏与控制面板均回退为对应播放器图标；控制面板来源行显示播放器图标，进度条支持左键按住拖拽定位。
 - **代码质量与清理**：清理 5 个已合并的旧 git worktree（释放约 3.39 GB），修复一批 `cargo clippy` 告警；`cargo test` 147 项全部通过。

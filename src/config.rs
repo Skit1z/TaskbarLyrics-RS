@@ -127,7 +127,7 @@ pub struct SpectrumTuningParams {
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct ProviderPreference {
-    pub source: crate::online_sources::LyricSource,
+    pub source: crate::lyric_source::LyricSource,
     pub enabled: bool,
 }
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -139,14 +139,14 @@ pub struct PlayerSettings {
 }
 impl PlayerSettings {
     pub fn for_player(key: &str) -> Self {
-        use crate::online_sources::LyricSource;
+        use crate::lyric_source::LyricSource;
         // Original PlayerSourceSettings promotes the player's own online provider.
         let own = match key.to_ascii_lowercase().as_str() {"qqmusic" => Some(LyricSource::QqMusic), "netease" => Some(LyricSource::Netease), "kugou" => Some(LyricSource::Kugou), _ => None};
         let mut order = vec![LyricSource::QqMusic, LyricSource::Kugou, LyricSource::Netease, LyricSource::Lrclib];
         if let Some(own) = own {order.retain(|s| *s != own); order.insert(0, own);}
         Self {offset_ms: 0, providers: order.into_iter().map(|source| ProviderPreference {source, enabled: true}).collect()}
     }
-    pub fn enabled_sources(&self) -> Vec<crate::online_sources::LyricSource> {
+    pub fn enabled_sources(&self) -> Vec<crate::lyric_source::LyricSource> {
         self.providers.iter().filter(|p| p.enabled).map(|p| p.source).collect()
     }
 }
@@ -490,7 +490,7 @@ default_fn!(default_min_bar_height, f64, 6.0);
 default_fn!(default_bar_height_range, f64, 26.0);
 default_fn!(default_bar_opacity, f64, 0.8);
 default_fn!(default_font_family, String, "Source Han Sans SC".to_string());
-default_fn!(default_font_weight, String, "SemiBold".to_string());
+default_fn!(default_font_weight, String, "Bold".to_string());
 default_fn!(default_foreground_color_mode, String, "System".to_string());
 default_fn!(default_foreground_color, String, "#FFFFFFFF".to_string());
 default_fn!(
@@ -515,7 +515,7 @@ default_fn!(default_trigger_method, String, "Click".to_string());
 
 /// 默认绑定表由 hotkeys.rs 的 9 个动作生成，避免两处硬编码漂移。
 fn default_hotkey_bindings() -> BTreeMap<String, String> {
-    crate::hotkeys::default_bindings()
+    crate::hotkey_bindings::default_bindings()
         .into_iter()
         .map(|(action, _, label)| (action.id().to_string(), label.to_string()))
         .collect()
@@ -658,12 +658,12 @@ impl Default for Config {
 impl Config {
     pub fn player_key(&self, app: &str) -> String {
         self.custom_sources.keys().find(|key| key.eq_ignore_ascii_case(app)).cloned()
-            .unwrap_or_else(|| crate::smtc::normalize_source(app))
+            .unwrap_or_else(|| crate::player_identity::normalize_source(app))
     }
     pub fn player_preferences(&self, app: &str) -> PlayerSettings {
         let key = self.player_key(app);
         let mut settings = self.player_settings.get(&key).cloned().unwrap_or_else(|| PlayerSettings::for_player(&key));
-        if settings.providers.len() != 4 || crate::online_sources::LyricSource::ALL.iter().any(|source| settings.providers.iter().filter(|p| p.source == *source).count() != 1) {
+        if settings.providers.len() != 4 || crate::lyric_source::LyricSource::ALL.iter().any(|source| settings.providers.iter().filter(|p| p.source == *source).count() != 1) {
             settings.providers = PlayerSettings::for_player(&key).providers;
         }
         settings.offset_ms = settings.offset_ms.clamp(-5000, 5000);
@@ -671,7 +671,7 @@ impl Config {
     }
     pub fn source_keys(&self) -> Vec<String> {
         let mut keys = self.source_order.clone();
-        for key in crate::smtc::BUILT_IN_SOURCES.iter().map(|s| s.to_string()).chain(self.custom_sources.keys().cloned()) {
+        for key in crate::player_identity::BUILT_IN_SOURCES.iter().map(|s| s.to_string()).chain(self.custom_sources.keys().cloned()) {
             if !keys.iter().any(|v| v.eq_ignore_ascii_case(&key)) { keys.push(key); }
         }
         keys
@@ -788,9 +788,9 @@ pub fn hotkey_binding_label(bindings: &BTreeMap<String, String>, action_id: i32)
         .get(&action_id.to_string())
         .cloned()
         .unwrap_or_else(|| {
-            crate::hotkeys::MediaHotkeyAction::from_id(action_id)
+            crate::hotkey_bindings::MediaHotkeyAction::from_id(action_id)
                 .map(|a| {
-                    crate::hotkeys::default_bindings()
+                    crate::hotkey_bindings::default_bindings()
                         .into_iter()
                         .find(|(action, _, _)| *action == a)
                         .map(|(_, _, label)| label.to_string())
@@ -804,15 +804,15 @@ pub fn hotkey_binding_label(bindings: &BTreeMap<String, String>, action_id: i32)
 /// 与 `hotkeys::conflicting_actions` 配合即可在设置页显示冲突。
 pub fn resolved_hotkey_bindings(
     bindings: &BTreeMap<String, String>,
-) -> Vec<(crate::hotkeys::MediaHotkeyAction, crate::hotkeys::HotkeyBinding)> {
-    crate::hotkeys::MediaHotkeyAction::ALL
+) -> Vec<(crate::hotkey_bindings::MediaHotkeyAction, crate::hotkey_bindings::HotkeyBinding)> {
+    crate::hotkey_bindings::MediaHotkeyAction::ALL
         .into_iter()
         .filter_map(|action| {
-            if !crate::hotkeys::binding_enabled(bindings, action.id()) { return None; }
+            if !crate::hotkey_bindings::binding_enabled(bindings, action.id()) { return None; }
             let binding = bindings
                 .get(&action.id().to_string())
-                .and_then(|label| crate::hotkeys::parse_binding(label))
-                .or_else(|| (!bindings.contains_key(&action.id().to_string())).then(|| crate::hotkeys::default_binding(action)))?;
+                .and_then(|label| crate::hotkey_bindings::parse_binding(label))
+                .or_else(|| (!bindings.contains_key(&action.id().to_string())).then(|| crate::hotkey_bindings::default_binding(action)))?;
             Some((action, binding))
         })
         .collect()
@@ -820,16 +820,16 @@ pub fn resolved_hotkey_bindings(
 
 /// 写回前校验：合法且不与其它动作冲突时更新一条绑定。
 pub fn set_hotkey_binding(bindings: &mut BTreeMap<String, String>, action_id: i32, label: &str) -> bool {
-    let Some(action) = crate::hotkeys::MediaHotkeyAction::from_id(action_id) else {
+    let Some(action) = crate::hotkey_bindings::MediaHotkeyAction::from_id(action_id) else {
         return false;
     };
-    let Some(binding) = crate::hotkeys::parse_binding(label) else {
+    let Some(binding) = crate::hotkey_bindings::parse_binding(label) else {
         return false;
     };
     let mut candidate = bindings.clone();
-    candidate.insert(action_id.to_string(), crate::hotkeys::binding_label(binding));
-    let before = crate::hotkeys::conflicting_actions(&resolved_hotkey_bindings(bindings));
-    let after = crate::hotkeys::conflicting_actions(&resolved_hotkey_bindings(&candidate));
+    candidate.insert(action_id.to_string(), crate::hotkey_bindings::binding_label(binding));
+    let before = crate::hotkey_bindings::conflicting_actions(&resolved_hotkey_bindings(bindings));
+    let after = crate::hotkey_bindings::conflicting_actions(&resolved_hotkey_bindings(&candidate));
     // 允许"修复"冲突（改后本动作不再冲突、总冲突数不增），但拒绝制造新冲突。
     if after.contains(&action) || after.len() > before.len() {
         return false;
@@ -1344,7 +1344,7 @@ pub fn load() {
         if icon.starts_with("data:image/") {
             *icon = icon.split_once(',').and_then(|(header, data)| {
                 ["data:image/png;base64", "data:image/jpeg;base64", "data:image/webp;base64"].contains(&header)
-                    .then(|| crate::online_sources::base64_decode(data)).flatten()
+                    .then(|| crate::text_encoding::base64_decode(data)).flatten()
             }).and_then(|bytes| crate::icons::import_player_icon(&bytes).ok()).unwrap_or_default();
         }
     }
@@ -1358,8 +1358,7 @@ pub fn load() {
 
 /// 读盘后的值推进运行期原子量（ui/netease 的 static）。
 fn apply_atomics(cfg: &Config) {
-    use crate::ui;
-    use crate::netease;
+    use crate::playback_state as ui;
     ui::FLOATING_MODE.store(cfg.floating_mode, Ordering::SeqCst);
     ui::LYRICS_VISIBLE.store(cfg.lyrics_visible, Ordering::SeqCst);
     ui::SHOW_TRANSLATION.store(cfg.show_translation, Ordering::SeqCst);
@@ -1368,8 +1367,8 @@ fn apply_atomics(cfg: &Config) {
     ui::SCALE_PERCENT.store(cfg.layout_scale_percent(), Ordering::SeqCst);
     ui::TRACK_OFFSET_MS.store(cfg.offset_ms, Ordering::SeqCst);
     ui::SPECTRUM_MODE.store(cfg.spectrum_mode.min(3), Ordering::SeqCst);
-    crate::spectrum::wake_capture();
-    netease::SEARCH_FALLBACK.store(cfg.search_fallback, Ordering::SeqCst);
+    crate::playback_state::wake_capture();
+    crate::playback_state::SEARCH_FALLBACK.store(cfg.search_fallback, Ordering::SeqCst);
 }
 
 /// 读访问（不落盘）。
@@ -1535,7 +1534,7 @@ mod tests {
         assert_eq!(cfg.bar_height_range, 26.0);
         assert_eq!(cfg.bar_opacity, 0.8);
         assert_eq!(cfg.font_family, "Source Han Sans SC");
-        assert_eq!(cfg.font_weight, "SemiBold");
+        assert_eq!(cfg.font_weight, "Bold");
         assert_eq!(cfg.foreground_color_mode, "System");
         assert_eq!(cfg.foreground_color, "#FFFFFFFF");
         assert_eq!(cfg.tool_window_theme, "Dark");
@@ -1734,11 +1733,11 @@ mod tests {
     fn hotkey_defaults_align_with_hotkeys_module() {
         let cfg: Config = serde_json::from_str("{}").unwrap();
         assert_eq!(cfg.hotkey_bindings.len(), 9);
-        for (action, binding, label) in crate::hotkeys::default_bindings() {
+        for (action, binding, label) in crate::hotkey_bindings::default_bindings() {
             assert_eq!(cfg.hotkey_bindings.get(&action.id().to_string()), Some(&label.to_string()));
-            assert_eq!(crate::hotkeys::parse_binding(&label), Some(binding));
+            assert_eq!(crate::hotkey_bindings::parse_binding(&label), Some(binding));
         }
-        assert!(crate::hotkeys::conflicting_actions(&resolved_hotkey_bindings(&cfg.hotkey_bindings)).is_empty());
+        assert!(crate::hotkey_bindings::conflicting_actions(&resolved_hotkey_bindings(&cfg.hotkey_bindings)).is_empty());
     }
 
     #[test]
@@ -1755,32 +1754,32 @@ mod tests {
         assert_eq!(hotkey_binding_label(&bindings, 4), "Ctrl+Alt+K");
         assert_eq!(
             resolved_hotkey_bindings(&bindings)[3].1,
-            crate::hotkeys::HotkeyBinding::new(
-                crate::hotkeys::modifiers::CONTROL | crate::hotkeys::modifiers::ALT,
+            crate::hotkey_bindings::HotkeyBinding::new(
+                crate::hotkey_bindings::modifiers::CONTROL | crate::hotkey_bindings::modifiers::ALT,
                 b'K' as u32
             )
         );
-        assert!(crate::hotkeys::conflicting_actions(&resolved_hotkey_bindings(&bindings)).is_empty());
+        assert!(crate::hotkey_bindings::conflicting_actions(&resolved_hotkey_bindings(&bindings)).is_empty());
         // Missing entries use defaults; explicitly invalid/unassigned entries stay unregistered.
         bindings.remove("5");
         bindings.insert("6".into(), "not a binding".into());
         assert_eq!(hotkey_binding_label(&bindings, 5), "Alt+Shift+T");
         assert_eq!(hotkey_binding_label(&bindings, 6), "not a binding");
-        assert!(!resolved_hotkey_bindings(&bindings).iter().any(|(a, _)| *a == crate::hotkeys::MediaHotkeyAction::ToggleWordScanning));
+        assert!(!resolved_hotkey_bindings(&bindings).iter().any(|(a, _)| *a == crate::hotkey_bindings::MediaHotkeyAction::ToggleWordScanning));
 
         // 手工写坏的冲突表可以被"重置"逐步修复。
         let mut broken = default_hotkey_bindings();
         broken.insert("4".into(), "Alt+Shift+T".into());
-        assert!(crate::hotkeys::conflicting_actions(&resolved_hotkey_bindings(&broken)).len() >= 2);
+        assert!(crate::hotkey_bindings::conflicting_actions(&resolved_hotkey_bindings(&broken)).len() >= 2);
         assert!(set_hotkey_binding(&mut broken, 4, "Alt+Shift+D"));
-        assert!(crate::hotkeys::conflicting_actions(&resolved_hotkey_bindings(&broken)).is_empty());
+        assert!(crate::hotkey_bindings::conflicting_actions(&resolved_hotkey_bindings(&broken)).is_empty());
     }
 }
 
 #[cfg(test)]
 mod interaction_regressions {
     use super::*;
-    use crate::{hotkeys::MediaHotkeyAction, online_sources::LyricSource};
+    use crate::{hotkey_bindings::MediaHotkeyAction, lyric_source::LyricSource};
 
     #[test]
     fn clearing_one_shortcut_preserves_other_bindings_and_disabled_flags() {
@@ -1793,7 +1792,7 @@ mod interaction_regressions {
         labels.insert("__enabled_1__".into(), "0".into());
         assert_eq!(resolved_hotkey_bindings(&labels).len(), 7);
         let loaded: BTreeMap<String, String> = serde_json::from_str(&serde_json::to_string(&labels).unwrap()).unwrap();
-        assert!(!crate::hotkeys::binding_enabled(&loaded, 1));
+        assert!(!crate::hotkey_bindings::binding_enabled(&loaded, 1));
         labels.insert("__global_enabled__".into(), "0".into());
         assert!(resolved_hotkey_bindings(&labels).is_empty());
     }
