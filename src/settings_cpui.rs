@@ -1,14 +1,20 @@
 //! CPUI 备用设置窗口：与 GPUI 版共用 config.json，独立进程运行。
 //! 通过主程序菜单/托盘的「设置」入口按 settings_backend 选择启动。
 
-use cpui::{App, Options, Ui};
+use std::time::{Duration, Instant};
+
+use cpui::{App, Color, Motion, Options, Rect, Sizing, Ui};
 use serde_json::Value;
 
-const PAGES: [&str; 15] = [
+use crate::performance::{ProcessMonitor, ProcessSample};
+
+const PAGES: [&str; 16] = [
     "开始使用", "播放源", "歌词", "显示与外观", "常规", "快捷键", "单曲偏移",
     "高级", "歌词匹配", "关于", "播放器兼容", "文字与颜色", "主题与色板",
-    "频谱调参", "显示器",
+    "频谱调参", "显示器", "性能",
 ];
+
+const SIDEBAR_PAGES: [usize; 11] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 15, 9];
 
 const PLAYERS: [(&str, &str); 8] = [
     ("QQMusic", "QQ 音乐"),
@@ -21,11 +27,14 @@ const PLAYERS: [(&str, &str); 8] = [
     ("Browser", "浏览器标签页"),
 ];
 
-#[derive(Default)]
 struct Settings {
     config: Value,
     page: usize,
+    page_seq: u64,
+    sidebar_collapsed: bool,
     status: String,
+    perf_monitor: ProcessMonitor,
+    last_sample: Option<Instant>,
 }
 
 impl Settings {
@@ -34,7 +43,16 @@ impl Settings {
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
             .unwrap_or_else(|| serde_json::json!({}));
-        Self { config, page: 4, status: String::new() }
+        let parent_pid = parse_parent_pid();
+        Self {
+            config,
+            page: 4,
+            page_seq: 0,
+            sidebar_collapsed: false,
+            status: String::new(),
+            perf_monitor: ProcessMonitor::new(parent_pid),
+            last_sample: None,
+        }
     }
 
     fn save(&mut self) {
@@ -84,6 +102,16 @@ impl Settings {
     }
 }
 
+fn parse_parent_pid() -> Option<u32> {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--parent-pid" {
+            return args.next().and_then(|v| v.parse::<u32>().ok());
+        }
+    }
+    None
+}
+
 fn config_path() -> std::path::PathBuf {
     let base = std::env::var_os("APPDATA").map(std::path::PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
@@ -108,37 +136,93 @@ fn set(root: &mut Value, key: &str, value: Value) {
 
 impl App for Settings {
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        // 仅在切换到「性能」页时每秒采样并请求重绘，其他页面保持零轮询开销。
+        if self.page == 15 {
+            let due = self
+                .last_sample
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
+            if due {
+                self.perf_monitor.sample();
+                self.last_sample = Some(Instant::now());
+            }
+            ui.request_repaint_after(Duration::from_secs(1));
+        }
+
+        let reduce_motion = crate::settings::system_reduces_motion();
+        let sidebar_motion = if reduce_motion {
+            Motion::new(0.0)
+        } else {
+            Motion::new(0.22).ease_out()
+        };
+        let target_sidebar_w = if self.sidebar_collapsed { 60.0 } else { 156.0 };
+        let sidebar_w = ui.animate_with("sidebar_w", target_sidebar_w, sidebar_motion);
+
+        let enter_motion = if reduce_motion {
+            Motion::new(0.0)
+        } else {
+            Motion::new(0.18).cubic_bezier(0.2, 0.0, 0.0, 1.0)
+        };
+        let page_enter = ui.animate_with(("page_enter", self.page_seq), 1.0, enter_motion);
+
         ui.row().gap(12).p(12).fill().children(|ui| {
-            ui.column().w(150).gap(2).children(|ui| {
-                for (index, name) in PAGES.iter().enumerate() {
+            ui.column().w(sidebar_w).gap(2).children(|ui| {
+                if ui
+                    .button(if self.sidebar_collapsed { "»" } else { "« 收起" })
+                    .ghost()
+                    .clicked()
+                {
+                    self.sidebar_collapsed = !self.sidebar_collapsed;
+                }
+                for index in SIDEBAR_PAGES {
+                    let name = PAGES[index];
+                    let label = if self.sidebar_collapsed {
+                        name.chars().take(2).collect::<String>()
+                    } else {
+                        name.to_string()
+                    };
                     let mut page = self.page;
-                    if ui.sidebar_item(&mut page, index, *name).clicked() {
+                    if ui.sidebar_item(&mut page, index, label).clicked() && page != self.page {
                         self.page = page;
+                        self.page_seq = self.page_seq.wrapping_add(1);
+                        if page == 15 {
+                            self.perf_monitor.sample();
+                            self.last_sample = Some(Instant::now());
+                        }
                     }
                 }
                 ui.separator();
-                ui.text(&self.status).muted();
-            });
-            ui.column().gap(8).children(|ui| {
-                ui.heading(PAGES[self.page]);
-                match self.page {
-                    0 => self.onboarding(ui),
-                    1 => self.sources(ui),
-                    2 => self.lyrics(ui),
-                    3 => self.appearance(ui),
-                    4 => self.general(ui),
-                    5 => self.hotkeys(ui),
-                    6 => self.offsets(ui),
-                    7 => self.advanced(ui),
-                    8 => self.matching(ui),
-                    9 => self.about(ui),
-                    10 => self.player_compat(ui),
-                    11 => self.typography(ui),
-                    12 => self.theme(ui),
-                    13 => self.spectrum(ui),
-                    14 => self.displays(ui),
-                    _ => {}
+                if !self.sidebar_collapsed {
+                    ui.text(&self.status).muted();
                 }
+            });
+            ui.scroll().fill().children(|ui| {
+                ui.column().gap(8).fill().children(|ui| {
+                    ui.heading(PAGES[self.page]);
+                    ui.canvas(Sizing::FILL, 3).paint(|p| {
+                        let (w, h) = p.size();
+                        let accent = p.theme().accent;
+                        p.rounded(Rect::new(0.0, 0.0, w * page_enter.clamp(0.0, 1.0), h), 1.5, accent);
+                    });
+                    match self.page {
+                        0 => self.onboarding(ui),
+                        1 => self.sources(ui),
+                        2 => self.lyrics(ui),
+                        3 => self.appearance(ui),
+                        4 => self.general(ui),
+                        5 => self.hotkeys(ui),
+                        6 => self.offsets(ui),
+                        7 => self.advanced(ui),
+                        8 => self.matching(ui),
+                        9 => self.about(ui),
+                        10 => self.player_compat(ui),
+                        11 => self.typography(ui),
+                        12 => self.theme(ui),
+                        13 => self.spectrum(ui),
+                        14 => self.displays(ui),
+                        15 => self.performance(ui),
+                        _ => {}
+                    }
+                });
             });
         });
     }
@@ -300,6 +384,135 @@ impl Settings {
         if ui.checkbox(&mut only, "仅在指定显示器显示").changed() { self.set("selected_displays_only", Value::Bool(only)); }
         ui.text("显示器选择由 GPUI 版「显示器」页管理，CPUI 读取同一配置。").muted();
     }
+
+    fn performance(&mut self, ui: &mut Ui<'_>) {
+        let samples: Vec<ProcessSample> = self.perf_monitor.history().iter().copied().collect();
+        let latest = samples.last().copied().unwrap_or_default();
+        let pid = self.perf_monitor.pid();
+        let cpu_peak = samples.iter().map(|s| s.cpu_percent).fold(0.0_f32, f32::max);
+        let cpu_avg = if samples.is_empty() {
+            0.0
+        } else {
+            samples.iter().map(|s| s.cpu_percent).sum::<f32>() / samples.len() as f32
+        };
+        let ws_peak = samples.iter().map(|s| s.working_set_mb).fold(0.0_f32, f32::max);
+
+        ui.row().gap(12).children(|ui| {
+            ui.text(format_args!(
+                "主进程 PID {pid}  ·  仅在当前页每秒采样（最近 {} / {} 条）",
+                samples.len(),
+                ProcessMonitor::MAX_SAMPLES
+            ))
+            .muted();
+            if ui.button("清空记录").clicked() {
+                self.perf_monitor.clear();
+            }
+        });
+
+        ui.row().gap(12).children(|ui| {
+            ui.column().p(10).bordered().rounded_md().bg_surface().gap(2).children(|ui| {
+                ui.text("CPU 占用").muted();
+                ui.heading(format!("{:.1}%", latest.cpu_percent));
+                ui.text(format_args!("均值 {cpu_avg:.1}%  ·  峰值 {cpu_peak:.1}%")).muted();
+            });
+            ui.column().p(10).bordered().rounded_md().bg_surface().gap(2).children(|ui| {
+                ui.text("工作集内存").muted();
+                ui.heading(format!("{:.1} MiB", latest.working_set_mb));
+                ui.text(format_args!("峰值 {ws_peak:.1} MiB")).muted();
+            });
+            ui.column().p(10).bordered().rounded_md().bg_surface().gap(2).children(|ui| {
+                ui.text("专用内存").muted();
+                ui.heading(format!("{:.1} MiB", latest.private_mb));
+                ui.text("Private Bytes").muted();
+            });
+        });
+
+        let cpu_values: Vec<f32> = samples.iter().map(|s| s.cpu_percent).collect();
+        let cpu_top = (cpu_peak.max(5.0) * 1.2).min(100.0).max(10.0);
+        cpui_line_chart(
+            ui,
+            "CPU 占用趋势 (%)",
+            &format!("0% ~ {cpu_top:.0}%"),
+            vec![(Color::hex(0x3B82F6), cpu_values)],
+            cpu_top,
+        );
+
+        let ws_values: Vec<f32> = samples.iter().map(|s| s.working_set_mb).collect();
+        let priv_values: Vec<f32> = samples.iter().map(|s| s.private_mb).collect();
+        let mem_peak = samples
+            .iter()
+            .map(|s| s.working_set_mb.max(s.private_mb))
+            .fold(0.0_f32, f32::max);
+        let mem_top = (mem_peak * 1.25).max(32.0);
+        cpui_line_chart(
+            ui,
+            "内存占用趋势 (MiB) — 绿: 工作集  橙: 专用内存",
+            &format!("0 ~ {mem_top:.0} MiB"),
+            vec![
+                (Color::hex(0x10B981), ws_values),
+                (Color::hex(0xF59E0B), priv_values),
+            ],
+            mem_top,
+        );
+    }
+}
+
+fn cpui_line_chart(
+    ui: &mut Ui<'_>,
+    title: &str,
+    range_label: &str,
+    series: Vec<(Color, Vec<f32>)>,
+    max_value: f32,
+) {
+    ui.column().p(10).bordered().rounded_md().bg_surface().gap(6).children(|ui| {
+        ui.row().gap(12).children(|ui| {
+            ui.text(title);
+            ui.text(range_label).muted();
+        });
+        ui.canvas(Sizing::FILL, 136).paint(move |p| {
+            let (w, h) = p.size();
+            if w <= 4.0 || h <= 4.0 {
+                return;
+            }
+            let bg = p.theme().muted;
+            let grid = p.theme().border_strong;
+            p.rounded(Rect::new(0.0, 0.0, w, h), 6.0, bg);
+
+            let pad_x = 8.0_f32;
+            let pad_y = 8.0_f32;
+            let inner_w = (w - pad_x * 2.0).max(1.0);
+            let inner_h = (h - pad_y * 2.0).max(1.0);
+
+            for step in 0..=4 {
+                let y = pad_y + inner_h * (step as f32 / 4.0);
+                p.line((pad_x, y), (pad_x + inner_w, y), 1.0, grid);
+            }
+
+            let denom = max_value.max(1e-3);
+            let cap = ProcessMonitor::MAX_SAMPLES.max(2);
+            for (color, values) in &series {
+                if values.is_empty() {
+                    continue;
+                }
+                let n = values.len();
+                let mut prev: Option<(f32, f32)> = None;
+                for (i, &val) in values.iter().enumerate() {
+                    let slot = if n == 1 { cap - 1 } else { cap - n + i };
+                    let x = pad_x + inner_w * (slot as f32 / (cap - 1) as f32);
+                    let y = pad_y + inner_h * (1.0 - (val / denom).clamp(0.0, 1.0));
+                    if let Some(p0) = prev {
+                        p.line(p0, (x, y), 2.0, *color);
+                    }
+                    prev = Some((x, y));
+                }
+                if n == 1 {
+                    if let Some((_, y)) = prev {
+                        p.line((pad_x, y), (pad_x + inner_w, y), 2.0, *color);
+                    }
+                }
+            }
+        });
+    });
 }
 
 pub fn run() -> Result<(), cpui::Error> {

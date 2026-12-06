@@ -253,6 +253,48 @@ pub(crate) fn general_page(window: &mut gpui_kit::Window, cx: &mut Context<Setti
         },
     );
     ui_card = ui_card.child(row("语言 Language", "界面语言，默认跟随系统语言自动检测。", language));
+
+    let backend = crate::config::peek(|c| c.settings_backend.clone());
+    let mut backend_segments = div().flex().items_center().gap(px(4.0));
+    for (value, label) in [("Auto", "自动"), ("Gpui", "GPUI"), ("Cpui", "CPUI")] {
+        let selected = backend.eq_ignore_ascii_case(value) || (backend.is_empty() && value == "Auto");
+        backend_segments = backend_segments.child(
+            div()
+                .id(SharedString::from(format!("settings-backend-{value}")))
+                .px(px(10.0))
+                .py(px(5.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(if selected {
+                    rgb(colors().toggle_on)
+                } else {
+                    rgb(colors().card_border)
+                })
+                .bg(if selected {
+                    rgba(colors().sidebar_item_active)
+                } else {
+                    rgba(0x00000000)
+                })
+                .text_size(px(11.0))
+                .text_color(if selected {
+                    rgb(colors().text_main)
+                } else {
+                    rgb(colors().text_sub)
+                })
+                .cursor_pointer()
+                .hover(|s| s.bg(rgba(colors().sidebar_item_hover)))
+                .tab_index(0).focus_visible(|s| s.border_1().border_color(crate::settings::focus_color())).on_click(cx.listener(move |_, _, _, cx| {
+                    crate::config::with(false, |c| c.settings_backend = value.to_string());
+                    cx.notify();
+                }))
+                .child(crate::i18n::text(label)),
+        );
+    }
+    ui_card = ui_card.child(row(
+        "设置窗口后端",
+        "默认自动（GPUI）；可切换为 CPUI 备用设置窗口，下次打开设置时生效。",
+        backend_segments.into_any_element(),
+    ));
     col = col.child(ui_card);
     col.into_any_element()
 }

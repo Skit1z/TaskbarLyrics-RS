@@ -4,6 +4,7 @@ pub mod sources;
 pub mod lyrics;
 pub mod appearance;
 pub mod general;
+pub mod performance;
 pub mod spectrum;
 
 mod choice;
@@ -38,6 +39,8 @@ fn launch_cpui_settings() -> bool {
     };
     let child = std::process::Command::new(exe)
         .arg("--cpui-settings")
+        .arg("--parent-pid")
+        .arg(std::process::id().to_string())
         .stdin(std::process::Stdio::null())
         .spawn();
     match child {
@@ -79,6 +82,7 @@ fn render_page(
         12 => appearance::theme_page(cx),
         13 => spectrum::spectrum_tuning_page(settings, window, cx),
         14 => appearance::display_page(cx),
+        15 => performance::performance_page(settings, cx),
         _ => crate::settings::placeholder_body(),
     }
 }

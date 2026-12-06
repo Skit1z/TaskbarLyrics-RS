@@ -7,7 +7,8 @@
 
 ### 新增
 
-- 新增基于 CPUI 的独立设置窗口后端原型（`--cpui-settings` / `settings_backend` 配置项）。
+- 新增基于 CPUI 的独立设置窗口后端原型（`--cpui-settings` / `settings_backend` 配置项），并在常规设置页提供「自动 / GPUI / CPUI」切换开关（默认自动）。
+- 设置页新增「性能」页（GPUI 与 CPUI 均支持），仅在切换到该页时每秒采样并实时绘制本软件的 CPU 占用率与内存（工作集 / 专用内存）折线图。
 
 ### 优化
 

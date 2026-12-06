@@ -166,7 +166,7 @@ pub(crate) fn colors() -> ToolColors {
     result
 }
 
-const PAGES: [&str; 15] = [
+const PAGES: [&str; 16] = [
     "开始使用",
     "播放源",
     "歌词",
@@ -182,6 +182,7 @@ const PAGES: [&str; 15] = [
     "主题与色板",
     "频谱调参",
     "显示器",
+    "性能",
 ];
 
 #[derive(Clone)]
@@ -233,6 +234,8 @@ pub struct SettingsWindow {
     color_input: Entity<InputState>,
     /// 快捷键页：9 个可编辑绑定输入框，顺序与 `MediaHotkeyAction::ALL` 一致。
     hotkey_inputs: Vec<Entity<InputState>>,
+    /// 性能页：进程 CPU / 内存占用采样与历史折线数据。
+    pub(crate) perf_monitor: crate::performance::ProcessMonitor,
     source_dir: Entity<InputState>,
     source_name: Entity<InputState>,
     source_selected: Option<String>,
@@ -643,6 +646,25 @@ impl SettingsWindow {
             }
         })
         .detach();
+        // 性能页：仅在切换到「性能」页时每秒采样一次 CPU 与内存占用并刷新折线图。
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(1))
+                    .await;
+                let res = this.update(cx, |state, cx| {
+                    if state.page == 15 {
+                        state.perf_monitor.sample();
+                        cx.notify();
+                    }
+                });
+                if res.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         let source_dir = cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::text("本地歌词文件夹")));
         source_dir.update(cx, |state, cx| state.set_value(crate::netease::local_lyrics_dir().display().to_string(), window, cx));
         let source_name = cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::text("显示名称（可选）")));
@@ -672,6 +694,7 @@ impl SettingsWindow {
             offset_sort: TrackOffsetSort::Updated,
             color_input,
             hotkey_inputs,
+            perf_monitor: crate::performance::ProcessMonitor::new(None),
             source_dir,
             source_name,
             source_selected: None,
@@ -693,9 +716,9 @@ pub(crate) fn slider_value(event: &SliderEvent) -> Option<f32> {
     }
 }
 
-/// 侧栏 10 项导航的线性图标（复用原版 Web 设置页的 Lucide 风格路径）。
+/// 侧栏主导航的线性图标（复用原版 Web 设置页的 Lucide 风格路径，末项为性能页）。
 /// GPUI 的 Svg 元素会把 text_color 作为单色遮罩，因此图标随选中/未选中状态变色。
-const NAV_ICONS: [&str; 10] = [
+const NAV_ICONS: [&str; 11] = [
     r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m9 5 10 7-10 7Z"/></svg>"##,
     r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M6 4v16M10 7h8M10 12h8M10 17h5"/></svg>"##,
     r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h10M4 12h16M4 17h12"/></svg>"##,
@@ -706,11 +729,13 @@ const NAV_ICONS: [&str; 10] = [
     r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m14 4-4 16M5 8l-3 4 3 4M19 8l3 4-3 4"/></svg>"##,
     r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="5" width="16" height="14" rx="2"/><path d="M8 9h8M8 13h5"/><circle cx="17" cy="16" r="3"/><path d="m19.2 18.2 1.8 1.8"/></svg>"##,
     r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.5"/></svg>"##,
+    r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg>"##,
 ];
 
 fn nav_icon(index: usize, color: u32) -> gpui::AnyElement {
+    let icon_idx = if index == 15 { 10 } else { index };
     gpui::svg()
-        .data(NAV_ICONS[index].as_bytes())
+        .data(NAV_ICONS[icon_idx].as_bytes())
         .w(px(16.0))
         .h(px(16.0))
         .flex_none()
@@ -773,6 +798,9 @@ impl SettingsWindow {
             })
         };
         self.page = page;
+        if page == 15 {
+            self.perf_monitor.sample();
+        }
         self.scroll.set_offset(gpui::point(px(0.0), px(0.0)));
         self.page_heading.focus(window, cx);
         cx.notify();
@@ -882,8 +910,9 @@ impl Render for SettingsWindow {
                 )),
         );
 
-        // 仅展示截图中的 10 项主导航；其余页面由对应页面内的入口按 index 直接跳转。
-        for (i, label) in PAGES.iter().take(10).enumerate() {
+        // 展示主导航项（含「性能」页）；其余子页面由对应页面内的入口按 index 直接跳转。
+        for i in [0, 1, 2, 3, 4, 5, 6, 7, 8, 15, 9] {
+            let label = PAGES[i];
             let active = i == page;
             sidebar = sidebar.child(
                 Button::new(SharedString::new(format!("nav-{i}")))
