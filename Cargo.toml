@@ -20,6 +20,8 @@ tray-icon = "0.27"
 sha2 = "0.10"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 encoding_rs = "0.8"
+# CPUI 备用设置界面（CPU 渲染，无 WebView/GPU 依赖）
+cpui = { git = "https://github.com/DEEIX-AI/cpui", branch = "dev" }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-core = "0.61"

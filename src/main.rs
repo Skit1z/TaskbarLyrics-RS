@@ -11,6 +11,7 @@ mod adaptive_foreground;
 mod config;
 mod i18n;
 mod performance;
+mod settings_cpui;
 #[path = "views/demo.rs"]
 mod demo;
 #[path = "desktop/desktop_pixels.rs"]
@@ -93,6 +94,10 @@ pub const PANEL_W_PX: i32 = 360;
 pub const PANEL_H_PX: i32 = 124;
 
 fn main() {
+    if std::env::args().any(|arg| arg == "--cpui-settings") {
+        if let Err(error) = settings_cpui::run() { eprintln!("CPUI settings failed: {error}"); }
+        return;
+    }
     logging::init();
     // 恢复上次中断的事务：只做本地文件检查，不联网、不阻塞正常启动。
     updater::recover_pending_on_startup();
@@ -296,6 +301,7 @@ fn diagnostic_invocation() -> bool {
             | "--probe-panel"
             | "--stress-panel"
             | "--settings"
+            | "--cpui-settings"
             | "--trace-panel"
             | "--capture-panel-clicks"
             | "--starve-panel-vsync"

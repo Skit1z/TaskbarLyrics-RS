@@ -204,6 +204,9 @@ impl Config {
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Config {
+    /// 设置窗口后端：Auto（默认，优先 GPUI）/ Gpui / Cpui。
+    #[serde(default = "default_settings_backend")]
+    pub settings_backend: String,
     #[serde(default)]
     pub ui_language: String,
     #[serde(default = "default_true")]
@@ -489,6 +492,7 @@ default_fn!(default_frontend_fall, f64, 0.35);
 default_fn!(default_min_bar_height, f64, 6.0);
 default_fn!(default_bar_height_range, f64, 26.0);
 default_fn!(default_bar_opacity, f64, 0.8);
+default_fn!(default_settings_backend, String, "Auto".to_string());
 default_fn!(default_font_family, String, "Source Han Sans SC".to_string());
 default_fn!(default_font_weight, String, "Bold".to_string());
 default_fn!(default_foreground_color_mode, String, "System".to_string());
@@ -564,6 +568,7 @@ impl Default for Appearance {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            settings_backend: "Auto".to_string(),
             ui_language: String::new(),
             enable_local_lyrics: true,
             player_settings: BTreeMap::new(),
@@ -1339,6 +1344,7 @@ fn config_path() -> PathBuf {
 
 /// 启动载入：读盘失败（无文件/损坏）用默认值；随后推进各运行原子量。
 pub fn load() {
+    start_external_watcher();
     let mut cfg = load_config_from(&config_path());
     for icon in cfg.player_icons.values_mut() {
         if icon.starts_with("data:image/") {
@@ -1375,6 +1381,24 @@ fn apply_atomics(cfg: &Config) {
 pub fn peek<R>(f: impl FnOnce(&Config) -> R) -> R {
     let cfg = slot().lock().unwrap();
     f(&cfg)
+}
+
+/// 外部进程（例如 CPUI 设置窗口）改写了 config.json 时重新载入并同步原子量。
+static WATCHER_STARTED: std::sync::Once = std::sync::Once::new();
+
+fn start_external_watcher() {
+    WATCHER_STARTED.call_once(|| {
+        let path = config_path();
+        let mut last = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        let _ = std::thread::Builder::new().name("config-watcher".into()).spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            let now = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+            if now != last {
+                last = now;
+                load();
+            }
+        });
+    });
 }
 
 /// 改访问：改完异步合并落盘（不持全局锁做磁盘 I/O）；`sync_atomics=true` 时同步推进原子量

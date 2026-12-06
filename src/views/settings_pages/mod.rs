@@ -9,9 +9,51 @@ pub mod spectrum;
 mod choice;
 use choice::choice;
 
-/// The application composes settings pages with the retained window state.
+/// 设置窗口入口：按配置在 GPUI 与 CPUI 后端之间选择。
+/// 默认 Auto 使用 GPUI；CPUI 在独立进程运行，避免两套事件循环互相抢占主线程。
 pub(crate) fn toggle_window(cx: &mut gpui_kit::App) {
+    let backend = crate::config::peek(|c| c.settings_backend.clone());
+    let use_cpui = backend.eq_ignore_ascii_case("Cpui")
+        || (backend.eq_ignore_ascii_case("Auto")
+            && std::env::var_os("TLR_SETTINGS_BACKEND")
+                .is_some_and(|v| v.to_string_lossy().eq_ignore_ascii_case("cpui")));
+    if use_cpui && launch_cpui_settings() {
+        return;
+    }
     crate::settings::toggle_window(cx, render_page);
+}
+
+fn launch_cpui_settings() -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    if RUNNING.swap(true, Ordering::SeqCst) {
+        return true;
+    }
+    let exe = match std::env::current_exe() {
+        Ok(path) => path,
+        Err(_) => {
+            RUNNING.store(false, Ordering::SeqCst);
+            return false;
+        }
+    };
+    let child = std::process::Command::new(exe)
+        .arg("--cpui-settings")
+        .stdin(std::process::Stdio::null())
+        .spawn();
+    match child {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+                RUNNING.store(false, Ordering::SeqCst);
+            });
+            true
+        }
+        Err(error) => {
+            crate::log_error!("launch CPUI settings failed: {error}");
+            RUNNING.store(false, Ordering::SeqCst);
+            false
+        }
+    }
 }
 
 fn render_page(
