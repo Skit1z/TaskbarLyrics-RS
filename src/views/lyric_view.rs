@@ -424,8 +424,9 @@ impl Row {
         } else {
             0.0
         };
+        let (align_mode, text_shadow) = cached_paint_prefs();
         let free = (viewport_w - content_w).max(0.0);
-        let align_offset = crate::config::peek(|c| match c.appearance.alignment.as_str() { "Center" => free / 2.0, "Right" => free, _ => 0.0 });
+        let align_offset = match align_mode { 1 => free / 2.0, 2 => free, _ => 0.0 };
         let origin = point(
             px(snap_pixel(f32::from(bounds.origin.x) + align_offset - scroll, device_scale)),
             px(snap_pixel(f32::from(bounds.origin.y) + self.y * scale, device_scale)),
@@ -435,7 +436,7 @@ impl Row {
         // rather than only its top edge, so small CJK text keeps stable strokes.
         let baseline = f32::from(origin.y + (line_height - probe.ascent - probe.descent) / 2.0 + probe.ascent);
         let origin = point(origin.x, origin.y + px(snap_pixel(baseline, device_scale) - baseline));
-        if crate::config::peek(|c| c.appearance.text_shadow) {
+        if text_shadow {
             let shadow = shape(window, &self.text, font_size, 0, (row_alpha as f32 * 0.20) as u8);
             let _ = shadow.paint(point(origin.x, origin.y + px(1.0 / device_scale)), line_height, gpui::TextAlign::Left, None, window, cx);
         }
@@ -456,21 +457,54 @@ impl Row {
             show_edge_fade, scan_head.is_some());
         // Paint each glyph once in a stripe. Two translucent copies (base + sung)
         // compound antialias coverage and darken/thicken the scan boundary.
-        let mut shapes: HashMap<(u32, u8), gpui::ShapedLine> = HashMap::new();
-        for stripe in stripes {
-            let alpha = (stripe.edge * row_alpha as f32).round() as u8;
-            if alpha == 0 { continue; }
-            let sung_color = mix_color(colors.secondary, colors.sung, self.promotion);
-            let color = mix_color(base_color, sung_color, stripe.scan);
-            let bounds = Bounds::from_corners(
-                point(px(stripe.x0), row_bounds.top()), point(px(stripe.x1), row_bounds.bottom()));
-            window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
-                let line = shapes.entry((color, alpha)).or_insert_with(|| shape(window, &self.text, font_size, color, alpha));
-                let _ = line.paint(origin, line_height, gpui::TextAlign::Left, None, window, cx);
-            });
+        // Reuse thread-local map and seed the already-shaped `probe` to avoid
+        // per-frame HashMap allocations and redundant base-color shaping.
+        thread_local! {
+            static SHAPE_SCRATCH: std::cell::RefCell<HashMap<(u32, u8), gpui::ShapedLine>> =
+                std::cell::RefCell::new(HashMap::with_capacity(16));
         }
+        let sung_color = mix_color(colors.secondary, colors.sung, self.promotion);
+        SHAPE_SCRATCH.with(|cell| {
+            let mut shapes = cell.borrow_mut();
+            shapes.clear();
+            shapes.insert((base_color, row_alpha), probe);
+            for stripe in stripes {
+                let alpha = (stripe.edge * row_alpha as f32).round() as u8;
+                if alpha == 0 { continue; }
+                let color = mix_color(base_color, sung_color, stripe.scan);
+                let bounds = Bounds::from_corners(
+                    point(px(stripe.x0), row_bounds.top()), point(px(stripe.x1), row_bounds.bottom()));
+                window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+                    let line = shapes.entry((color, alpha)).or_insert_with(|| shape(window, &self.text, font_size, color, alpha));
+                    let _ = line.paint(origin, line_height, gpui::TextAlign::Left, None, window, cx);
+                });
+            }
+            shapes.clear();
+        });
         overflow > 1.0
     }
+}
+
+fn cached_paint_prefs() -> (u8, bool) {
+    thread_local! {
+        static PREFS: std::cell::Cell<Option<(u64, u8, bool)>> = const { std::cell::Cell::new(None) };
+    }
+    let rev = crate::config::revision();
+    if let Some((old, align, shadow)) = PREFS.with(|c| c.get()) {
+        if old == rev {
+            return (align, shadow);
+        }
+    }
+    let (align, shadow) = crate::config::peek(|c| {
+        let align = match c.appearance.alignment.as_str() {
+            "Center" => 1,
+            "Right" => 2,
+            _ => 0,
+        };
+        (align, c.appearance.text_shadow)
+    });
+    PREFS.with(|c| c.set(Some((rev, align, shadow))));
+    (align, shadow)
 }
 
 fn mix_color(base: u32, sung: u32, amount: f32) -> u32 {

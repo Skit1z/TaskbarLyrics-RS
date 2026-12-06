@@ -214,9 +214,8 @@ fn run_capture_session() -> anyhow::Result<()> {
             if capture.GetNextPacketSize()? == 0 {
                 // With no new audio samples, do not repeat an FFT over the stale ring buffer.
                 if last_process.elapsed() >= std::time::Duration::from_millis(33) { decay_silence(); last_process = Instant::now(); }
-                std::thread::sleep(std::time::Duration::from_millis(10));
+                std::thread::sleep(std::time::Duration::from_millis(25));
                 continue;
-
             }
             let mut data = std::ptr::null_mut::<u8>();
             let mut frames = [0u32; 1];

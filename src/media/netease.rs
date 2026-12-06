@@ -97,6 +97,8 @@ pub(crate) fn client() -> &'static reqwest::Client {
         reqwest::Client::builder()
             .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) taskbar-lyrics-rs/0.1")
             .default_headers(headers)
+            .pool_max_idle_per_host(2)
+            .pool_idle_timeout(std::time::Duration::from_secs(30))
             .timeout(std::time::Duration::from_secs(8))
             .build()
             .expect("build reqwest client")
@@ -251,7 +253,7 @@ pub fn search_candidates_blocking(title: &str, artist: &str) -> Vec<Candidate> {
 // ===== 磁盘缓存（委托 crate::lyric_cache：TTL 过期 + LRU 淘汰 + parser/version 校验） =====
 
 const CACHE_PARSER: &str = "taskbar-lyrics-rs/netease";
-const MEMORY_CACHE_LIMIT: usize = 32;
+const MEMORY_CACHE_LIMIT: usize = 16;
 const SWEEP_EVERY_WRITES: u64 = 16;
 
 static CACHE_WRITE_COUNT: AtomicU64 = AtomicU64::new(0);

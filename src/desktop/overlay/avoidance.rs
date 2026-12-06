@@ -196,12 +196,13 @@ fn uia_occupancy_loop() {
                 }
             }
         }
-        // 显示变化时快速复查；稳态按 500ms 轮询，浮窗/关闭避让时退避至 1000ms。
-        let sleep_total_ms = if active { 500 } else { 1000 };
+        // 显示变化时快速复查；稳态按 500ms 轮询，浮窗/关闭避让时退避至 2000ms 减少唤醒。
+        let sleep_total_ms = if active { 500 } else { 2000 };
+        let step_ms = if active { 250 } else { 500 };
         let mut slept = 0;
         while slept < sleep_total_ms {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            slept += 100;
+            std::thread::sleep(std::time::Duration::from_millis(step_ms));
+            slept += step_ms;
             let curr_gen = TASKBAR_GENERATION.load(Ordering::Relaxed);
             if curr_gen != last_gen {
                 last_gen = curr_gen;
