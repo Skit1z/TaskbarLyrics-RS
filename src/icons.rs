@@ -125,18 +125,18 @@ pub fn apply_native_icon(hwnd: windows::Win32::Foundation::HWND) {
 pub fn import_player_icon(bytes: &[u8]) -> Result<String, String> {
     use sha2::Digest;
     if bytes.is_empty() || bytes.len() > 128 * 1024 {return Err("图标须小于等于 128 KB。".into());}
-    let format = image::guess_format(&bytes).map_err(|e| e.to_string())?;
+    let format = image::guess_format(bytes).map_err(|e| e.to_string())?;
     if !matches!(format, image::ImageFormat::Png | image::ImageFormat::Jpeg | image::ImageFormat::WebP) {return Err("支持 PNG、JPEG、WebP 图标。".into());}
     let reader = image::ImageReader::with_format(std::io::Cursor::new(&bytes), format);
     let (width, height) = reader.into_dimensions().map_err(|e| e.to_string())?;
     if width > 4096 || height > 4096 {return Err("图标尺寸不能超过 4096×4096。".into());}
-    let image = image::load_from_memory_with_format(&bytes, format).map_err(|e| e.to_string())?.thumbnail(128, 128);
+    let image = image::load_from_memory_with_format(bytes, format).map_err(|e| e.to_string())?.thumbnail(128, 128);
     #[cfg(test)]
     let directory = std::env::temp_dir().join(format!("taskbar-lyrics-unit-icons-{}", std::process::id()));
     #[cfg(not(test))]
     let directory = std::env::var_os("APPDATA").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir).join("taskbar-lyrics-rs/player-icons");
     std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
-    let file = directory.join(format!("{:x}.png", sha2::Sha256::digest(&bytes)));
+    let file = directory.join(format!("{:x}.png", sha2::Sha256::digest(bytes)));
     image.save(&file).map_err(|e| e.to_string())?;
     Ok(file.display().to_string())
 }

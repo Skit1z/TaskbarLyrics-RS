@@ -108,8 +108,6 @@ impl ControlPanel {
     }
 
     pub(super) fn set_open(&mut self, open: bool, cx: &mut Context<Self>) {
-        let _span = crate::panel_trace::Span::new("panel set_open");
-        crate::panel_trace::mark(format_args!("panel requested={open}"));
         if self.open_requested == open { return; }
         self.open_requested = open;
         self.presentation_generation = self.presentation_generation.wrapping_add(1);
@@ -209,7 +207,6 @@ pub(super) fn fmt_time(ms: u64) -> String {
 
 impl Render for ControlPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let _span = crate::panel_trace::Span::new("panel render");
         self.prepare_material(window.scale_factor(), cx);
         let now = Instant::now();
         if cx.reduce_motion() {
@@ -270,7 +267,6 @@ impl Render for ControlPanel {
         // Sample after preparation/native calls, so a slow first upload cannot
         // leave an already-expired animation displaying its initial opacity.
         let opacity = self.fade.value(Instant::now());
-        if crate::panel_trace::active() { crate::panel_trace::mark(format_args!("panel opacity={opacity:.4}")); }
         if self.native_visible {
             if (self.last_opacity - opacity).abs() > 0.0001 {
                 let entity = cx.entity().downgrade();

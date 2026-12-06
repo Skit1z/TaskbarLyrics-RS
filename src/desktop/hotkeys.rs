@@ -61,16 +61,6 @@ pub fn status_snapshot() -> [(MediaHotkeyAction, HotkeyRegistrationStatus); 9] {
     out
 }
 
-impl HotkeyRegistrationStatus {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Registered => "已注册",
-            Self::Occupied => "被占用",
-            Self::Invalid => "无效",
-        }
-    }
-}
-
 /// 当前生效的 9 条绑定（配置写回后由 `install()` 重新注册）。
 pub fn active_bindings() -> Vec<(MediaHotkeyAction, HotkeyBinding, String)> {
     let labels = crate::config::peek(|c| c.hotkey_bindings.clone());

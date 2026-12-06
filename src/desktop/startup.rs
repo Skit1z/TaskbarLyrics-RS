@@ -99,14 +99,6 @@ pub fn is_enabled() -> bool {
     registered_value().is_some()
 }
 
-/// 严格校验：自启命令行与当前可执行文件一致。
-pub fn is_enabled_strict() -> bool {
-    match (registered_value(), std::env::current_exe()) {
-        (Some(registered), Ok(exe)) => registered.trim() == command_line_for(&exe),
-        _ => false,
-    }
-}
-
 /// 自定义命令行写入自启项（供安装器/测试使用）。
 pub fn set_enabled_with(on: bool, command_line: &str) -> anyhow::Result<()> {
     let hkey = open_run().map_err(|e| anyhow::anyhow!("open Run key: {e:?}"))?;

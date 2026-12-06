@@ -317,78 +317,6 @@ impl Placement {
 
 impl LyricOverlay {
     /// Exercise the real prewarmed GPUI/native panel without changing settings.
-    pub fn smoke_panel(&mut self, cx: &mut Context<Self>) {
-        // Production creates the panel lazily on hover/click. Prepare it before
-        // recording the HWND whose reuse this diagnostic verifies.
-        self.prepare_panel(cx);
-        if let Some(handle) = self.panel {
-            let _ = handle.update(cx, |panel, window, _| {
-                let hidden = overlay::own_window(crate::PANEL_TITLE).is_some_and(|hwnd|
-                    !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd) }.as_bool());
-                let viewport = window.viewport_size();
-                let laid_out = (f32::from(viewport.width) - crate::PANEL_W_PX as f32).abs() <= 1.0
-                    && (f32::from(viewport.height) - crate::PANEL_H_PX as f32).abs() <= 1.0;
-                eprintln!("[smoke] prewarm_hidden={hidden} viewport={viewport:?}");
-                if !hidden || !laid_out || panel.native_visible { std::process::exit(1); }
-            });
-        }
-        cx.spawn(async move |this, cx| {
-            // Give the real media path a chance to supply album art; the earlier
-            // smoke test ended before its first upload and never checked fade completion.
-            for _ in 0..30 {
-                cx.background_executor().timer(Duration::from_millis(200)).await;
-                if this.update(cx, |s, _| s.panel_state.lock().unwrap().cover.is_some()).unwrap_or(false) { break; }
-            }
-            let original = overlay::own_window(crate::PANEL_TITLE).map(|h| h.0 as isize);
-            let mut ok = original.is_some();
-            let probe_enabled = std::env::args().any(|a| a == "--probe-panel");
-            let rounds = if std::env::args().any(|a| a == "--stress-panel") { 8 } else { 1 };
-            let mut probes = Vec::new();
-            for (step, wait_ms) in (0..rounds).flat_map(|_| [400, 300, 65, 65, 400, 300, 400, 1300]).enumerate() {
-                // Capture first open, reversal after rapid clicks, and reopening a
-                // fully hidden window. A frame callback alone cannot prove DWM
-                // has put the rendered pixels on screen.
-                let probe = if probe_enabled && [0, 4, 6].contains(&(step % 8)) {
-                    overlay::window_rect(crate::PANEL_TITLE).map(|(x, y, w, h)| crate::panel_probe::start((x, y, w, h + 52)))
-                } else { None };
-                let wait_ms = if probe.is_some() { 1500 } else { wait_ms };
-                let requested = Instant::now();
-                if let Some((signal, worker)) = probe {
-                    let _ = signal.send(requested);
-                    probes.push(worker);
-                }
-                let result = this.update(cx, |state, _| {
-                    let point = config::peek(|c| (6.0 + c.cover_size / 2.0) * c.scale_percent as f32 / 100.0 * state.device_scale);
-                    let sent = overlay::post_cover_click_for_smoke(point.round() as i32, point.round() as i32, step % 8 == 3);
-                    (state.panel, !state.panel_open, sent)
-                });
-                cx.background_executor().timer(Duration::from_millis(wait_ms)).await;
-                if let Ok((Some(handle), wanted, sent)) = result {
-                    let state = handle.update(cx, |panel, _, _| {
-                        (panel.open_requested, panel.native_visible, panel.last_paint, panel.full_presented,
-                            panel.presented_opacity, panel.presented_frames, panel.material_phase,
-                            panel.state.lock().unwrap().cover.is_some())
-                    });
-                    let reused = overlay::own_window(crate::PANEL_TITLE).map(|h| h.0 as isize) == original;
-                    if let Ok((actual, visible, paint, full, opacity, frames, material, cover)) = state {
-                        let first_ms = paint.filter(|p| *p >= requested).map(|p| p.duration_since(requested).as_millis());
-                        let complete_ms = full.filter(|p| *p >= requested).map(|p| p.duration_since(requested).as_millis());
-                        let complete = !wanted || wait_ms < 300 || complete_ms.is_some_and(|ms| ms < 350);
-                        let pass = sent && actual == wanted && reused && complete
-                            && (!wanted || (visible && first_ms.is_some_and(|ms| ms < 200)))
-                            && (wanted || wait_ms < 300 || !visible);
-                        ok &= pass;
-                        eprintln!("[smoke] step={step} wanted={wanted} visible={visible} reused={reused} material={material:?} cover={cover} first_ms={first_ms:?} complete_ms={complete_ms:?} opacity={opacity:.3} frames={frames} pass={pass}");
-                    } else { ok = false; }
-                } else { ok = false; }
-            }
-            for worker in probes { let _ = worker.join(); }
-            eprintln!("[smoke] panel_toggle_result={ok}");
-            if !ok { std::process::exit(1); }
-            let _ = this.update(cx, |_, cx| cx.quit());
-        }).detach();
-    }
-
     /// Isolated animation preview: no media commands, tray or window positioning.
     pub fn preview() -> Self {
         let mut view = Self::new();
@@ -663,16 +591,10 @@ impl LyricOverlay {
         self.sync_visibility(window, cx);
         let _ = self.position_overlay_native();
         cx.spawn_in(window, async move |this, cx| {
-            let mut previous = Instant::now();
             let mut idle_backoff = false;
             loop {
                 let interval = if idle_backoff { 200 } else { 50 };
                 cx.background_executor().timer(Duration::from_millis(interval)).await;
-                let now = Instant::now();
-                if !idle_backoff && now.duration_since(previous) > Duration::from_millis(150) {
-                    crate::panel_trace::mark(format_args!("UI heartbeat gap_ms={}", now.duration_since(previous).as_millis()));
-                }
-                previous = now;
                 let Ok(can_backoff) = this.update_in(cx, |state, window, cx| {
                     if state.replaced { return true; }
                     // 第二实例通过命名管道发来的激活请求：打开设置窗口。
@@ -1087,13 +1009,12 @@ impl LyricOverlay {
 
         if self.heartbeat_backoff || self.tick.is_multiple_of(2) { self.sync_visibility(window, cx); }
         self.sync_floating_lock();
-        if crate::floating_lock::take_embedded_cover_click() {
-            if !FLOATING_MODE.load(Ordering::SeqCst)
+        if crate::floating_lock::take_embedded_cover_click()
+            && !FLOATING_MODE.load(Ordering::SeqCst)
                 && config::peek(|c| c.enable_control_panel && c.control_panel_trigger_cover && c.control_panel_trigger_method != "Hover")
             {
                 self.toggle_panel(cx);
             }
-        }
         if !FLOATING_MODE.load(Ordering::SeqCst) && crate::floating_lock::cover_target_active() {
             let hovered = crate::floating_lock::hovered();
             if hovered != self.cover_hovered {
@@ -1514,7 +1435,7 @@ impl LyricOverlay {
     }
 
     fn desired_cover_spec(&self) -> Option<CoverSpec> {
-        if self.track.is_none() { return None; }
+        self.track.as_ref()?;
         config::peek(|c| {
             let panel = if c.floating_mode { c.enable_floating_control_panel } else { c.enable_control_panel };
             if !c.show_cover && !panel { return None; }
@@ -1659,14 +1580,7 @@ impl LyricOverlay {
     }
 
     fn toggle_panel(&mut self, cx: &mut Context<Self>) {
-        let _span = crate::panel_trace::Span::new("toggle panel");
         if !self.overlay_shown || !config::peek(|c| c.enable_control_panel) { return; }
-        if crate::panel_trace::enabled() && !self.panel_open && std::env::args().any(|a| a == "--capture-panel-clicks") {
-            if let Some((x, y, w, h)) = overlay::window_rect(crate::PANEL_TITLE) {
-                let (signal, _) = crate::panel_probe::start((x, y, w, h));
-                let _ = signal.send(Instant::now());
-            }
-        }
         self.prepare_panel(cx);
         let wanted = !self.panel_open;
         if wanted {

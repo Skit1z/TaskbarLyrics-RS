@@ -36,7 +36,6 @@ pub const CMD_TOGGLE_DISPLAY_MODE: u8 = 45;
 pub const CMD_OFFSET_BACKWARD: u8 = 11; // -0.1 秒
 pub const CMD_OFFSET_FORWARD: u8 = 12; // +0.1 秒
 pub const CMD_TOGGLE_SPECTRUM: u8 = 48;
-pub const CMD_NOTIFICATION: u8 = 49;
 
 pub static TRAY_CMD: AtomicU8 = AtomicU8::new(CMD_NONE);
 
@@ -159,8 +158,8 @@ pub fn show_balloon(title: &str, message: &str) -> bool {
         data.Anonymous = NOTIFYICONDATAW_0 { uTimeout: 5_000 };
         copy_wide(&mut data.szInfoTitle, &crate::i18n::text(title));
         copy_wide(&mut data.szInfo, &crate::i18n::text(message));
-        let ok = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool();
-        ok
+        
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool()
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -172,36 +171,6 @@ pub fn show_balloon(title: &str, message: &str) -> bool {
 /// 取走待展示通知（只取一次）。
 pub fn take_notification() -> Option<Notification> {
     PENDING_NOTIFICATION.lock().unwrap().take()
-}
-
-/// 菜单勾选态的纯快照，便于设置页/热键同步而不触碰 muda 的 Rc 句柄。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CheckState {
-    pub floating: bool,
-    pub translation: bool,
-    pub word_scan: bool,
-    pub spectrum_mode: u8,
-}
-
-/// 从原子量（唯一事实来源）读取当前勾选态。
-pub fn checks() -> CheckState {
-    use crate::playback_state as ui;
-    CheckState {
-        floating: ui::FLOATING_MODE.load(Ordering::SeqCst),
-        translation: ui::SHOW_TRANSLATION.load(Ordering::SeqCst),
-        word_scan: ui::WORD_SCAN_ON.load(Ordering::SeqCst),
-        spectrum_mode: ui::SPECTRUM_MODE.load(Ordering::SeqCst),
-    }
-}
-
-/// 主线程调用：把给定的勾选态写入原子量并回写菜单。公开的勾选态同步入口。
-pub fn sync_checks_from(state: CheckState) {
-    use crate::playback_state as ui;
-    ui::FLOATING_MODE.store(state.floating, Ordering::SeqCst);
-    ui::SHOW_TRANSLATION.store(state.translation, Ordering::SeqCst);
-    ui::WORD_SCAN_ON.store(state.word_scan, Ordering::SeqCst);
-    ui::SPECTRUM_MODE.store(state.spectrum_mode.min(3), Ordering::SeqCst);
-    sync_checks();
 }
 
 /// 菜单 id → 频谱模式（0..3）。
@@ -229,11 +198,6 @@ pub fn offset_code_for_id(id: &str) -> u8 {
 /// 发布托盘命令（供热键/设置页复用的统一入口）。
 pub fn post_command(cmd: u8) {
     TRAY_CMD.store(cmd, Ordering::SeqCst);
-}
-
-/// 取走并清空当前托盘命令。
-pub fn take_command() -> u8 {
-    TRAY_CMD.swap(CMD_NONE, Ordering::SeqCst)
 }
 
 /// 托盘菜单项句柄（Rc，仅主线程触碰——gpui 轮询/托盘事件都在主线程）。

@@ -236,8 +236,8 @@ pub fn sync_for(title: &str, visible: bool, dpi: f32, floating_lock: Option<bool
                 hit != target.hwnd
                     && (hit == owner || GetAncestor(hit, GA_ROOT) == GetAncestor(owner, GA_ROOT))
             };
-            if !visible || target.rect != Some(bounds) || covered_by_taskbar {
-                if SetWindowPos(
+            if (!visible || target.rect != Some(bounds) || covered_by_taskbar)
+                && SetWindowPos(
                     target.hwnd,
                     if floating { None } else { Some(HWND_TOPMOST) },
                     x,
@@ -256,7 +256,6 @@ pub fn sync_for(title: &str, visible: bool, dpi: f32, floating_lock: Option<bool
                 {
                     target.rect = Some(bounds);
                 }
-            }
             if floating {
                 crate::overlay::order_floating_controls(target.hwnd, owner);
             }
@@ -270,14 +269,19 @@ mod tests {
 
     #[test]
     fn embedded_mode_is_click_through_unless_lyrics_trigger_is_enabled() {
-        let mut cfg = crate::config::Config::default();
-        cfg.floating_mode = false;
-        cfg.enable_control_panel = true;
-        cfg.control_panel_trigger_cover = true;
-        cfg.control_panel_trigger_lyrics = false;
+        let cfg = crate::config::Config {
+            floating_mode: false,
+            enable_control_panel: true,
+            control_panel_trigger_cover: true,
+            control_panel_trigger_lyrics: false,
+            ..crate::config::Config::default()
+        };
         assert!(wants_click_through(&cfg));
 
-        cfg.control_panel_trigger_lyrics = true;
+        let mut cfg = crate::config::Config {
+            control_panel_trigger_lyrics: true,
+            ..cfg
+        };
         assert!(!wants_click_through(&cfg));
 
         cfg.enable_control_panel = false;

@@ -14,7 +14,6 @@ use gpui_kit::{
 use crate::config::{SpectrumParam, SPECTRUM_PARAMS};
 use crate::settings::SettingsWindow;
 
-const CARD_BG: u32 = 0x232323;
 const CARD_BORDER: u32 = 0x333333;
 const TEXT_MAIN: u32 = 0xF4F4F5;
 const TEXT_SUB: u32 = 0x9A9A9A;
@@ -142,13 +141,7 @@ fn group_description(group: &str) -> &'static str {
     }
 }
 
-fn card() -> gpui::Div {
-    gpui::div()
-        .rounded(px(8.0))
-        .border_1()
-        .border_color(rgba((CARD_BORDER << 8) | 0xFF))
-        .bg(rgb(CARD_BG))
-}
+use super::card_base as card;
 
 fn apply_preset(
     index: usize,

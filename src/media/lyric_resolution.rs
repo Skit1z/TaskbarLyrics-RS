@@ -62,19 +62,14 @@ pub enum ResolutionStatus {
 
 #[derive(Debug, Clone)]
 pub struct ResolutionReport {
+    #[allow(dead_code)]
     pub status: ResolutionStatus,
     pub best: Option<SourceHit>,
     /// 是否因高分候选提前终止了其他源。
+    #[allow(dead_code)]
     pub early_stop: bool,
-    pub attempts: Vec<SourceAttempt>,
-    pub elapsed_ms: u64,
+    #[allow(dead_code)]
     pub notes: Vec<String>,
-}
-
-impl ResolutionReport {
-    pub fn best_lyrics(&self) -> Option<&crate::lyrics::Lyrics> {
-        self.best.as_ref().map(|hit| &hit.lyrics)
-    }
 }
 
 // ===== 可测试的纯状态机 =====
@@ -214,12 +209,11 @@ impl ResolutionState {
         if self.timed_out_sources > 0 {
             notes.push(format!("{} 个源超时", self.timed_out_sources));
         }
+        let _ = elapsed_ms;
         ResolutionReport {
             status,
             best: self.best,
             early_stop: self.early_stop,
-            attempts: self.attempts,
-            elapsed_ms,
             notes,
         }
     }
@@ -364,13 +358,6 @@ pub fn resolve_online_blocking(query: SearchQuery, sources: &[LyricSource]) -> R
         });
     }
     runtime().block_on(resolve_online(query, sources))
-}
-
-/// 默认入口：并发查询全部信任源，返回最佳歌词（若分数达标）。
-pub fn best_lyrics_blocking(title: &str, artist: &str, duration_ms: u64) -> Option<SourceHit> {
-    let query = SearchQuery::new(title, artist, duration_ms);
-    resolve_online_blocking(query, &LyricSource::ALL)
-        .best
 }
 
 struct FetchOutcome {

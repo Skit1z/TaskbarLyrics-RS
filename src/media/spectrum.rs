@@ -1,3 +1,4 @@
+#![allow(clippy::items_after_test_module)]
 //! 频谱：WASAPI 环回采集默认输出设备 → FFT → 对数频带映射 → 自适应峰值 / 噪声门 /
 //! 输出曲线 → 后端与前端两段 attack-release → 共享条值（覆盖层渲染 + 调试窗口）。
 //! 23 个参数全部来自 `config::SpectrumTuningParams`（对齐原版 SpectrumTuningSettings），
@@ -488,93 +489,6 @@ fn process_frame(samples: &[f32], sample_rate: u32) {
     *ADAPTIVE_PEAK.lock().unwrap() = adaptive;
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn fft_workspace_reuses_buffers_and_resolves_the_known_sine_bin() {
-        let input: Vec<f32> = (0..512).map(|i| (2.0*std::f32::consts::PI*16.0*i as f32/512.0).sin()).collect();
-        let mut workspace = FftWorkspace::default();
-        let spectrum = workspace.calculate(&input);
-        let peak = spectrum.iter().enumerate().max_by(|a,b| a.1.total_cmp(b.1)).unwrap().0;
-        assert_eq!(peak,16);
-        assert!((spectrum[16]-0.5).abs() < 0.01);
-        let buffers = (workspace.re.as_ptr(), workspace.im.as_ptr(), workspace.hann.as_ptr(), workspace.mags.as_ptr());
-        workspace.calculate(&input);
-        assert_eq!(buffers, (workspace.re.as_ptr(), workspace.im.as_ptr(), workspace.hann.as_ptr(), workspace.mags.as_ptr()));
-    }
-
-    #[test]
-    fn fft_of_sine_peaks_at_right_bin() {
-        let n = 256;
-        let freq_cycles = 16; // bin 16
-        let mut re: Vec<f32> = (0..n)
-            .map(|i| (2.0 * std::f32::consts::PI * freq_cycles as f32 * i as f32 / n as f32).sin())
-            .collect();
-        let mut im = vec![0.0f32; n];
-        fft_inplace(&mut re, &mut im);
-        let mags: Vec<f32> = (0..n / 2)
-            .map(|i| (re[i] * re[i] + im[i] * im[i]).sqrt())
-            .collect();
-        let peak = mags
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
-            .map(|(i, _)| i)
-            .unwrap();
-        assert!(peak == 16 || peak == 15 || peak == 17, "peak bin {peak}");
-    }
-
-    #[test]
-    fn band_mapping_covers_log_range() {
-        let edges = band_edges(8, 28.0, 4000.0, 0.0);
-        assert_eq!(edges.len(), 8);
-        assert!((edges.first().unwrap().0 - 28.0).abs() < 1e-6);
-        assert!((edges.last().unwrap().1 - 4000.0).abs() < 1e-6);
-        for pair in edges.windows(2) {
-            assert!((pair[0].1 - pair[1].0).abs() < 1e-6);
-        }
-        // 偏置为正时低频段被压缩、高频段被拉宽（与原版 2^bias 一致）
-        let biased = band_edges(8, 28.0, 4000.0, 1.0);
-        assert!(biased[0].1 < edges[0].1);
-    }
-
-    #[test]
-    fn backend_bars_apply_peak_noise_curve_and_bar_count() {
-        let mut t = crate::config::clamp_spectrum(&crate::config::Config::default());
-        let mags = vec![0.08f32; 1025];
-        let mut peak = 0.06;
-        let normal = backend_bars(&mags, 48_000, &t, &mut peak);
-        assert_eq!(normal.len(), 32);
-        assert!(normal.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
-
-        let mut gated = t;
-        gated.noise_floor = 0.25;
-        let with_gate = backend_bars(&mags, 48_000, &gated, &mut peak);
-        assert!(with_gate.iter().zip(&normal).all(|(a, b)| a <= b));
-
-        let mut curved = t;
-        curved.output_curve = 0.25;
-        let with_curve = backend_bars(&mags, 48_000, &curved, &mut peak);
-        assert!(with_curve.iter().zip(&normal).all(|(a, b)| a >= b));
-
-        t.bar_count = 8;
-        t.min_frequency = 20.0;
-        t.max_frequency = 20_000.0;
-        assert_eq!(backend_bars(&mags, 48_000, &t, &mut peak).len(), 8);
-    }
-
-    #[test]
-    fn attack_and_release_use_configured_rates() {
-        let mut current = vec![0.0f32, 1.0];
-        let target = vec![1.0f32, 0.0];
-        smooth_bars(&mut current, &target, 0.5, 0.1);
-        assert!((current[0] - 0.5).abs() < 1e-6);
-        assert!((current[1] - 0.9).abs() < 1e-6);
-    }
-}
-
 // ===== 频谱调试窗口（托盘"频谱调试"，原版 SpectrumTuningWindow 对位） =====
 
 use gpui_kit as gpui;
@@ -831,5 +745,92 @@ pub fn toggle_debug_window(cx: &mut gpui::App) {
         cx.new(|cx| SpectrumDebug::new(window, cx))
     }) {
         unsafe { DEBUG_HANDLE = Some(handle) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fft_workspace_reuses_buffers_and_resolves_the_known_sine_bin() {
+        let input: Vec<f32> = (0..512).map(|i| (2.0*std::f32::consts::PI*16.0*i as f32/512.0).sin()).collect();
+        let mut workspace = FftWorkspace::default();
+        let spectrum = workspace.calculate(&input);
+        let peak = spectrum.iter().enumerate().max_by(|a,b| a.1.total_cmp(b.1)).unwrap().0;
+        assert_eq!(peak,16);
+        assert!((spectrum[16]-0.5).abs() < 0.01);
+        let buffers = (workspace.re.as_ptr(), workspace.im.as_ptr(), workspace.hann.as_ptr(), workspace.mags.as_ptr());
+        workspace.calculate(&input);
+        assert_eq!(buffers, (workspace.re.as_ptr(), workspace.im.as_ptr(), workspace.hann.as_ptr(), workspace.mags.as_ptr()));
+    }
+
+    #[test]
+    fn fft_of_sine_peaks_at_right_bin() {
+        let n = 256;
+        let freq_cycles = 16; // bin 16
+        let mut re: Vec<f32> = (0..n)
+            .map(|i| (2.0 * std::f32::consts::PI * freq_cycles as f32 * i as f32 / n as f32).sin())
+            .collect();
+        let mut im = vec![0.0f32; n];
+        fft_inplace(&mut re, &mut im);
+        let mags: Vec<f32> = (0..n / 2)
+            .map(|i| (re[i] * re[i] + im[i] * im[i]).sqrt())
+            .collect();
+        let peak = mags
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+            .map(|(i, _)| i)
+            .unwrap();
+        assert!(peak == 16 || peak == 15 || peak == 17, "peak bin {peak}");
+    }
+
+    #[test]
+    fn band_mapping_covers_log_range() {
+        let edges = band_edges(8, 28.0, 4000.0, 0.0);
+        assert_eq!(edges.len(), 8);
+        assert!((edges.first().unwrap().0 - 28.0).abs() < 1e-6);
+        assert!((edges.last().unwrap().1 - 4000.0).abs() < 1e-6);
+        for pair in edges.windows(2) {
+            assert!((pair[0].1 - pair[1].0).abs() < 1e-6);
+        }
+        // 偏置为正时低频段被压缩、高频段被拉宽（与原版 2^bias 一致）
+        let biased = band_edges(8, 28.0, 4000.0, 1.0);
+        assert!(biased[0].1 < edges[0].1);
+    }
+
+    #[test]
+    fn backend_bars_apply_peak_noise_curve_and_bar_count() {
+        let mut t = crate::config::clamp_spectrum(&crate::config::Config::default());
+        let mags = vec![0.08f32; 1025];
+        let mut peak = 0.06;
+        let normal = backend_bars(&mags, 48_000, &t, &mut peak);
+        assert_eq!(normal.len(), 32);
+        assert!(normal.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+
+        let mut gated = t;
+        gated.noise_floor = 0.25;
+        let with_gate = backend_bars(&mags, 48_000, &gated, &mut peak);
+        assert!(with_gate.iter().zip(&normal).all(|(a, b)| a <= b));
+
+        let mut curved = t;
+        curved.output_curve = 0.25;
+        let with_curve = backend_bars(&mags, 48_000, &curved, &mut peak);
+        assert!(with_curve.iter().zip(&normal).all(|(a, b)| a >= b));
+
+        t.bar_count = 8;
+        t.min_frequency = 20.0;
+        t.max_frequency = 20_000.0;
+        assert_eq!(backend_bars(&mags, 48_000, &t, &mut peak).len(), 8);
+    }
+
+    #[test]
+    fn attack_and_release_use_configured_rates() {
+        let mut current = vec![0.0f32, 1.0];
+        let target = vec![1.0f32, 0.0];
+        smooth_bars(&mut current, &target, 0.5, 0.1);
+        assert!((current[0] - 0.5).abs() < 1e-6);
+        assert!((current[1] - 0.9).abs() < 1e-6);
     }
 }

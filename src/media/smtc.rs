@@ -22,8 +22,6 @@ pub enum MediaCmd {
     Toggle,
     Next,
     Prev,
-    /// 相对当前进度的 seek（毫秒，可为负数）；仅新增，不改变旧三个变体的语义。
-    SeekRelative(i64),
 }
 
 /// 设置页来源优先级展示用：当前会话 AppId 快照（SettingsWindow 每 2s 刷新）
@@ -118,6 +116,7 @@ pub fn is_blocked_system_source(app_id: &str) -> bool {
 }
 
 /// 设置页来源列表展示名：取 `!` 之后的包名并去掉 .exe。
+#[cfg(test)]
 pub fn player_display_name(app_id: &str) -> String {
     let id = app_id.trim();
     let tail = id.rsplit_once('!').map(|(_, tail)| tail).unwrap_or(id);
@@ -253,6 +252,7 @@ pub struct TimelineInput {
 }
 
 impl TimelineInput {
+    #[cfg(test)]
     pub fn new(source: &str, raw_ms: u64, age_ms: u64, duration_ms: Option<u64>) -> Self {
         Self {
             source: source.to_string(),
@@ -267,6 +267,7 @@ impl TimelineInput {
 }
 
 pub trait TimelinePositionStrategy: Send {
+    #[allow(dead_code)]
     fn name(&self) -> &'static str;
     fn can_apply(&self, source: &str) -> bool;
     fn extrapolate(&mut self, input: &TimelineInput) -> u64;
@@ -523,6 +524,7 @@ impl TimelinePositionStrategy for AppleMusicTimelinePositionStrategy {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TimelineStrategyKind {
     Default,
@@ -542,6 +544,7 @@ impl Default for TimelineStrategy {
 }
 
 impl TimelineStrategy {
+    #[cfg(test)]
     pub fn kind(&self) -> TimelineStrategyKind {
         match self {
             Self::Default(_) => TimelineStrategyKind::Default,
@@ -665,18 +668,6 @@ impl TimelineStrategyRegistry {
         let mut state = self.state.lock().unwrap();
         state.strategy.on_seek(target_ms);
         state.last_position = Some(target_ms);
-    }
-
-    pub fn reset(&self) {
-        let mut state = self.state.lock().unwrap();
-        state.strategy.reset();
-        state.last_position = None;
-        state.last_identity.clear();
-        state.was_playing = false;
-    }
-
-    pub fn strategy_name(&self) -> &'static str {
-        self.state.lock().unwrap().strategy.name()
     }
 }
 
@@ -991,7 +982,7 @@ impl Smtc {
         let (session, source) = {
             let mut polls = self.polls.lock().unwrap();
             *polls = polls.wrapping_add(1);
-            if *polls % ENUM_SESSIONS_EVERY == 0 {
+            if (*polls).is_multiple_of(ENUM_SESSIONS_EVERY) {
                 return None;
             }
             let cache = self.cache.lock().unwrap();
@@ -1145,38 +1136,6 @@ impl Smtc {
             MediaCmd::Toggle => session.TryTogglePlayPauseAsync(),
             MediaCmd::Next => session.TrySkipNextAsync(),
             MediaCmd::Prev => session.TrySkipPreviousAsync(),
-            MediaCmd::SeekRelative(delta_ms) => {
-                if !self.seek_supported() {
-                    return;
-                }
-                let Ok(timeline) = session.GetTimelineProperties() else { return };
-                let raw = timeline.Position().map(|p| (p.Duration / 10_000).max(0) as u64).unwrap_or(0);
-                let age = timeline_age_ms(&timeline);
-                let playing = session
-                    .GetPlaybackInfo()
-                    .ok()
-                    .and_then(|info| info.PlaybackStatus().ok())
-                    .is_some_and(|s| {
-                        matches!(s, GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
-                    });
-                let current = extrapolate_position(raw, playing, age) as i64;
-                let target = (current.saturating_add(delta_ms)).max(0) as u64;
-                let end = timeline
-                    .EndTime()
-                    .ok()
-                    .filter(|e| e.Duration > 0)
-                    .map(|e| (e.Duration / 10_000).max(0) as u64);
-                let target = match end {
-                    Some(end) => target.min(end),
-                    None => target,
-                };
-                if let Ok(op) = session.TryChangePlaybackPositionAsync((target * 10_000) as i64) {
-                    if op.into_future().await.unwrap_or(false) {
-                        self.timeline.notify_seek(target);
-                    }
-                }
-                return;
-            }
         };
         if let Ok(op) = op {
             let _ = op.into_future().await;

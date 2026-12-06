@@ -32,8 +32,6 @@ struct LocalAppearance {
     text_shadow: bool,
     advanced_open: bool,
     background_open: bool,
-    demo_tick: u32,
-    open_dropdown: Option<&'static str>,
 }
 
 impl Default for LocalAppearance {
@@ -49,8 +47,6 @@ impl Default for LocalAppearance {
             text_shadow: true,
             advanced_open: false,
             background_open: false,
-            demo_tick: 0,
-            open_dropdown: None,
         }
     }
 }
@@ -145,61 +141,7 @@ fn build_appearance_controls(cx: &mut Context<SettingsWindow>) -> settings::Page
 // 视觉控件
 // ============================================================================
 
-fn card_base() -> gpui_kit::Div {
-    let c = settings::colors();
-    div()
-        .p_3()
-        .rounded(px(9.0))
-        .border_1()
-        .border_color(rgba(c.card_border << 8 | 0xFF))
-        .bg(rgb(c.card_bg))
-}
-
-fn section_head(title: &'static str, desc: &'static str) -> gpui_kit::AnyElement {
-    div()
-        .flex()
-        .flex_col()
-        .gap_0p5()
-        .child(div().text_size(px(12.5)).child(crate::i18n::text(title)))
-        .child(
-            div()
-                .text_size(px(10.5))
-                .text_color(rgb(settings::colors().text_sub))
-                .child(crate::i18n::text(desc)),
-        )
-        .into_any_element()
-}
-
-fn setting_row(
-    label: &'static str,
-    desc: &'static str,
-    control: gpui_kit::AnyElement,
-) -> gpui_kit::AnyElement {
-    div()
-        .flex()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .justify_between()
-        .gap_3()
-        .py_2()
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_0p5()
-                .min_w_0()
-                .child(div().text_size(px(12.0)).child(crate::i18n::text(label)))
-                .child(
-                    div()
-                        .text_size(px(10.5))
-                        .text_color(rgb(settings::colors().text_sub))
-                        .child(crate::i18n::text(desc)),
-                ),
-        )
-        .child(control)
-        .into_any_element()
-}
+use super::{card_base, section_head, setting_row};
 
 #[track_caller]
 fn ghost_button(label: &'static str, cx: &mut Context<SettingsWindow>, on_click: Arc<dyn Fn() + Send + Sync>) -> gpui_kit::AnyElement {
@@ -1710,8 +1652,7 @@ pub(crate) fn display_page(cx: &mut Context<SettingsWindow>) -> gpui_kit::AnyEle
                                     "主显示器 · 系统默认"
                                 } else {
                                     if checked { "已启用" } else { "未启用" }
-                                }
-                                .to_string())),
+                                })),
                         ),
                 )
                 .child(

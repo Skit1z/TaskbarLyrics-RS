@@ -338,10 +338,6 @@ pub fn sweep(dir: &Path, policy: &CachePolicy, now: u64) -> Vec<String> {
     victims
 }
 
-pub fn delete_key(dir: &Path, key: &str) -> bool {
-    std::fs::remove_file(dir.join(cache_file_name(key))).is_ok()
-}
-
 /// 清空目录内所有缓存文件，返回删除数量。
 pub fn clear(dir: &Path) -> usize {
     list_entries(dir)

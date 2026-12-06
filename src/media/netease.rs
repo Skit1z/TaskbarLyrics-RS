@@ -56,8 +56,6 @@ pub struct Candidate {
     pub artist: String,
     /// 匹配分（0..100）；UI 可展示，取词链据此排序。
     pub score: i32,
-    /// 候选时长（毫秒，0 表示接口未提供）。
-    pub duration_ms: u64,
     /// 命中该候选的搜索变体 id（exact / normalized / ...）。
     pub variant: String,
 }
@@ -66,33 +64,14 @@ pub struct Candidate {
 pub struct MatchState {
     pub title: String,
     pub artist: String,
-    /// "搜索中…" / "共 N 个候选" / "搜索失败"
-    pub status: String,
     pub candidates: Vec<Candidate>,
 }
 
 pub static MATCH_STATE: Mutex<MatchState> = Mutex::new(MatchState {
     title: String::new(),
     artist: String::new(),
-    status: String::new(),
     candidates: Vec::new(),
 });
-
-/// ui 轮询在候选搜索完成后调用。
-pub fn set_match_state(title: &str, artist: &str, candidates: Vec<Candidate>) {
-    let mut st = MATCH_STATE.lock().unwrap();
-    st.title = title.to_string();
-    st.artist = artist.to_string();
-    st.status = if candidates.is_empty() {
-        "没有搜索到候选".to_string()
-    } else {
-        format!(
-            "共 {} 个候选，已按匹配度排序；点击右侧\"使用\"记住该匹配",
-            candidates.len()
-        )
-    };
-    st.candidates = candidates;
-}
 
 pub(crate) fn runtime() -> &'static tokio::runtime::Runtime {
     RUNTIME.get_or_init(|| {
@@ -317,9 +296,6 @@ fn insert_memory(cache: &mut HashMap<String, MemoryEntry>, key: String, entry: M
     cache.insert(key, entry);
 }
 
-fn store_cache(key: &str, lyrics: Arc<Lyrics>, song_id: Option<u64>) {
-    store_cache_from(key, lyrics, song_id, "Netease");
-}
 pub(crate) fn store_cache_from(key: &str, lyrics: Arc<Lyrics>, song_id: Option<u64>, source: &str) {
     let entry = MemoryEntry {
         source: source.to_string(),
@@ -360,6 +336,7 @@ pub fn disk_cache_dir() -> PathBuf {
     crate::lyric_cache::disk_cache_dir()
 }
 
+#[cfg(test)]
 fn cache_file_name(key: &str) -> String {
     crate::lyric_cache::cache_file_name(key)
 }
@@ -419,10 +396,6 @@ fn cache_id_conflicts(cached: Option<u64>, remembered: Option<u64>) -> bool {
 pub fn source_for(lyrics: &Arc<Lyrics>) -> String {
     LYRICS_CACHE.lock().unwrap().values().find(|entry| Arc::ptr_eq(&entry.lyrics, lyrics))
         .map(|entry| entry.source.clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| "Unknown".into())
-}
-
-pub fn cache_put(key: String, lyrics: Arc<Lyrics>) {
-    store_cache(&key, lyrics, None);
 }
 
 /// 高级页"清除缓存"：清空内存缓存及磁盘上的歌词缓存文件。
@@ -590,13 +563,6 @@ pub fn local_lyrics_dir() -> PathBuf {
                 .map(|home| PathBuf::from(home).join("Documents").join("TaskbarLyrics"))
                 .unwrap_or_else(|_| std::env::temp_dir().join("TaskbarLyrics"))
         })
-}
-
-/// 确保目录存在并返回路径（设置页"打开文件夹"用）。
-pub fn ensure_local_dir() -> PathBuf {
-    let dir = local_lyrics_dir();
-    let _ = std::fs::create_dir_all(&dir);
-    dir
 }
 
 /// 归一化文件名匹配键：小写、去空白。
@@ -1303,7 +1269,6 @@ pub(crate) fn collect_candidates(
                 name: song.name.clone(),
                 artist: song.artist_names(),
                 score,
-                duration_ms: song.duration,
                 variant: variant.clone(),
             };
             let replace = by_id

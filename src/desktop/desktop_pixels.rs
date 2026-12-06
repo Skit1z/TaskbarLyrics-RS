@@ -60,7 +60,7 @@ pub(crate) fn capture_bgra(x: i32, y: i32, width: i32, height: i32) -> Option<im
                         (width * height * 4) as usize,
                     );
                     let mut pixels = bytes.to_vec();
-                    for pixel in pixels.chunks_exact_mut(4) {
+                    for pixel in pixels.as_chunks_mut::<4>().0 {
                         pixel[3] = 255;
                     }
                     image::RgbaImage::from_raw(width as u32, height as u32, pixels)

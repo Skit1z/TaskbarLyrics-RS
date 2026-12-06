@@ -35,6 +35,7 @@ pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
 }
 
 /// 严格 UTF-8 优先，失败后用 GBK（code page 936）回退；兼容 UTF-8/UTF-16 BOM。
+#[cfg(test)]
 pub fn decode_text(bytes: &[u8]) -> String {
     if let Ok(text) = std::str::from_utf8(bytes) {
         return text.strip_prefix('\u{feff}').unwrap_or(text).to_string();

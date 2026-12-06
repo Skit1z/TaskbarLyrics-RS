@@ -43,7 +43,6 @@ pub enum PlaceResult {
 
 /// 显示/隐藏标题为 `title` 的窗口（托盘"显示/隐藏歌词"）。
 pub fn set_visible(title: &str, visible: bool) {
-    let _span = crate::panel_trace::Span::new(if visible { "native show" } else { "native hide" });
     let Some(hwnd) = find_own_window(title) else { return };
     unsafe {
         let _ = ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
@@ -52,7 +51,6 @@ pub fn set_visible(title: &str, visible: bool) {
 
 /// 显示弹出窗口并重申 `HWND_TOPMOST` Z 序（避免点击任务栏后控制面板被压在后面）。
 pub fn show_topmost(title: &str) {
-    let _span = crate::panel_trace::Span::new("native show topmost");
     let Some(hwnd) = valid_own_window(title) else { return };
     unsafe {
         let _ = SetWindowPos(
@@ -228,25 +226,6 @@ pub fn taskbar_rect() -> Option<RECT> {
     })
 }
 
-/// 把标题为 `title` 的窗口贴到任务栏左侧（歌词主窗口）。
-/// 每次调用都重新对齐任务栏位置并重申置顶（托盘弹层等把 z 序压下去时自愈）。
-pub fn apply_overlay(title: &str, width_px: i32) -> bool {
-    let Some(rect) = taskbar_rect() else { return false };
-    let Some(hwnd) = valid_own_window(title) else { return false };
-
-    let bar_w = rect.right - rect.left;
-    let bar_h = rect.bottom - rect.top;
-    let horizontal = bar_w >= bar_h;
-    let (x, y, w, h) = if horizontal {
-        (rect.left, rect.top, width_px.min(bar_w), bar_h)
-    } else {
-        (rect.right.max(0), 0, width_px, bar_h.max(48))
-    };
-
-    place_window(hwnd, x, y, w, h, true);
-    true
-}
-
 /// 把 `title` 窗口放到任意物理矩形，保留显隐状态；打开由调用方显式控制。
 pub fn apply_window_rect(title: &str, x: i32, y: i32, w: i32, h: i32) -> bool {
     let Some(hwnd) = valid_own_window(title) else { return false };
@@ -345,21 +324,6 @@ pub(crate) fn request_overlay_frame(title: &str) {
     }
 }
 
-/// Diagnostic input stays within this process's own lyric HWND.
-pub(crate) fn post_cover_click_for_smoke(x: i32, y: i32, double: bool) -> bool {
-    let Some(hwnd) = own_window(crate::OVERLAY_TITLE) else { return false; };
-    let position = LPARAM(((x as u32 & 0xffff) | ((y as u32 & 0xffff) << 16)) as isize);
-    unsafe {
-        use windows::Win32::UI::WindowsAndMessaging::*;
-        // Include native activation negotiation; the old message-only test
-        // skipped the backend's MA_ACTIVATE override entirely.
-        let activated = SendMessageW(hwnd, WM_MOUSEACTIVATE, Some(WPARAM(0)), Some(LPARAM((WM_LBUTTONDOWN as isize) << 16 | HTCLIENT as isize)));
-        activated.0 == MA_NOACTIVATE as isize
-            && PostMessageW(Some(hwnd), if double { WM_LBUTTONDBLCLK } else { WM_LBUTTONDOWN }, WPARAM(1), position).is_ok()
-            && PostMessageW(Some(hwnd), windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONUP, WPARAM(0), position).is_ok()
-    }
-}
-
 /// Embed the real HWND in Explorer; floating mode uses a fresh top-level window.
 /// Returns `NeedsRecreation` when leaving an established cross-process embedding
 /// (to floating mode or to a different taskbar HWND), because Windows permanently
@@ -403,7 +367,7 @@ pub fn place_lyrics(
         windows::Win32::UI::WindowsAndMessaging::SetPropW(
             hwnd,
             windows::core::w!("GPUI.BackgroundFramePacing"),
-            Some(windows::Win32::Foundation::HANDLE(1_usize as *mut _)),
+            Some(windows::Win32::Foundation::HANDLE(std::ptr::dangling_mut())),
         )
     };
     let mut point = POINT { x, y };
@@ -601,8 +565,8 @@ fn restore_taskbar_child_order(hwnd: HWND, parent: HWND) {
             }
             let mut pid = 0u32;
             GetWindowThreadProcessId(curr, Some(&mut pid));
-            if pid == parent_pid && IsWindowVisible(curr).as_bool() {
-                if window_class(curr) == "Windows.UI.Composition.DesktopWindowContentBridge" {
+            if pid == parent_pid && IsWindowVisible(curr).as_bool()
+                && window_class(curr) == "Windows.UI.Composition.DesktopWindowContentBridge" {
                     let mut sib_rect = RECT::default();
                     if GetWindowRect(curr, &mut sib_rect).is_ok()
                         && intersection_area(window_rect, sib_rect) > 0
@@ -623,7 +587,6 @@ fn restore_taskbar_child_order(hwnd: HWND, parent: HWND) {
                         return;
                     }
                 }
-            }
             sibling = GetWindow(curr, GW_HWNDPREV).ok();
         }
     }
@@ -896,7 +859,7 @@ fn native_lyric_paint_limits_each_window_independently() {
     use std::time::{Duration, Instant};
 
     let now = Instant::now();
-    let first = HWND(1_usize as *mut _);
+    let first = HWND(std::ptr::dangling_mut());
     let second = HWND(2_usize as *mut _);
     assert!(accept_native_lyric_paint(first, now));
     assert!(!accept_native_lyric_paint(first, now + Duration::from_millis(5)));
@@ -909,17 +872,12 @@ unsafe extern "system" fn nonactivating_proc(
 ) -> windows::Win32::Foundation::LRESULT {
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{WM_MOUSEACTIVATE, MA_NOACTIVATE,
-        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK, WM_NCDESTROY, WM_ACTIVATE, WM_SHOWWINDOW};
-    let click = matches!(message, WM_MOUSEACTIVATE | WM_LBUTTONDOWN | WM_LBUTTONDBLCLK);
-    if click { crate::panel_trace::input(); }
-    let traced = matches!(message, WM_MOUSEACTIVATE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_ACTIVATE | WM_SHOWWINDOW);
-    if traced { crate::panel_trace::mark(format_args!("native hwnd={:?} message=0x{message:04x} begin", hwnd.0)); }
+        WM_LBUTTONDOWN, WM_LBUTTONDBLCLK, WM_NCDESTROY};
     let started = std::time::Instant::now();
-    let result = if message == WM_PANEL_FRAME {
+    if message == WM_PANEL_FRAME {
         unsafe { DefSubclassProc(hwnd, windows::Win32::UI::WindowsAndMessaging::WM_PAINT, WPARAM(0), LPARAM(0)) }
     } else if message == windows::Win32::UI::WindowsAndMessaging::WM_PAINT
-        && if is_panel != 0 { starve_panel_vsync() }
-            else { starve_overlay_vsync() || !accept_native_lyric_paint(hwnd, started) }
+        && is_panel == 0 && !accept_native_lyric_paint(hwnd, started)
     {
         // Consume the invalid region so Windows does not immediately issue the
         // same WM_PAINT. GPUI will invalidate again on the next sync signal.
@@ -940,13 +898,10 @@ unsafe extern "system" fn nonactivating_proc(
         // Client-area double clicks must toggle again just like a second press.
         // GPUI currently handles only WM_LBUTTONDOWN for its MouseDown callback.
         unsafe { DefSubclassProc(hwnd, if message == WM_LBUTTONDBLCLK { WM_LBUTTONDOWN } else { message }, w, l) }
-    };
-    if traced || started.elapsed().as_millis() >= 100 {
-        crate::panel_trace::mark(format_args!("native message=0x{message:04x} end elapsed_ms={:.3}", started.elapsed().as_secs_f64() * 1000.0));
     }
-    result
 }
 
+#[cfg(test)]
 fn is_cover_hit_x(
     x: i32,
     left: i32,
@@ -964,16 +919,6 @@ fn is_cover_hit_x(
     } else {
         x <= left + band
     }
-}
-
-fn starve_panel_vsync() -> bool {
-    static STARVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *STARVE.get_or_init(|| std::env::args().any(|a| a == "--starve-panel-vsync"))
-}
-
-fn starve_overlay_vsync() -> bool {
-    static STARVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *STARVE.get_or_init(|| std::env::args().any(|a| a == "--starve-overlay-vsync"))
 }
 
 fn place_window(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, show: bool) {
@@ -1155,12 +1100,8 @@ pub struct TaskbarRectInfo {
     pub rect: RECT,
     /// 该任务栏所在显示器的物理矩形。
     pub monitor_rect: RECT,
-    /// 同一显示器的工作区矩形（任务栏让出的区域之外）。
-    pub work_area: RECT,
     /// 任务栏贴靠的边。
     pub edge: Edge,
-    /// 是否为 `Shell_TrayWnd`（主任务栏）。
-    pub primary: bool,
 }
 
 fn rect_width(rect: RECT) -> i32 {
@@ -1365,7 +1306,7 @@ pub fn taskbar_rect_ex() -> Option<TaskbarRectInfo> {
         }
     }
     // 前景窗口所在显示器未在已选列表中时，回退到已选列表中优先级最高的任务栏（主任务栏优先）。
-    let (hwnd, is_primary, rect) = match best {
+    let (hwnd, _is_primary, rect) = match best {
         Some((hwnd, is_primary, _, _, rect)) => (hwnd, is_primary, rect),
         None => {
             let &(hwnd, is_primary) = allowed_bars
@@ -1380,17 +1321,15 @@ pub fn taskbar_rect_ex() -> Option<TaskbarRectInfo> {
         }
     };
     let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-    let (monitor_rect, work_area) = match monitor_info(monitor) {
-        Some(info) => (info.rcMonitor, info.rcWork),
-        None => (target_rect, target_rect),
+    let monitor_rect = match monitor_info(monitor) {
+        Some(info) => info.rcMonitor,
+        None => target_rect,
     };
     Some(TaskbarRectInfo {
         hwnd: hwnd.0 as isize,
         rect,
         monitor_rect,
-        work_area,
         edge: taskbar_edge_in(rect, monitor_rect),
-        primary: is_primary,
     })
 }
 
@@ -1424,11 +1363,6 @@ pub fn start_taskbar_observer() {
 /// 当前任务栏/显示器环境代数；每次相关通知递增。供 UI 侧缓存失效使用。
 pub fn taskbar_generation() -> u64 {
     TASKBAR_GENERATION.load(Ordering::SeqCst)
-}
-
-/// 允许调用方（例如 ui.rs 自己探测到任务栏重建）显式推进代数。
-pub fn note_taskbar_change() {
-    TASKBAR_GENERATION.fetch_add(1, Ordering::SeqCst);
 }
 
 /// 目标任务栏代数：前景窗口跨屏、显示环境变化导致目标 HWND/显示器改变时递增。
@@ -1654,13 +1588,6 @@ pub fn lyrics_region_visible() -> bool {
     let shell_layer = is_shell_flyout(foreground) || is_shell_surface_class(&window_class(foreground));
     let fullscreen = foreground_is_fullscreen_app(foreground) && !taskbar_above(foreground);
     lyrics_visibility_decision(true, fullscreen, shell_layer)
-}
-
-/// 供 ui.rs 的 SmartTopmost 策略使用：前台是否为真实全屏应用（已排除外壳弹层与最小窗口）。
-pub fn fullscreen_app_active() -> bool {
-    root_foreground().is_some_and(|hwnd| {
-        foreground_is_fullscreen_app(hwnd) && !taskbar_above(hwnd)
-    })
 }
 
 pub(crate) fn fullscreen_app_on_monitor_of(title: &str) -> bool {

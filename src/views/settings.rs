@@ -72,7 +72,7 @@ impl PageMotion {
 
     fn outgoing(&self, now: Instant) -> Option<(f32, f32)> {
         let progress = now.saturating_duration_since(self.started).as_secs_f32() / PAGE_EXIT.as_secs_f32();
-        (progress < 1.0).then(|| (self.outgoing_offset * progress * progress, 1.0 - progress))
+        (progress < 1.0).then_some((self.outgoing_offset * progress * progress, 1.0 - progress))
     }
 
     fn body(&self, now: Instant) -> (f32, f32) {

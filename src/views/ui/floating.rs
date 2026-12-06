@@ -399,14 +399,13 @@ impl LyricOverlay {
                 self.floating_window = cx.open_window(opts, |_, cx| cx.new(|_| FloatingControlsWindow { source, data, on_action: Self::handle_floating_action })).ok();
             }
             if let Some(handle) = self.floating_window {
-                if self.floating_window_bounds != Some(target) {
-                    if overlay::position_floating_companion(&title, target).is_some() {
+                if self.floating_window_bounds != Some(target)
+                    && overlay::position_floating_companion(&title, target).is_some() {
                         let first = self.floating_window_bounds.is_none();
                         self.floating_window_bounds = Some(target);
                         let _ = handle.update(cx, |_, window, cx| window.bounds_changed(cx));
                         if first { overlay::set_visible(&title, true); }
                     }
-                }
                 if let Some(controls) = overlay::own_window(&title) {
                     overlay::order_floating_controls(controls, owner);
                 }
@@ -572,9 +571,9 @@ impl<Owner: 'static> FloatingControlsWindow<Owner> {
         let track = self.data.track.as_ref();
         let narrow = self.data.narrow;
         let (text, subtle, button, button_text, track_color) = if self.data.light {
-            (0x1C1D20, 0x626771, 0x292D34, 0xFFFFFF, 0xBABC_C0)
+            (0x1C1D20, 0x626771, 0x292D34, 0xFFFFFF, 0x00BA_BCC0)
         } else {
-            (0xF6F7F8, 0xA9ADB5, 0xEEF1F5, 0x202124, 0x6265_6A)
+            (0xF6F7F8, 0xA9ADB5, 0xEEF1F5, 0x202124, 0x0062_656A)
         };
         let playing = track.is_some_and(|t| t.playing);
         let mut buttons = gpui::div().flex().items_center().justify_center().gap(px(if narrow { 4.0 } else { 6.0 }));

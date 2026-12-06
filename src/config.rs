@@ -1286,20 +1286,8 @@ pub fn delete_track_offset(key: &str) -> Vec<TrackOffsetEntry> {
     entries
 }
 
-/// 播放时由 UI 查询：命中按曲偏移则返回该值（毫秒），否则 None。
-pub fn track_offset_for(key: &str) -> Option<i64> {
-    load_track_offsets()
-        .into_iter()
-        .find(|e| e.key == key)
-        .map(|e| e.offset_ms)
-}
-
 pub fn player_offset_for(source: &str) -> i64 {
     peek(|c| c.player_preferences(source).offset_ms.clamp(-5000, 5000))
-}
-pub fn effective_offset_for(title: &str, artist: &str, source: &str) -> i64 {
-    player_offset_for(source) + track_offset_for(&Config::track_key(title, artist, source))
-        .unwrap_or_else(|| peek(|c| c.offset_ms))
 }
 
 pub fn track_offset_for_lyrics(title: &str, artist: &str, source: &str, lyric_source: &str) -> i64 {
@@ -1311,11 +1299,6 @@ pub fn track_offset_for_lyrics(title: &str, artist: &str, source: &str, lyric_so
 }
 pub fn effective_offset_for_lyrics(title: &str, artist: &str, source: &str, lyric_source: &str) -> i64 {
     player_offset_for(source) + track_offset_for_lyrics(title, artist, source, lyric_source)
-}
-
-/// 供纯 IO 调用方手动推进 revision（例如只读显示不需要）。
-pub fn bump_revision() {
-    REVISION.fetch_add(1, Ordering::SeqCst);
 }
 
 static CONFIG: OnceLock<Mutex<Config>> = OnceLock::new();
@@ -1465,9 +1448,12 @@ mod tests {
 
     #[test]
     fn display_rules_round_trip_and_resolve_independently() {
-        let mut cfg = Config::default();
-        cfg.lyric_policy = Some(LyricPolicy { primary: 0, searching: 0, instrumental: 2, not_found: 1 });
-        cfg.hide_when_idle = true; cfg.floating_locked = true;
+        let mut cfg = Config {
+            lyric_policy: Some(LyricPolicy { primary: 0, searching: 0, instrumental: 2, not_found: 1 }),
+            hide_when_idle: true,
+            floating_locked: true,
+            ..Config::default()
+        };
         cfg.appearance.alignment = "Right".into();
         let loaded: Config = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
         assert!(loaded.hide_when_idle && loaded.floating_locked);
@@ -1572,18 +1558,20 @@ mod tests {
 
     #[test]
     fn spectrum_params_are_clamped_like_original_apply_tuning() {
-        let mut cfg = Config::default();
-        cfg.bar_count = 200;
-        cfg.min_frequency = 1.0;
-        cfg.max_frequency = 99_999.0;
-        cfg.peak_floor = 0.5;
-        cfg.peak_ceiling = 0.1;
-        cfg.noise_floor = 9.0;
-        cfg.output_curve = 99.0;
-        cfg.backend_attack = -3.0;
-        cfg.sample_window = 777;
-        cfg.update_interval_ms = 1;
-        cfg.band_gain_step = 5.0;
+        let cfg = Config {
+            bar_count: 200,
+            min_frequency: 1.0,
+            max_frequency: 99_999.0,
+            peak_floor: 0.5,
+            peak_ceiling: 0.1,
+            noise_floor: 9.0,
+            output_curve: 99.0,
+            backend_attack: -3.0,
+            sample_window: 777,
+            update_interval_ms: 1,
+            band_gain_step: 5.0,
+            ..Config::default()
+        };
         let tuned = clamp_spectrum(&cfg);
         assert_eq!(tuned.bar_count, 32);
         assert_eq!(tuned.min_frequency, 20.0);
@@ -1631,7 +1619,7 @@ mod tests {
             title: format!("Song {i}"),
             artist: "Artist".into(),
             source_app: "cloudmusic".into(),
-            lyric_source: if i % 2 == 0 { "Netease" } else { "Local" }.into(),
+            lyric_source: if i.is_multiple_of(2) { "Netease" } else { "Local" }.into(),
             offset_ms: (i as i64) * 100,
             duration_seconds: 200.0,
             updated_at: i as u64,
@@ -1735,7 +1723,7 @@ mod tests {
         assert_eq!(cfg.hotkey_bindings.len(), 9);
         for (action, binding, label) in crate::hotkey_bindings::default_bindings() {
             assert_eq!(cfg.hotkey_bindings.get(&action.id().to_string()), Some(&label.to_string()));
-            assert_eq!(crate::hotkey_bindings::parse_binding(&label), Some(binding));
+            assert_eq!(crate::hotkey_bindings::parse_binding(label), Some(binding));
         }
         assert!(crate::hotkey_bindings::conflicting_actions(&resolved_hotkey_bindings(&cfg.hotkey_bindings)).is_empty());
     }

@@ -30,10 +30,7 @@ impl Lyrics {
         self.lines.partition_point(|line| line.start_ms <= pos_ms).checked_sub(1)
     }
 
-    pub fn line_at(&self, pos_ms: u64) -> Option<&Line> {
-        self.index_at(pos_ms).map(|i| &self.lines[i])
-    }
-
+    #[cfg(test)]
     pub fn next_line(&self, pos_ms: u64) -> Option<&Line> {
         self.index_at(pos_ms).and_then(|i| self.lines.get(i + 1))
     }
@@ -119,6 +116,7 @@ fn parse_time_tag(tag: &str) -> Option<u64> {
 }
 
 /// 解析 LRC 文本为行级歌词（兼容入口；增强 LRC 的逐词时间轴也会填进 words）。
+#[cfg(test)]
 pub fn parse_lrc(text: &str) -> Vec<Line> {
     parse_lrc_detail(text).0
 }
@@ -407,6 +405,7 @@ pub fn build(raw_lrc: &str, raw_tlyric: &str, raw_yrc: &str) -> Lyrics {
 // ===== QRC / KRC（本地文件格式） =====
 
 /// 查找形如 `<name ...>` 的标签（大小写不敏感），返回 (起始, 结束后一位, 属性区)。
+#[cfg(test)]
 fn find_open_tag<'a>(text: &'a str, lower: &str, name: &str, from: usize) -> Option<(usize, usize, &'a str)> {
     let needle = format!("<{}", name.to_ascii_lowercase());
     let mut search = from;
@@ -424,6 +423,7 @@ fn find_open_tag<'a>(text: &'a str, lower: &str, name: &str, from: usize) -> Opt
 }
 
 /// 从标签属性区读取无符号整数属性（大小写不敏感，支持单/双引号和无引号）。
+#[cfg(test)]
 fn attr_u64(head: &str, name: &str) -> Option<u64> {
     let lower = head.to_ascii_lowercase();
     let needle = name.to_ascii_lowercase();
@@ -467,6 +467,7 @@ fn attr_u64(head: &str, name: &str) -> Option<u64> {
 }
 
 /// 解析 XML 实体（`&amp;` / `&#123;` / `&#x1F600;` 等）。
+#[cfg(test)]
 fn xml_unescape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -509,6 +510,7 @@ fn xml_unescape(text: &str) -> String {
 }
 
 /// 去掉文本里残留的标签（用于没有逐词信息时的整行显示文本）。
+#[cfg(test)]
 fn strip_xml_tags(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -524,6 +526,7 @@ fn strip_xml_tags(text: &str) -> String {
 }
 
 /// QRC  syllable 时间既可能是绝对毫秒，也可能是相对行首的偏移。
+#[cfg(test)]
 fn syllable_start(raw: u64, line_start: u64) -> u64 {
     if raw >= line_start {
         raw
@@ -532,12 +535,8 @@ fn syllable_start(raw: u64, line_start: u64) -> u64 {
     }
 }
 
-/// 解析 QQ 音乐 QRC：`<Lyric><Line t="1000"><Syl t="1000" d="500">你</Syl>...</Line></Lyric>`。
-pub fn parse_qrc(text: &str) -> Vec<Line> {
-    parse_qrc_detail(text).0
-}
-
-/// 同 [`parse_qrc`]，额外返回是否存在逐词时间轴。
+/// 解析 QQ 音乐 QRC：`<Lyric><Line t="1000"><Syl t="1000" d="500">你</Syl>...</Line></Lyric>`，额外返回是否存在逐词时间轴。
+#[cfg(test)]
 pub fn parse_qrc_detail(text: &str) -> (Vec<Line>, bool) {
     let lower = text.to_ascii_lowercase();
     // (行首时间, 整行文本, 逐词时间轴)
@@ -638,6 +637,7 @@ pub fn parse_qrc_detail(text: &str) -> (Vec<Line>, bool) {
 }
 
 /// 解析 QRC 并返回 `Lyrics`（含译文）。
+#[cfg(test)]
 pub fn build_qrc(raw: &str, translation: &str) -> Lyrics {
     let (mut lines, word_level) = parse_qrc_detail(raw);
     merge_translation(&mut lines, translation);
@@ -645,6 +645,7 @@ pub fn build_qrc(raw: &str, translation: &str) -> Lyrics {
 }
 
 /// 最小 base64 解码器：忽略空白，接受省略 padding 的输入，遇到非法字符返回 None。
+#[cfg(test)]
 fn base64_decode(input: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(input.len() * 3 / 4);
     let mut acc: u32 = 0;
@@ -672,6 +673,7 @@ fn base64_decode(input: &str) -> Option<Vec<u8>> {
 }
 
 /// 在一行文本中挑出最长的连续 base64 片段（KRC 的歌词载荷）。
+#[cfg(test)]
 fn longest_base64_run(text: &str) -> Option<&str> {
     let mut best = (0usize, 0usize);
     let mut start: Option<usize> = None;
@@ -695,6 +697,7 @@ fn longest_base64_run(text: &str) -> Option<&str> {
 }
 
 /// 从文本中提取 `[offset:±ms]`（兼容大小写与空格）。
+#[cfg(test)]
 fn parse_offset(text: &str) -> i64 {
     let lower = text.to_ascii_lowercase();
     let mut search = 0;
@@ -714,12 +717,8 @@ fn parse_offset(text: &str) -> i64 {
     0
 }
 
-/// 解析酷狗 KRC：头部元数据 + `[mm:ss.xx]<base64 编码的 <t d="时长">字</t> 序列>`。
-pub fn parse_krc(text: &str) -> Vec<Line> {
-    parse_krc_detail(text).0
-}
-
-/// 同 [`parse_krc`]，额外返回是否存在逐词时间轴。
+/// 解析酷狗 KRC：头部元数据 + `[mm:ss.xx]<base64 编码的 <t d="时长">字</t> 序列>`，额外返回是否存在逐词时间轴。
+#[cfg(test)]
 pub fn parse_krc_detail(text: &str) -> (Vec<Line>, bool) {
     let offset_ms = parse_offset(text);
     let mut out: Vec<(u64, String, Option<Vec<Word>>)> = Vec::new();
@@ -813,6 +812,7 @@ pub fn parse_krc_detail(text: &str) -> (Vec<Line>, bool) {
 }
 
 /// 解析 KRC 并返回 `Lyrics`（含译文）。
+#[cfg(test)]
 pub fn build_krc(raw: &str, translation: &str) -> Lyrics {
     let (mut lines, word_level) = parse_krc_detail(raw);
     merge_translation(&mut lines, translation);
@@ -820,6 +820,7 @@ pub fn build_krc(raw: &str, translation: &str) -> Lyrics {
 }
 
 /// 按文本内容识别本地歌词格式并解析（用于内嵌歌词等没有扩展名的场景）。
+#[cfg(test)]
 pub fn parse_local_text(text: &str, translation: &str) -> Lyrics {
     let lower = text.to_ascii_lowercase();
     if (lower.contains("<lyric") || lower.contains("<line")) && lower.contains("<syl") {

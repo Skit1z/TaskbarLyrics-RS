@@ -13,9 +13,6 @@ use crate::motion::{
     staged_fade_out, staged_incoming_opacity, CURRENT_REST_OPACITY, NEXT_REST_OPACITY,
 };
 
-/// 兼容常量：ui.rs 的控制面板仍按此静态族名绘制；歌词本身在 `shape()` 中
-/// 改为读取 `fonts::family()`，因此切换字体家族只影响歌词渲染。
-pub const FONT: &str = crate::fonts::FAMILY;
 // 基础字号由 config 驱动（设置页"高级尺寸调整"），这里只保留比例
 const SUB_RATIO: f32 = 12.0 / 15.0; // 副行字号 = 主行 × 0.8
 const MAIN_H_RATIO: f32 = 20.0 / 15.0; // 主行行高 = 字号 × 1.333
@@ -381,6 +378,7 @@ impl Row {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn paint(self, bounds: Bounds<gpui::Pixels>, colors: Colors, scale: f32, motion: bool,
              elapsed_ms: u64, window: &mut gpui::Window, cx: &mut gpui::App) -> bool {
         let row_alpha = (self.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;

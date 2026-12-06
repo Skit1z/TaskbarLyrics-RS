@@ -152,6 +152,7 @@ pub fn conflicting_actions(bindings: &[(MediaHotkeyAction, HotkeyBinding)]) -> V
 }
 
 /// 当前绑定冲突（默认绑定用）。
+#[cfg(test)]
 pub fn default_conflicts() -> Vec<MediaHotkeyAction> {
     conflicting_actions(
         &default_bindings()

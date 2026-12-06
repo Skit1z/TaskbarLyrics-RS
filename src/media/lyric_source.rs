@@ -27,16 +27,8 @@ impl LyricSource {
         }
     }
 
-    pub fn as_str(self) -> &'static str {
-        match self {
-            LyricSource::Netease => "netease",
-            LyricSource::QqMusic => "qqmusic",
-            LyricSource::Kugou => "kugou",
-            LyricSource::Lrclib => "lrclib",
-        }
-    }
-
     /// 供设置页/配置解析的名称（大小写不敏感，兼容中文名与 `qq`/`qq_music` 写法）。
+    #[cfg(test)]
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "netease" | "网易云" | "网易云音乐" | "ncm" => Some(Self::Netease),

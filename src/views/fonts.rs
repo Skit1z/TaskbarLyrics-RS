@@ -199,7 +199,7 @@ pub fn ensure_weight(cx: &gpui_kit::App, weight: FontWeight) -> anyhow::Result<(
     let Some(path) = find_asset(rel) else {
         // Without-font build or missing bundled font: fall back to system UI font cleanly.
         if family() == FAMILY {
-            let _ = set_family("Microsoft YaHei UI");
+            set_family("Microsoft YaHei UI");
         }
         return Ok(());
     };

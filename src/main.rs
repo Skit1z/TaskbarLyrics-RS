@@ -1,5 +1,4 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-#![allow(dead_code)]
 
 //! taskbar-lyrics-rs：任务栏歌词（GPUI 原生版）
 //!
@@ -49,10 +48,6 @@ mod netease;
 mod online_sources;
 #[path = "desktop/overlay/mod.rs"]
 mod overlay;
-#[path = "desktop/panel_probe.rs"]
-mod panel_probe;
-#[path = "views/panel_trace.rs"]
-mod panel_trace;
 #[path = "views/settings.rs"]
 mod settings;
 #[path = "views/settings_pages/mod.rs"]
@@ -100,7 +95,6 @@ fn main() {
     if !diagnostic_invocation() && !single_instance::acquire() {
         return;
     }
-    panel_trace::init();
     if std::env::args().any(|arg| arg == "--check-taskbar") {
         println!("taskbar_visible={}", overlay::taskbar_is_visible());
         println!("overlay_visible={}", overlay::overlay_is_visible());
@@ -212,39 +206,19 @@ fn main() {
             let _ = cx.open_window(options, |_, cx| cx.new(ui::ControlPanel::preview));
             return;
         }
-        if std::env::args().any(|arg| arg == "--preview-lyrics" || arg == "--smoke-lyrics") {
-            let smoke = std::env::args().any(|arg| arg == "--smoke-lyrics");
+        if std::env::args().any(|arg| arg == "--preview-lyrics") {
             let bounds = Bounds::centered(None, size(px(420.0), px(48.0)), cx);
             let options = WindowOptions {
                 window_bounds: Some(if std::env::args().any(|arg| arg == "--fullscreen") {
                     WindowBounds::Fullscreen(bounds)
                 } else { WindowBounds::Windowed(bounds) }),
                 titlebar: Some(TitlebarOptions {
-                    title: Some(if smoke { OVERLAY_TITLE } else { "TaskbarLyrics 歌词动画预览" }.into()), ..Default::default()
+                    title: Some("TaskbarLyrics 歌词动画预览".into()), ..Default::default()
                 }),
                 kind: WindowKind::Normal,
                 ..Default::default()
             };
-            if let Ok(handle) = cx.open_window(options, |_, cx| cx.new(|_| ui::LyricOverlay::preview())) {
-                if smoke {
-                    let _ = handle.update(cx, |_, window, cx| {
-                        if let Some((x, y, w, h)) = overlay::window_rect(OVERLAY_TITLE) {
-                            overlay::apply_window_rect(OVERLAY_TITLE, x, y, w, h);
-                        }
-                        window.bounds_changed(cx);
-                    });
-                    cx.spawn(async move |cx| {
-                        for sample in 0..3 {
-                            let before = performance::frame_count();
-                            cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
-                            let frames = performance::frame_count().saturating_sub(before);
-                            eprintln!("[lyrics-smoke] sample={sample} frames={frames}");
-                            if frames < 5 { std::process::exit(1); }
-                        }
-                        cx.update(|cx| cx.quit());
-                    }).detach();
-                }
-            }
+            let _ = cx.open_window(options, |_, cx| cx.new(|_| ui::LyricOverlay::preview()));
             return;
         }
         if let Err(e) = hotkeys::install() {
@@ -264,13 +238,10 @@ fn main() {
             }
         }).unwrap_or_else(|| Bounds::centered(None, size(px(420.0), px(48.0)), cx));
 
-        let Some(handle) = ui::LyricOverlay::open_window(cx, ui::LyricOverlay::new(), initial_bounds) else {
+        let Some(_handle) = ui::LyricOverlay::open_window(cx, ui::LyricOverlay::new(), initial_bounds) else {
             crate::log_error!("failed to open overlay window");
             return;
         };
-        if std::env::args().any(|a| a == "--smoke-panel" || a == "--probe-panel" || a == "--stress-panel") {
-            let _ = handle.update(cx, |overlay, _, cx| overlay.smoke_panel(cx));
-        }
 
         // 自动化测试入口（手册 14.3）
         if std::env::args().any(|a| a == "--settings") {
@@ -289,16 +260,8 @@ fn diagnostic_invocation() -> bool {
             | "--check-taskbar"
             | "--preview-panel"
             | "--preview-lyrics"
-            | "--smoke-lyrics"
-            | "--starve-overlay-vsync"
             | "--fullscreen"
-            | "--smoke-panel"
-            | "--probe-panel"
-            | "--stress-panel"
             | "--settings"
-            | "--trace-panel"
-            | "--capture-panel-clicks"
-            | "--starve-panel-vsync"
             | "--update-check"
             | "--install-update")
     })

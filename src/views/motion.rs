@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 /// Staged roll opacities from the original Web presentation.
 /// `currentLineRestOpacity` / `leavingLineOpacity` / `transitionBaseNextOpacity`.
 pub const CURRENT_REST_OPACITY: f32 = 0.98;
+#[cfg(test)]
 pub const LEAVING_OPACITY: f32 = 0.16;
 pub const NEXT_REST_OPACITY: f32 = 0.72;
 /// The original RAF ramp reaches full fade-out at 74% and fade-in at 72%.
@@ -32,6 +33,7 @@ pub fn staged_fade_in(t: f32) -> f32 {
 }
 
 /// Opacity of the outgoing (leaving) line at normalized roll time `t`.
+#[cfg(test)]
 pub fn staged_outgoing_opacity(t: f32) -> f32 {
     CURRENT_REST_OPACITY + (LEAVING_OPACITY - CURRENT_REST_OPACITY) * staged_fade_out(t)
 }

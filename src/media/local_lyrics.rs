@@ -1,6 +1,8 @@
 //! 本地歌词：递归扫描媒体目录，读取 `.lrc/.qrc/.krc` 与音频内嵌歌词，GBK 回退解码。
 
+#[cfg(test)]
 use crate::text_encoding::decode_text;
+#[cfg(test)]
 use crate::lyrics::{self, Lyrics};
 use std::path::{Path, PathBuf};
 
@@ -18,6 +20,7 @@ pub enum LocalLyricKind {
 #[derive(Debug, Clone)]
 pub struct LocalLyricFile {
     pub path: PathBuf,
+    #[allow(dead_code)]
     pub kind: LocalLyricKind,
 }
 
@@ -144,6 +147,7 @@ pub fn find_best_match<'a>(
 }
 
 /// 读取一个本地文件并解析为歌词；无有效时间行时返回 None。
+#[cfg(test)]
 pub fn load_local_lyrics(path: &Path) -> Option<Lyrics> {
     let bytes = std::fs::read(path).ok()?;
     let text = match kind_for_path(path) {
@@ -165,8 +169,10 @@ pub fn load_local_lyrics(path: &Path) -> Option<Lyrics> {
 // ===== 内嵌歌词提取 =====
 
 /// 依次尝试 ID3v2、FLAC Vorbis comment、MP4 `©lyr`。
+#[cfg(test)]
 pub fn extract_embedded_lyric(bytes: &[u8]) -> Option<String> {
-    const EXTRACTORS: [fn(&[u8]) -> Option<String>; 3] = [
+    type Extractor = fn(&[u8]) -> Option<String>;
+    const EXTRACTORS: [Extractor; 3] = [
         extract_id3_lyrics,
         extract_flac_lyrics,
         extract_mp4_lyrics,
@@ -199,6 +205,7 @@ fn id3_terminator(bytes: &[u8], encoding: u8) -> Option<usize> {
     }
 }
 
+#[cfg(test)]
 fn id3_text(encoding: u8, bytes: &[u8]) -> String {
     match encoding {
         0 => bytes.iter().map(|&byte| byte as char).collect(),
@@ -219,6 +226,7 @@ fn id3_text(encoding: u8, bytes: &[u8]) -> String {
 }
 
 /// TXXX:LYRICS（或 LYRICS 出现在描述中）的文本值。
+#[cfg(test)]
 fn parse_id3_txxx(payload: &[u8]) -> Option<String> {
     let encoding = *payload.first()?;
     let rest = &payload[1..];
@@ -238,6 +246,7 @@ fn parse_id3_txxx(payload: &[u8]) -> Option<String> {
 }
 
 /// SYLT：文本 + u32 大端时间戳序列；毫秒时间戳转换为 LRC 形式交给现有解析器。
+#[cfg(test)]
 fn parse_id3_sylt(payload: &[u8]) -> Option<String> {
     if payload.len() < 6 {
         return None;
@@ -294,6 +303,7 @@ fn parse_id3_sylt(payload: &[u8]) -> Option<String> {
 }
 
 /// 提取 MP3 ID3v2 的 TXXX:LYRICS 与 SYLT 帧（兼容 v2.2/v2.3/v2.4）。
+#[cfg(test)]
 pub fn extract_id3_lyrics(bytes: &[u8]) -> Option<String> {
     if bytes.len() < 10 || &bytes[..3] != b"ID3" {
         return None;
@@ -372,6 +382,7 @@ fn find_ascii_ignore_case(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 /// 从 FLAC/Ogg 的 Vorbis comment 里提取 `KEY=value`；按 4 字节小端长度校验边界。
+#[cfg(test)]
 pub fn extract_vorbis_comment(bytes: &[u8], key: &str) -> Option<String> {
     let marker = format!("{}=", key).into_bytes();
     let mut from = 0usize;
@@ -401,6 +412,7 @@ pub fn extract_vorbis_comment(bytes: &[u8], key: &str) -> Option<String> {
 }
 
 /// FLAC 文件常见的歌词 comment 名。
+#[cfg(test)]
 pub fn extract_flac_lyrics(bytes: &[u8]) -> Option<String> {
     for key in ["LYRICS", "SYNCEDLYRICS", "UNSYNCEDLYRICS"] {
         if let Some(text) = extract_vorbis_comment(bytes, key) {
@@ -411,6 +423,7 @@ pub fn extract_flac_lyrics(bytes: &[u8]) -> Option<String> {
 }
 
 /// MP4 `©lyr` atom 的粗略字节扫描；按 atom 头推断载荷起点，遇 NUL 结束。
+#[cfg(test)]
 pub fn extract_mp4_lyrics(bytes: &[u8]) -> Option<String> {
     const PATTERNS: [&[u8]; 2] = [
         &[0xA9, b'l', b'y', b'r'],

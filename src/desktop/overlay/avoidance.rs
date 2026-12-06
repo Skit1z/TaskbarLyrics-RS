@@ -258,12 +258,12 @@ fn read_uia_occupied_relative(
     .ok()?;
 
     let interactive_types = [
-        UIA_ButtonControlTypeId.0 as i32,
-        UIA_CheckBoxControlTypeId.0 as i32,
-        UIA_SplitButtonControlTypeId.0 as i32,
-        UIA_EditControlTypeId.0 as i32,
-        UIA_ListItemControlTypeId.0 as i32,
-        UIA_ComboBoxControlTypeId.0 as i32,
+        UIA_ButtonControlTypeId.0,
+        UIA_CheckBoxControlTypeId.0,
+        UIA_SplitButtonControlTypeId.0,
+        UIA_EditControlTypeId.0,
+        UIA_ListItemControlTypeId.0,
+        UIA_ComboBoxControlTypeId.0,
     ];
     let mut interactive = unsafe {
         automation.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(interactive_types[0]))
@@ -516,6 +516,7 @@ fn is_buttons_container(class: &str) -> bool {
 /// 纯函数：在 `[0,total]` 轴上找一段长度 `needed`、离 `anchor` 最近的空闲区间。
 /// 占用区间按原版规则裁剪、加安全间隙并合并；返回相对轴起点的 `(start, start+needed)`。
 /// 找不到（needed 非法/超过 total/没有足够宽的空隙）时返回 None。
+#[cfg(test)]
 pub fn first_free_interval(
     occupied: &[(i32, i32)],
     needed: i32,
