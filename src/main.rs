@@ -243,6 +243,13 @@ fn main() {
             return;
         };
 
+        // 冷启动初始化完成后回收一次冷页工作集。
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(std::time::Duration::from_secs(8)).await;
+            let _ = cx;
+            performance::trim_working_set();
+        }).detach();
+
         // 自动化测试入口（手册 14.3）
         if std::env::args().any(|a| a == "--settings") {
             crate::settings_pages::toggle_window(cx);

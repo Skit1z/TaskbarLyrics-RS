@@ -1512,7 +1512,10 @@ impl LyricOverlay {
             window.remove_window();
             true
         });
-        if !matches!(released, Ok(false)) { self.panel = None; }
+        if !matches!(released, Ok(false)) {
+            self.panel = None;
+            crate::performance::trim_working_set();
+        }
     }
 
     /// 计算控制面板在当前显示器与任务栏贴边下的物理坐标 `(x, y, w, h)`，并夹到工作区内。

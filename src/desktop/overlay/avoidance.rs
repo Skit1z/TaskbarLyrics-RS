@@ -132,27 +132,20 @@ pub(super) fn start_uia_worker() {
 
 fn uia_occupancy_loop() {
     use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+        CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER,
         COINIT_MULTITHREADED,
     };
     use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
 
-    let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
-    let automation: Option<IUIAutomation> = unsafe {
-        CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()
-    };
-    let Some(automation) = automation else {
-        if com_ok {
-            unsafe { CoUninitialize() };
-        }
-        return;
-    };
+    let _com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+    let mut automation: Option<IUIAutomation> = None;
 
     let mut last_gen = 0u64;
     loop {
+        let win11 = is_windows_11();
         // Reuse this worker's polling interval to detect alignment changes.
         // Invalidate placement so an already shifted overlay returns to its anchor.
-        if is_windows_11() {
+        if win11 {
             let centered = read_taskbar_centered();
             if taskbar_centered().swap(centered, Ordering::Relaxed) != centered {
                 if let Ok(mut cache) = UIA_OCCUPIED_CACHE.lock() {
@@ -161,40 +154,50 @@ fn uia_occupancy_loop() {
                 TASKBAR_TARGET_GENERATION.fetch_add(1, Ordering::SeqCst);
             }
         }
-        let active = crate::playback_state::LYRICS_VISIBLE.load(Ordering::Relaxed)
+        let active = win11
+            && crate::playback_state::LYRICS_VISIBLE.load(Ordering::Relaxed)
             && !crate::playback_state::TASKBAR_HIDDEN.load(Ordering::Relaxed)
             && !crate::playback_state::FLOATING_MODE.load(Ordering::Relaxed)
             && taskbar_avoidance_active();
         if active {
-            if let Some(info) = taskbar_target_info().or_else(taskbar_rect_ex) {
-                let bar = HWND(info.hwnd as *mut core::ffi::c_void);
-                if !bar.0.is_null() && unsafe { IsWindow(Some(bar)) }.as_bool() {
-                    if let Some(rel) = read_uia_occupied_relative(&automation, bar, info.rect, info.edge) {
-                        let (axis_start, axis_end) = if info.edge.is_vertical() {
-                            (info.rect.top, info.rect.bottom)
-                        } else {
-                            (info.rect.left, info.rect.right)
-                        };
-                        let next = UiaOccupiedSnapshot {
-                            bar_hwnd: info.hwnd,
-                            edge: info.edge,
-                            axis_start,
-                            axis_len: axis_end - axis_start,
-                            intervals: rel,
-                        };
-                        let mut changed = false;
-                        if let Ok(mut cache) = UIA_OCCUPIED_CACHE.lock() {
-                            if cache.as_ref() != Some(&next) {
-                                *cache = Some(next);
-                                changed = true;
+            if automation.is_none() {
+                automation = unsafe {
+                    CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()
+                };
+            }
+            if let Some(ref uia) = automation {
+                if let Some(info) = taskbar_target_info().or_else(taskbar_rect_ex) {
+                    let bar = HWND(info.hwnd as *mut core::ffi::c_void);
+                    if !bar.0.is_null() && unsafe { IsWindow(Some(bar)) }.as_bool() {
+                        if let Some(rel) = read_uia_occupied_relative(uia, bar, info.rect, info.edge) {
+                            let (axis_start, axis_end) = if info.edge.is_vertical() {
+                                (info.rect.top, info.rect.bottom)
+                            } else {
+                                (info.rect.left, info.rect.right)
+                            };
+                            let next = UiaOccupiedSnapshot {
+                                bar_hwnd: info.hwnd,
+                                edge: info.edge,
+                                axis_start,
+                                axis_len: axis_end - axis_start,
+                                intervals: rel,
+                            };
+                            let mut changed = false;
+                            if let Ok(mut cache) = UIA_OCCUPIED_CACHE.lock() {
+                                if cache.as_ref() != Some(&next) {
+                                    *cache = Some(next);
+                                    changed = true;
+                                }
                             }
-                        }
-                        if changed {
-                            TASKBAR_TARGET_GENERATION.fetch_add(1, Ordering::SeqCst);
+                            if changed {
+                                TASKBAR_TARGET_GENERATION.fetch_add(1, Ordering::SeqCst);
+                            }
                         }
                     }
                 }
             }
+        } else {
+            automation = None;
         }
         // 显示变化时快速复查；稳态按 500ms 轮询，浮窗/关闭避让时退避至 2000ms 减少唤醒。
         let sleep_total_ms = if active { 500 } else { 2000 };

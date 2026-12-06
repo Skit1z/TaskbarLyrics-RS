@@ -85,24 +85,21 @@ pub(crate) fn runtime() -> &'static tokio::runtime::Runtime {
 
 pub(crate) fn client() -> &'static reqwest::Client {
     CLIENT.get_or_init(|| {
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert(
-            reqwest::header::REFERER,
-            "https://music.163.com".parse().expect("valid header"),
-        );
-        headers.insert(
-            reqwest::header::COOKIE,
-            "os=pc; appver=3.1.44".parse().expect("valid header"),
-        );
         reqwest::Client::builder()
             .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) taskbar-lyrics-rs/0.1")
-            .default_headers(headers)
             .pool_max_idle_per_host(2)
             .pool_idle_timeout(std::time::Duration::from_secs(30))
-            .timeout(std::time::Duration::from_secs(8))
+            .timeout(std::time::Duration::from_secs(15))
             .build()
             .expect("build reqwest client")
     })
+}
+
+fn netease_get(url: &str) -> reqwest::RequestBuilder {
+    client()
+        .get(url)
+        .header(reqwest::header::REFERER, "https://music.163.com")
+        .header(reqwest::header::COOKIE, "os=pc; appver=3.1.44")
 }
 
 static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
@@ -166,8 +163,8 @@ struct SearchResult {
 
 pub(crate) async fn lyric_by_id(id: u64) -> anyhow::Result<LyricResponse> {
     let url = format!("https://music.163.com/api/song/lyric?os=pc&id={id}&lv=-1&kv=-1&tv=-1&yv=-1");
-    client()
-        .get(&url)
+    netease_get(&url)
+        .timeout(std::time::Duration::from_secs(8))
         .send()
         .await
         .context("netease lyric request")?
@@ -192,8 +189,8 @@ pub(crate) async fn search_web(
         "https://music.163.com/api/search/get/web?s={}&type=1&offset=0&limit={limit}",
         urlencoding_encode(&query)
     );
-    let resp = client()
-        .get(&url)
+    let resp = netease_get(&url)
+        .timeout(std::time::Duration::from_secs(8))
         .send()
         .await
         .context("netease search request")?

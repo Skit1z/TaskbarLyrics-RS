@@ -19,7 +19,6 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -141,22 +140,8 @@ fn cancelled(cancel: &AtomicBool) -> anyhow::Error {
 const USER_AGENT: &str = "taskbar-lyrics-rs/0.1 (https://github.com/taskbar-lyrics/taskbar-lyrics-rs)";
 const RETRY_AFTER_CAP: Duration = Duration::from_secs(2);
 
-static SHARED_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-
-fn client(source: LyricSource) -> &'static reqwest::Client {
-    match source {
-        LyricSource::Netease => netease::client(),
-        _ => SHARED_CLIENT.get_or_init(|| {
-            reqwest::Client::builder()
-                .user_agent(USER_AGENT)
-                .pool_max_idle_per_host(2)
-                .pool_idle_timeout(Duration::from_secs(30))
-                // 外层 tokio::time::timeout(5s) 才是真正的截止线；这里仅作兜底。
-                .timeout(Duration::from_secs(30))
-                .build()
-                .expect("build online lyrics http client")
-        }),
-    }
+fn client(_source: LyricSource) -> &'static reqwest::Client {
+    netease::client()
 }
 
 fn referer_for(source: LyricSource) -> Option<&'static str> {
@@ -260,7 +245,9 @@ async fn get_text(
     }
     let mut req = client(source).get(url);
     if let Some(referer) = referer_for(source) {
-        req = req.header(reqwest::header::REFERER, referer);
+        req = req
+            .header(reqwest::header::USER_AGENT, USER_AGENT)
+            .header(reqwest::header::REFERER, referer);
     }
     let response = req
         .send()
