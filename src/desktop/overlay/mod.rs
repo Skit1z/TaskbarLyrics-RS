@@ -867,15 +867,29 @@ fn native_lyric_paint_limits_each_window_independently() {
     assert!(accept_native_lyric_paint(first, now + Duration::from_millis(16)));
 }
 
+static MOVE_CURSOR_HOVER: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_move_cursor_hover(hovered: bool) {
+    MOVE_CURSOR_HOVER.store(hovered, Ordering::Relaxed);
+}
+
 unsafe extern "system" fn nonactivating_proc(
     hwnd: HWND, message: u32, w: WPARAM, l: LPARAM, id: usize, is_panel: usize,
 ) -> windows::Win32::Foundation::LRESULT {
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
-    use windows::Win32::UI::WindowsAndMessaging::{WM_MOUSEACTIVATE, MA_NOACTIVATE,
-        WM_LBUTTONDOWN, WM_LBUTTONDBLCLK, WM_NCDESTROY};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        LoadCursorW, SetCursor, IDC_SIZEALL, MA_NOACTIVATE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+        WM_MOUSEACTIVATE, WM_NCDESTROY, WM_SETCURSOR,
+    };
     let started = std::time::Instant::now();
     if message == WM_PANEL_FRAME {
         unsafe { DefSubclassProc(hwnd, windows::Win32::UI::WindowsAndMessaging::WM_PAINT, WPARAM(0), LPARAM(0)) }
+    } else if message == WM_SETCURSOR && MOVE_CURSOR_HOVER.load(Ordering::Relaxed) {
+        if let Ok(cursor) = unsafe { LoadCursorW(None, IDC_SIZEALL) } {
+            unsafe { SetCursor(Some(cursor)) };
+            return windows::Win32::Foundation::LRESULT(1);
+        }
+        unsafe { DefSubclassProc(hwnd, message, w, l) }
     } else if message == windows::Win32::UI::WindowsAndMessaging::WM_PAINT
         && is_panel == 0 && !accept_native_lyric_paint(hwnd, started)
     {
@@ -887,6 +901,7 @@ unsafe extern "system" fn nonactivating_proc(
         windows::Win32::Foundation::LRESULT(MA_NOACTIVATE as isize)
     } else {
         if message == WM_NCDESTROY {
+            MOVE_CURSOR_HOVER.store(false, Ordering::Relaxed);
             let _ = unsafe {
                 windows::Win32::UI::WindowsAndMessaging::RemovePropW(
                     hwnd, windows::core::w!("GPUI.BackgroundFramePacing"),

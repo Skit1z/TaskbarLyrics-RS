@@ -634,6 +634,7 @@ impl<Owner: 'static> FloatingControlsWindow<Owner> {
 
         let grip = gpui::div().id("floating-move-grip").flex_none().w(px(18.0)).h(px(33.0))
             .cursor(gpui::CursorStyle::OpenHand)
+            .on_hover(|hovered, _, _| crate::overlay::set_move_cursor_hover(*hovered))
             .on_mouse_down(MouseButton::Left, {
                 let source = self.source.clone();
                 move |_, _, cx| {
