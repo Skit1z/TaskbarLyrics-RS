@@ -112,3 +112,10 @@ fn has_mixed_cpu_efficiency_classes() -> bool {
     }
     false
 }
+
+/// 通知 Windows 回收冷页/已释放堆页，降低空闲或关闭工具窗口后的常驻工作集。
+pub fn trim_working_set() {
+    use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    let _ = unsafe { EmptyWorkingSet(GetCurrentProcess()) };
+}

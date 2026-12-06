@@ -839,6 +839,7 @@ impl LyricOverlay {
                 if let Some(material) = &self.floating_material { material.hide(); }
                 self.close_panel(cx);
                 self.presentation = Presentation::default();
+                crate::performance::trim_working_set();
             }
         }
     }
@@ -1435,6 +1436,9 @@ impl LyricOverlay {
     }
 
     fn desired_cover_spec(&self) -> Option<CoverSpec> {
+        if !self.overlay_shown && !self.panel_open {
+            return None;
+        }
         self.track.as_ref()?;
         config::peek(|c| {
             let panel = if c.floating_mode { c.enable_floating_control_panel } else { c.enable_control_panel };

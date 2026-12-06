@@ -1264,7 +1264,12 @@ pub(crate) fn available_displays() -> Vec<String> {
     crate::floating_displays::connected().into_iter().map(|display| display.id).collect()
 }
 
-impl Drop for SettingsWindow { fn drop(&mut self) { crate::spectrum::set_settings_demand(false); } }
+impl Drop for SettingsWindow {
+    fn drop(&mut self) {
+        crate::spectrum::set_settings_demand(false);
+        crate::performance::trim_working_set();
+    }
+}
 
 #[cfg(test)]
 mod responsive_sidebar_tests {

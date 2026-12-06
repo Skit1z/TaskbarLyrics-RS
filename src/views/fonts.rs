@@ -192,6 +192,10 @@ pub fn find_asset(rel: &str) -> Option<std::path::PathBuf> {
 }
 
 pub fn ensure_weight(cx: &gpui_kit::App, weight: FontWeight) -> anyhow::Result<()> {
+    // 仅在使用内置思源黑体时加载 ~16MB OTF 字库；选用系统字体时跳过以节省常驻内存。
+    if family() != FAMILY {
+        return Ok(());
+    }
     let bold = matches!(weight, FontWeight::Bold | FontWeight::SemiBold);
     let bit = if bold { 2 } else { 1 };
     if REGISTERED_FACES.load(Ordering::Relaxed) & bit != 0 { return Ok(()); }
