@@ -141,37 +141,31 @@ fn cancelled(cancel: &AtomicBool) -> anyhow::Error {
 const USER_AGENT: &str = "taskbar-lyrics-rs/0.1 (https://github.com/taskbar-lyrics/taskbar-lyrics-rs)";
 const RETRY_AFTER_CAP: Duration = Duration::from_secs(2);
 
-static QQ_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-static KUGOU_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-static LRCLIB_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static SHARED_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 
 fn client(source: LyricSource) -> &'static reqwest::Client {
     match source {
         LyricSource::Netease => netease::client(),
-        LyricSource::QqMusic => QQ_CLIENT.get_or_init(|| {
-            build_client("https://y.qq.com/")
-        }),
-        LyricSource::Kugou => KUGOU_CLIENT.get_or_init(|| {
-            build_client("https://www.kugou.com/")
-        }),
-        LyricSource::Lrclib => LRCLIB_CLIENT.get_or_init(|| {
-            build_client("https://lrclib.net/")
+        _ => SHARED_CLIENT.get_or_init(|| {
+            reqwest::Client::builder()
+                .user_agent(USER_AGENT)
+                .pool_max_idle_per_host(2)
+                .pool_idle_timeout(Duration::from_secs(30))
+                // 外层 tokio::time::timeout(5s) 才是真正的截止线；这里仅作兜底。
+                .timeout(Duration::from_secs(30))
+                .build()
+                .expect("build online lyrics http client")
         }),
     }
 }
 
-fn build_client(referer: &str) -> reqwest::Client {
-    let mut headers = reqwest::header::HeaderMap::new();
-    if let Ok(value) = referer.parse() {
-        headers.insert(reqwest::header::REFERER, value);
+fn referer_for(source: LyricSource) -> Option<&'static str> {
+    match source {
+        LyricSource::Netease => None,
+        LyricSource::QqMusic => Some("https://y.qq.com/"),
+        LyricSource::Kugou => Some("https://www.kugou.com/"),
+        LyricSource::Lrclib => Some("https://lrclib.net/"),
     }
-    reqwest::Client::builder()
-        .user_agent(USER_AGENT)
-        .default_headers(headers)
-        // 外层 tokio::time::timeout(5s) 才是真正的截止线；这里仅作兜底。
-        .timeout(Duration::from_secs(30))
-        .build()
-        .expect("build online lyrics http client")
 }
 
 /// 百分号编码：空格编码为 `%20`，其余非 unreserved 字节按 UTF-8 逐字节编码。
@@ -264,8 +258,11 @@ async fn get_text(
     if cancel.load(Ordering::SeqCst) {
         return Err(cancelled(cancel));
     }
-    let response = client(source)
-        .get(url)
+    let mut req = client(source).get(url);
+    if let Some(referer) = referer_for(source) {
+        req = req.header(reqwest::header::REFERER, referer);
+    }
+    let response = req
         .send()
         .await
         .with_context(|| format!("{} request", source.label()))?;
