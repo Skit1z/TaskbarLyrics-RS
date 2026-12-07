@@ -320,7 +320,9 @@ pub(crate) fn appearance_page(
     let c = settings::colors();
     let cfg = crate::config::peek(|c| c.clone());
     let local = local_read();
-    let narrow = this.content_narrow() || this.content_width() < 700.0;
+    // 原版 settings.css：视口 <1100px 时模式演示与设置列改为单列，<720px 时行/模式卡片再堆叠。
+    let display_narrow = this.viewport_width() <= 1100.0;
+    let page_narrow = this.viewport_width() <= 720.0;
     let sliders = this.appearance_controls(cx, build_appearance_controls);
     let layout_scale = cfg.layout_scale_percent();
     this.sync_overlay_scale(layout_scale as f32, window, cx);
@@ -524,7 +526,7 @@ pub(crate) fn appearance_page(
     };
 
     let mut left_col = div().flex().flex_col().gap_3().min_w_0()
-        .when(narrow, |d| d.w_full()).when(!narrow, |d| d.flex_1());
+        .when(display_narrow, |d| d.w_full()).when(!display_narrow, |d| d.flex_1());
 
     col = col.child(
         card_base().flex().flex_col().gap_3().child(
@@ -588,7 +590,7 @@ pub(crate) fn appearance_page(
         .child(
             div()
                 .flex()
-                .when(narrow, |d| d.flex_col()).when(!narrow, |d| d.flex_row())
+                .when(page_narrow, |d| d.flex_col()).when(!page_narrow, |d| d.flex_row())
                 .gap_3()
                 .child(mode_card(
                     "任务栏嵌入",
@@ -1046,8 +1048,8 @@ pub(crate) fn appearance_page(
     // 原版 .display-preview-stage 固定 8:5，视频以 contain 方式内嵌。
     let aspect = 8.0 / 5.0;
     let preview = card_base().flex().flex_col().gap_3()
-        .when(!narrow, |d| d.w(px(330.0)))
-        .when(narrow, |d| d.w_full())
+        .when(!display_narrow, |d| d.w(px(330.0)))
+        .when(display_narrow, |d| d.w_full())
         .flex_none()
         .child(div().text_size(px(13.0)).child(crate::i18n::text("模式演示")))
         .child(div().w_full().aspect_ratio(aspect).rounded(px(7.0)).overflow_hidden()
@@ -1061,14 +1063,20 @@ pub(crate) fn appearance_page(
             .child(crate::i18n::text("打开页面或切换模式时播放一次；演示使用固定示例，实际效果请查看歌词窗口。")));
     let section = std::rc::Rc::new(std::cell::Cell::new(None));
     let measure = section.clone();
-    let preview = if narrow { preview.into_any_element() } else {
+    let preview = if display_narrow { preview.into_any_element() } else {
         crate::sticky::Sticky { child: preview.into_any_element(), scroll: this.scroll().clone(), section }.into_any_element()
     };
-    col = col.child(div().relative().flex()
-        .when(narrow, |d| d.flex_col()).when(!narrow, |d| d.flex_row())
+    let mut layout_row = div().relative().flex()
+        .when(display_narrow, |d| d.flex_col()).when(!display_narrow, |d| d.flex_row())
         .gap_3().items_start()
-        .child(gpui_kit::canvas(move |bounds, _, _| measure.set(Some(bounds)), |_, _, _, _| {}).absolute().inset_0())
-        .child(left_col).child(preview));
+        .child(gpui_kit::canvas(move |bounds, _, _| measure.set(Some(bounds)), |_, _, _, _| {}).absolute().inset_0());
+    // 原版单列布局把模式演示放到最上方（CSS `grid-row: 1`）。
+    if display_narrow {
+        layout_row = layout_row.child(preview).child(left_col);
+    } else {
+        layout_row = layout_row.child(left_col).child(preview);
+    }
+    col = col.child(layout_row);
 
 
 

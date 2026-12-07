@@ -233,8 +233,8 @@ pub struct SettingsWindow {
     page_viewport: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     outgoing_page: Option<std::sync::Arc<gpui::RenderImage>>,
     page_heading: gpui::FocusHandle,
-    content_narrow: bool,
     content_width: f32,
+    viewport_width: f32,
     appearance_sliders: Option<PageSliders>,
     width_slider: Entity<SliderState>,
     scale_slider: Entity<SliderState>,
@@ -400,7 +400,7 @@ impl SettingsWindow {
 
     pub(crate) fn page(&self) -> usize { self.page }
     pub(crate) fn content_width(&self) -> f32 { self.content_width }
-    pub(crate) fn content_narrow(&self) -> bool { self.content_narrow }
+    pub(crate) fn viewport_width(&self) -> f32 { self.viewport_width }
     pub(crate) fn scroll(&self) -> &gpui::ScrollHandle { &self.scroll }
 
     pub(crate) fn track_offset_page(&mut self, entries: &[crate::config::TrackOffsetEntry], search: &str, page_size: usize) -> crate::config::TrackOffsetPage {
@@ -710,8 +710,8 @@ impl SettingsWindow {
             page_viewport: Default::default(),
             outgoing_page: None,
             page_heading: cx.focus_handle(),
-            content_narrow: false,
             content_width: 900.0,
+            viewport_width: 1180.0,
             appearance_sliders: None,
             page: 3, // 默认落在 显示与外观
             width_slider,
@@ -858,8 +858,8 @@ impl Render for SettingsWindow {
         let show_labels = label_opacity > 0.0 || !compact;
         let compact_progress = (SIDEBAR_W - sidebar_width) / (SIDEBAR_W - COMPACT_SIDEBAR_W);
         let narrow = viewport_width < 900.0;
-        self.content_narrow = narrow;
         self.content_width = viewport_width - sidebar_width - 56.0;
+        self.viewport_width = viewport_width;
 
         if self.page_motion.as_ref().is_some_and(|motion| {
             cx.reduce_motion() || now.saturating_duration_since(motion.started) >= TITLE_OUT + TITLE_IN
