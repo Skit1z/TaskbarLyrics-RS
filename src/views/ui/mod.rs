@@ -287,6 +287,25 @@ fn floating_panel_height(width_dip: i32) -> i32 {
     if width_dip < 220 { 128 } else { 96 }
 }
 
+/// 浮窗贴边时留出的空隙，与歌词内容到面板底边的视觉间距一致。
+const FLOATING_SCREEN_MARGIN: f32 = 8.0;
+
+/// 把浮窗可放置区域向内收一圈，避免窗口左侧/底部直接贴死显示器或任务栏。
+fn floating_area(area: windows::Win32::Foundation::RECT, width: i32, height: i32, scale: f32) -> windows::Win32::Foundation::RECT {
+    let margin = (FLOATING_SCREEN_MARGIN * scale).round() as i32;
+    let inset = windows::Win32::Foundation::RECT {
+        left: area.left + margin,
+        top: area.top + margin,
+        right: area.right - margin,
+        bottom: area.bottom - margin,
+    };
+    if inset.right - inset.left >= width && inset.bottom - inset.top >= height {
+        inset
+    } else {
+        area
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Placement {
     floating: bool,
@@ -1228,6 +1247,7 @@ impl LyricOverlay {
                 let (area, work) = self.resolve_floating_position(&mut desired);
                 desired.width = desired.width.min((area.right - area.left).max(1));
                 desired.height = desired.height.min((area.bottom - area.top).max(1));
+                let area = floating_area(area, desired.width, desired.height, scale);
                 (desired.x, desired.y) = overlay::clamp_rect_origin(desired.x, desired.y, desired.width, desired.height, area);
                 work
             };
@@ -1790,6 +1810,17 @@ mod panel_tests {
         assert_eq!(super::floating_panel_layout(-40, 44, 96, shallow), (true, 60));
         assert_eq!(super::floating_panel_height(219), 128);
         assert_eq!(super::floating_panel_height(220), 96);
+    }
+
+    #[test]
+    fn floating_window_never_touches_the_monitor_edge() {
+        let area = windows::Win32::Foundation::RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let inset = super::floating_area(area, 436, 44, 1.0);
+        assert_eq!((inset.left, inset.top), (8, 8));
+        assert_eq!((inset.right, inset.bottom), (1912, 1072));
+        // 窗口比收窄后的区域还大时退回完整区域，避免夹成 0 宽。
+        let tiny = windows::Win32::Foundation::RECT { left: 0, top: 0, right: 100, bottom: 100 };
+        assert_eq!(super::floating_area(tiny, 436, 44, 1.0), tiny);
     }
 
     use super::*;
