@@ -15,6 +15,7 @@ use gpui::{
 
 use crate::playback_state as ui;
 use crate::{config, overlay, tray};
+use windows::Win32::Foundation::{POINT, RECT};
 
 pub const MENU_TITLE: &str = "taskbar-lyrics-rs-tray-menu-v1";
 const SPECTRUM_TITLE: &str = "taskbar-lyrics-rs-spectrum-popup-v1";
@@ -138,27 +139,69 @@ fn popup_options(title: &str, x: i32, y: i32, w: f32, h: f32, scale: f32) -> Win
     }
 }
 
-/// 在鼠标当前位置打开菜单（浮窗歌词右键 / 诊断预览共用）。
-pub(crate) fn open_at_cursor(cx: &mut App, scale: f32, light: bool) {
-    use windows::Win32::Foundation::POINT;
-    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
-    let mut cursor = POINT::default();
-    if unsafe { GetCursorPos(&mut cursor) }.is_ok() {
-        open(cx, cursor.x, cursor.y, scale, light);
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TaskbarEdge {
+    Left,
+    Top,
+    Right,
+    Bottom,
 }
 
-/// 从托盘右键事件打开菜单。`x/y` 是物理像素，`scale` 来自当前歌词窗口 DPI。
+/// 在鼠标当前位置打开菜单（浮窗歌词右键 / 诊断预览共用）。
+pub(crate) fn open_at_cursor(cx: &mut App, scale: f32, light: bool) {
+    use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, TPM_BOTTOMALIGN, TPM_RIGHTALIGN};
+    let mut cursor = POINT::default();
+    if unsafe { GetCursorPos(&mut cursor) }.is_err() {
+        return;
+    }
+    // 光标在屏幕下半区时向上弹、右半区时向左弹，避免菜单越出工作区。
+    let work = overlay::work_area_at(cursor.x, cursor.y);
+    let mut flags = 0;
+    if cursor.x > (work.left + work.right) / 2 {
+        flags |= TPM_RIGHTALIGN.0;
+    }
+    if cursor.y > (work.top + work.bottom) / 2 {
+        flags |= TPM_BOTTOMALIGN.0;
+    }
+    open_menu(cx, cursor, flags, scale, light);
+}
+
+/// 从托盘右键事件打开菜单。`x/y` 是物理像素，`scale` 是兜底 DPI 比例。
 pub(crate) fn open(cx: &mut App, x: i32, y: i32, scale: f32, light: bool) {
+    // 优先以托盘图标矩形为锚点，让菜单整体出现在图标上方（原版行为）。
+    // 多显示器时 GUID 图标可能在另一块屏幕的任务栏上，只有在图标贴近光标时才采用。
+    let icon = tray::icon_rect().filter(|rect| {
+        x >= rect.left - 120
+            && x <= rect.right + 120
+            && y >= rect.top - 120
+            && y <= rect.bottom + 120
+    });
+    let (anchor, flags, dpi_point) = match icon {
+        Some(rect) => {
+            let center = POINT {
+                x: rect.left + (rect.right - rect.left) / 2,
+                y: rect.top + (rect.bottom - rect.top) / 2,
+            };
+            let (anchor, flags) = tray_anchor(rect, taskbar_edge_at(center));
+            (anchor, flags, center)
+        }
+        None => {
+            let cursor = POINT { x, y };
+            let (anchor, flags) = cursor_anchor(cursor, taskbar_edge_at(cursor));
+            (anchor, flags, cursor)
+        }
+    };
+    let scale = monitor_scale_at(dpi_point).unwrap_or(scale);
+    open_menu(cx, anchor, flags, scale, light);
+}
+
+fn open_menu(cx: &mut App, anchor: POINT, flags: u32, scale: f32, light: bool) {
     close_windows(cx);
-    let scale = scale.max(0.5);
-    let (x, y) = overlay::clamp_to_work_area(
-        x,
-        y,
-        (MENU_W * scale).round() as i32,
-        (MENU_H * scale).round() as i32,
-    );
-    let rect = (x, y, (MENU_W * scale).round() as i32, (MENU_H * scale).round() as i32);
+    let scale = scale.clamp(0.5, 4.0);
+    let w = (MENU_W * scale).round() as i32;
+    let h = (MENU_H * scale).round() as i32;
+    let (x, y) = popup_origin(anchor, flags, w, h);
+    let rect = (x, y, w, h);
     let opts = popup_options(MENU_TITLE, x, y, MENU_W, MENU_H, scale);
     let handle = match cx.open_window(opts, move |_, cx| cx.new(|cx| TrayContextMenu::new(light, scale, rect, cx))) {
         Ok(handle) => handle,
@@ -168,8 +211,116 @@ pub(crate) fn open(cx: &mut App, x: i32, y: i32, scale: f32, light: bool) {
         }
     };
     MENU_HANDLE.with(|cell| *cell.borrow_mut() = Some(handle));
-    overlay::apply_window_rect(MENU_TITLE, x, y, (MENU_W * scale).round() as i32, (MENU_H * scale).round() as i32);
+    overlay::apply_window_rect(MENU_TITLE, x, y, w, h);
     overlay::show_topmost(MENU_TITLE);
+}
+
+/// 任务栏停靠边：优先看工作区与显示器区域差；自动隐藏时按离边缘最近的一侧。
+fn taskbar_edge_at(point: POINT) -> TaskbarEdge {
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+        let (work, full) = (info.rcWork, info.rcMonitor);
+        if work.bottom < full.bottom {
+            return TaskbarEdge::Bottom;
+        }
+        if work.top > full.top {
+            return TaskbarEdge::Top;
+        }
+        if work.left > full.left {
+            return TaskbarEdge::Left;
+        }
+        if work.right < full.right {
+            return TaskbarEdge::Right;
+        }
+        let distances = [
+            (TaskbarEdge::Left, (point.x - full.left).abs()),
+            (TaskbarEdge::Right, (full.right - point.x).abs()),
+            (TaskbarEdge::Top, (point.y - full.top).abs()),
+            (TaskbarEdge::Bottom, (full.bottom - point.y).abs()),
+        ];
+        if let Some((edge, _)) = distances.into_iter().min_by_key(|(_, distance)| *distance) {
+            return edge;
+        }
+    }
+    TaskbarEdge::Bottom
+}
+
+/// 托盘图标的锚点与对齐标志：底边任务栏把菜单放在图标正上方。
+fn tray_anchor(rect: RECT, edge: TaskbarEdge) -> (POINT, u32) {
+    use windows::Win32::UI::WindowsAndMessaging::{TPM_BOTTOMALIGN, TPM_RIGHTALIGN, TPM_VERTICAL};
+    let center_y = rect.top + (rect.bottom - rect.top) / 2;
+    match edge {
+        TaskbarEdge::Bottom => (
+            POINT { x: rect.right, y: rect.top - 1 },
+            TPM_RIGHTALIGN.0 | TPM_BOTTOMALIGN.0,
+        ),
+        TaskbarEdge::Top => (POINT { x: rect.right, y: rect.bottom + 1 }, TPM_RIGHTALIGN.0),
+        TaskbarEdge::Left => (POINT { x: rect.right + 1, y: center_y }, TPM_VERTICAL.0),
+        TaskbarEdge::Right => (
+            POINT { x: rect.left - 1, y: center_y },
+            TPM_RIGHTALIGN.0 | TPM_VERTICAL.0,
+        ),
+    }
+}
+
+/// 拿不到托盘图标矩形（图标在溢出面板里）时，退回光标位置。
+fn cursor_anchor(cursor: POINT, edge: TaskbarEdge) -> (POINT, u32) {
+    use windows::Win32::UI::WindowsAndMessaging::{TPM_BOTTOMALIGN, TPM_RIGHTALIGN, TPM_VERTICAL};
+    let flags = match edge {
+        TaskbarEdge::Bottom => TPM_RIGHTALIGN.0 | TPM_BOTTOMALIGN.0,
+        TaskbarEdge::Top => TPM_RIGHTALIGN.0,
+        TaskbarEdge::Left => TPM_VERTICAL.0,
+        TaskbarEdge::Right => TPM_RIGHTALIGN.0 | TPM_VERTICAL.0,
+    };
+    (cursor, flags)
+}
+
+/// 交给系统按 TPM_* 对齐并夹到工作区；失败时手动向左上收。
+fn popup_origin(anchor: POINT, flags: u32, width: i32, height: i32) -> (i32, i32) {
+    use windows::Win32::Foundation::{RECT, SIZE};
+    use windows::Win32::UI::WindowsAndMessaging::{CalculatePopupWindowPosition, TPM_WORKAREA};
+    let size = SIZE { cx: width, cy: height };
+    let exclude = RECT {
+        left: anchor.x,
+        top: anchor.y,
+        right: anchor.x + 1,
+        bottom: anchor.y + 1,
+    };
+    let mut out = RECT::default();
+    if unsafe {
+        CalculatePopupWindowPosition(
+            &anchor,
+            &size,
+            flags | TPM_WORKAREA.0,
+            Some(&exclude),
+            &mut out,
+        )
+    }
+    .is_ok()
+    {
+        return (out.left, out.top);
+    }
+    let work = overlay::work_area_at(anchor.x, anchor.y);
+    let x = (anchor.x - width).clamp(work.left, (work.right - width).max(work.left));
+    let y = (anchor.y - height).clamp(work.top, (work.bottom - height).max(work.top));
+    (x, y)
+}
+
+/// 菜单所在显示器的有效 DPI 比例，保证物理窗口尺寸与 gpui 逻辑尺寸一致。
+fn monitor_scale_at(point: POINT) -> Option<f32> {
+    use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONEAREST};
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) };
+    let (mut dpi_x, mut dpi_y) = (96u32, 96u32);
+    unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }.ok()?;
+    (dpi_x > 0).then(|| dpi_x as f32 / 96.0)
 }
 
 /// 菜单窗体外的按键或 Esc 关闭（原版用低级别鼠标钩子，这里用 70ms 轮询）。
@@ -247,7 +398,7 @@ impl TrayContextMenu {
         });
     }
 
-    /// 子菜单相对主菜单右侧/左侧弹出，和原版 `SpectrumModePopup.Placement` 一致。
+    /// 子菜单相对主菜单右侧/左侧弹出，并像 WPF `Placement="Right"` 一样垂直居中到「显示频谱」行。
     fn open_spectrum(&mut self, cx: &mut Context<Self>) {
         Self::close_popup(cx);
         let (mx, my, mw, _) = overlay::window_rect(MENU_TITLE).unwrap_or((0, 0, 0, 0));
@@ -258,9 +409,11 @@ impl TrayContextMenu {
         let left_space = mx - work.left;
         let open_right = right_space >= pw || right_space >= left_space;
         let x = if open_right { mx + mw + 1 } else { mx - pw - 1 };
-        // 主菜单：48px 模式条 + 1px 分隔 + 6 行 × 32px = 241px。
-        let y = my + ((48.0 + 1.0 + 32.0 * 6.0) * self.scale).round() as i32;
-        let (x, y) = overlay::clamp_to_work_area(x, y, pw, ph);
+        // 模式栏 48 + 分隔 1 + 前两行 64 + 分隔 1 + 前三行 96 = 显示频谱行顶部 210；
+        // 128px 子菜单居中到 32px 行上，再上移 (128-32)/2 = 48px。
+        let spectrum_row_top = 48.0 + 1.0 + 32.0 * 2.0 + 1.0 + 32.0 * 3.0;
+        let y = my + ((spectrum_row_top - (POPUP_H - 32.0) / 2.0) * self.scale).round() as i32;
+        let (x, y) = overlay::clamp_rect_origin(x, y, pw, ph, work);
         *POPUP_RECT.lock().unwrap() = Some((x, y, pw, ph));
         let opts = popup_options(SPECTRUM_TITLE, x, y, POPUP_W, POPUP_H, self.scale);
         let light = self.light;
@@ -383,24 +536,27 @@ impl Render for TrayContextMenu {
             .id("tray-menu-root")
             .relative()
             .size_full()
+            .overflow_hidden()
             .font_family(MENU_FONT)
             .child(
                 gpui::div()
                     .absolute()
-                    .inset_0()
+                    .top_0()
+                    .left_0()
+                    .w(px(MENU_W))
+                    .h(px(MENU_H))
                     .rounded(px(8.0))
                     .overflow_hidden()
                     .bg(rgba(solid(p.surface)))
-                    .border_1()
-                    .border_color(rgba(solid(if self.light { 0xD8E2ED } else { 0x1E1E1E })))
                     .child(
                         gpui::div()
                             .h(px(48.0))
+                            .px(px(8.0))
+                            .pt(px(8.0))
                             .child(
                                 gpui::div()
-                                    .mx(px(8.0))
-                                    .mt(px(8.0))
                                     .h(px(32.0))
+                                    .w_full()
                                     .p(px(2.0))
                                     .rounded(px(6.0))
                                     .bg(rgba(solid(p.track)))
@@ -516,16 +672,18 @@ impl Render for SpectrumPopup {
             .id("spectrum-popup-root")
             .relative()
             .size_full()
+            .overflow_hidden()
             .font_family(MENU_FONT)
             .child(
                 gpui::div()
                     .absolute()
-                    .inset_0()
+                    .top_0()
+                    .left_0()
+                    .w(px(POPUP_W))
+                    .h(px(POPUP_H))
                     .rounded(px(8.0))
                     .overflow_hidden()
                     .bg(rgba(solid(p.surface)))
-                    .border_1()
-                    .border_color(rgba(solid(if self.light { 0xD8E2ED } else { 0x1E1E1E })))
                     .child(
                         gpui::div()
                             .flex()
@@ -548,6 +706,21 @@ mod tests {
         // TrayMenuWindow.xaml: 210×339；子菜单 4 行 × 32px = 128px。
         assert_eq!((MENU_W, MENU_H), (210.0, 339.0));
         assert_eq!((POPUP_W, POPUP_H), (210.0, 128.0));
+    }
+
+    #[test]
+    fn bottom_taskbar_menu_opens_above_the_icon() {
+        use windows::Win32::UI::WindowsAndMessaging::{TPM_BOTTOMALIGN, TPM_RIGHTALIGN};
+        let icon = RECT {
+            left: 1700,
+            top: 1032,
+            right: 1724,
+            bottom: 1056,
+        };
+        let (anchor, flags) = tray_anchor(icon, TaskbarEdge::Bottom);
+        // 右下角对齐图标右上角再上移 1px：菜单完全落在任务栏上方。
+        assert_eq!((anchor.x, anchor.y), (1724, 1031));
+        assert_eq!(flags, TPM_RIGHTALIGN.0 | TPM_BOTTOMALIGN.0);
     }
 
     #[test]

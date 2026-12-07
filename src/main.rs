@@ -205,6 +205,12 @@ fn main() {
         if std::env::args().any(|arg| arg == "--preview-tray-menu") {
             use windows::Win32::Foundation::POINT;
             use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+            // 诊断用：同时注册托盘图标，验证菜单是否贴在图标上方。
+            if std::env::var_os("TL_PREVIEW_TRAY_ICON").is_some() {
+                if let Ok(icon) = crate::tray::init() {
+                    crate::tray::retain(icon);
+                }
+            }
             let mut cursor = POINT::default();
             let _ = unsafe { GetCursorPos(&mut cursor) };
             let light = std::env::var_os("TLR_MENU_LIGHT").is_some() || ui::system_uses_light_theme();

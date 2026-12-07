@@ -54,6 +54,18 @@ pub fn take_context_menu_request() -> Option<(i32, i32)> {
     CONTEXT_MENU_REQUEST.lock().unwrap().take()
 }
 
+/// 托盘图标当前的物理矩形；图标收进溢出面板或注册失败时返回 None。
+pub fn icon_rect() -> Option<windows::Win32::Foundation::RECT> {
+    use windows::Win32::UI::Shell::{Shell_NotifyIconGetRect, NOTIFYICONIDENTIFIER};
+    let identifier = NOTIFYICONIDENTIFIER {
+        cbSize: std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32,
+        hWnd: windows::Win32::Foundation::HWND::default(),
+        uID: 0,
+        guidItem: windows::core::GUID::from_u128(*TRAY_GUID),
+    };
+    unsafe { Shell_NotifyIconGetRect(&identifier).ok() }
+}
+
 /// 托盘通知：aux 线程可调用，gpui 轮询循环用 `take_notification` 取走并展示。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notification {
