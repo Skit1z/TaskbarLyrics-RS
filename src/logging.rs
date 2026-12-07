@@ -5,6 +5,7 @@
 //!   归档成 `app-YYYY-MM-DD.log` 并重新从 `app.log` 开始。
 //! - 超过 7 天的 `app*.log` 自动删除。写日志失败一律忽略，绝不影响主流程。
 
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -24,6 +25,15 @@ struct State {
 }
 
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
+
+/// 诊断事件（`event`）的去重状态：同键同内容只记录状态变化，持续状态周期重复。
+struct EventState {
+    last_message: String,
+    last_logged: Option<SystemTime>,
+    suppressed: u64,
+}
+
+static EVENTS: OnceLock<Mutex<HashMap<String, EventState>>> = OnceLock::new();
 
 fn state() -> &'static Mutex<State> {
     STATE.get_or_init(|| {
@@ -62,6 +72,45 @@ pub fn log_dir() -> PathBuf {
 /// 追加一行；所有 I/O 错误都静默忽略。
 pub fn append(level: &str, message: &str) {
     let _ = append_inner(level, message);
+}
+
+/// 诊断事件：同键内容变化立即记录（并补报此前被省略的次数）；
+/// 同一状态持续期间每 `interval` 重复一次，其余静默跳过。
+/// 用于高频调用的绘制 / 嵌入路径：失败不再无声，成功也不刷屏。
+pub fn event(key: &str, interval: Duration, message: &str) {
+    let map = EVENTS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let entry = guard.entry(key.to_string()).or_insert_with(|| EventState {
+        last_message: String::new(),
+        last_logged: None,
+        suppressed: 0,
+    });
+    let now = SystemTime::now();
+    if entry.last_message != message {
+        let suppressed = entry.suppressed;
+        entry.suppressed = 0;
+        entry.last_logged = Some(now);
+        entry.last_message = message.to_string();
+        drop(guard);
+        if suppressed > 0 {
+            append("INFO", &format!("{message}（此前相同状态已省略 {suppressed} 次）"));
+        } else {
+            append("INFO", message);
+        }
+        return;
+    }
+    let due = entry
+        .last_logged
+        .and_then(|last| now.duration_since(last).ok())
+        .is_none_or(|elapsed| elapsed >= interval);
+    if due {
+        entry.last_logged = Some(now);
+        entry.suppressed = 0;
+        drop(guard);
+        append("INFO", &format!("{message}（持续中，每 {interval:?} 重复一次）"));
+    } else {
+        entry.suppressed += 1;
+    }
 }
 
 fn append_inner(level: &str, message: &str) -> std::io::Result<()> {
@@ -222,6 +271,14 @@ macro_rules! log_info {
     };
 }
 
+/// 节流诊断事件：状态变化立即记录，持续状态每 `interval` 重复（防高频刷屏）。
+#[macro_export]
+macro_rules! log_event {
+    ($key:expr, $interval:expr, $($arg:tt)*) => {
+        $crate::logging::event($key, $interval, &format!($($arg)*))
+    };
+}
+
 /// 写日志（stderr 静默）。
 #[macro_export]
 macro_rules! log_warn {
@@ -295,6 +352,16 @@ mod tests {
         let app_log = log_dir().join("app.log");
         let text = fs::read_to_string(&app_log).expect("read app.log");
         assert!(text.contains("[INFO] first line"));
+
+        // 诊断事件：状态变化立即记录并补报省略次数，同状态静默跳过。
+        event("test-event", Duration::from_secs(3600), "状态 A");
+        event("test-event", Duration::from_secs(3600), "状态 A"); // 同状态 → 跳过
+        event("test-event", Duration::from_secs(3600), "状态 A"); // 同状态 → 再跳过
+        event("test-event", Duration::from_secs(3600), "状态 B"); // 变化 → 立即记录并补报
+        let text = fs::read_to_string(&app_log).expect("read app.log after events");
+        assert!(text.contains("状态 A"));
+        assert!(text.contains("此前相同状态已省略 2 次"));
+        assert!(text.contains("状态 B"));
 
         // 造一个超过 5 MiB 的日志，下一次追加应触发轮转。
         let big = "x".repeat(MAX_FILE_BYTES as usize + 8);

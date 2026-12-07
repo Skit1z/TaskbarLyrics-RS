@@ -342,6 +342,12 @@ pub fn place_lyrics(
             .or_else(|| unsafe { FindWindowW(windows::core::w!("Shell_TrayWnd"), None) }.ok())
     };
     if !floating && target_bar.is_none() {
+        // 高频调用点：用节流事件记录，避免 shell 重建期间无声失败无从排查。
+        crate::log_event!(
+            "place-no-taskbar",
+            std::time::Duration::from_secs(60),
+            "未找到可嵌入的任务栏窗口（Shell_TrayWnd 不存在或无效），歌词暂停放置"
+        );
         return PlaceResult::Failed;
     }
 

@@ -547,6 +547,10 @@ impl LyricOverlay {
             return;
         }
         self.replaced = true;
+        crate::log_info!(
+            "重建歌词窗口（跨宿主换父或脱离嵌入，floating={}，desired=({},{},{},{})）",
+            desired.floating, desired.x, desired.y, desired.width, desired.height
+        );
         self.close_panel(cx);
         self.close_floating_children(cx);
         self.close_floating_window(cx);
@@ -828,6 +832,14 @@ impl LyricOverlay {
             && !TASKBAR_HIDDEN.load(Ordering::SeqCst)
             && !(config::peek(|c| c.hide_when_idle) && self.track.is_none());
         if show != self.overlay_shown {
+            crate::log_info!(
+                "歌词覆盖层{}（显示开关={} 外壳遮挡={} 空闲自动隐藏={} 浮窗模式={}）",
+                if show { "进入显示" } else { "进入隐藏" },
+                LYRICS_VISIBLE.load(Ordering::SeqCst),
+                hidden,
+                config::peek(|c| c.hide_when_idle) && self.track.is_none(),
+                floating,
+            );
             self.overlay_shown = show;
             self.overlay_pinned = false;
             if show {
@@ -1261,6 +1273,13 @@ impl LyricOverlay {
                 overlay::place_lyrics(self.lyrics_title(), desired.x, desired.y, desired.width, desired.height,
                     desired.floating, self.taskbar_fallback_target == Some(target_gen))
             };
+            // 诊断事件：定位结果变化立即记录、持续状态周期重复，便于事后还原绘制链路。
+            crate::log_event!(
+                "overlay-place",
+                std::time::Duration::from_secs(120),
+                "歌词定位结果: {placed:?}（floating={}）",
+                desired.floating
+            );
             match placed {
                 overlay::PlaceResult::Placed | overlay::PlaceResult::TaskbarFallback => {
                     self.taskbar_fallback_target = (placed == overlay::PlaceResult::TaskbarFallback).then_some(target_gen);

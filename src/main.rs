@@ -89,6 +89,14 @@ pub const PANEL_H_PX: i32 = 124;
 
 fn main() {
     logging::init();
+    crate::log_info!(
+        "启动 taskbar-lyrics-rs v{}（{} 构建，PID {}，exe={}，日志目录={}）",
+        env!("CARGO_PKG_VERSION"),
+        if cfg!(debug_assertions) { "debug" } else { "release" },
+        std::process::id(),
+        std::env::current_exe().map(|path| path.display().to_string()).unwrap_or_default(),
+        logging::log_dir().display(),
+    );
     // 恢复上次中断的事务：只做本地文件检查，不联网、不阻塞正常启动。
     updater::recover_pending_on_startup();
     // 单实例只作用于常规启动；诊断/预览 CLI 仍可并行打开独立窗口，行为不变。
@@ -225,23 +233,34 @@ fn main() {
             crate::log_error!("hotkeys: {e}");
         }
         match tray::init() {
-            Ok(tray) => tray::retain(tray),
+            Ok(tray) => {
+                crate::log_info!("托盘图标注册成功");
+                tray::retain(tray);
+            }
             Err(e) => crate::log_error!("tray init failed: {e}"),
         }
 
         // 隐藏创建后先完成原生任务栏定位，再显式同步 GPUI 布局尺寸。
         // 避免安装后启动时先露出默认位置/尺寸的顶层窗口。
         let initial_bounds = overlay::taskbar_rect().map(|rect| {
+            crate::log_info!(
+                "启动时任务栏存在：rect=({},{},{},{})",
+                rect.left, rect.top, rect.right, rect.bottom
+            );
             Bounds {
                 origin: point(px(rect.left as f32), px(rect.top as f32)),
                 size: size(px(420.0), px((rect.bottom - rect.top) as f32)),
             }
-        }).unwrap_or_else(|| Bounds::centered(None, size(px(420.0), px(48.0)), cx));
+        }).unwrap_or_else(|| {
+            crate::log_warn!("启动时未找到任务栏窗口（Shell_TrayWnd 不存在），歌词窗口暂用屏幕居中兜底");
+            Bounds::centered(None, size(px(420.0), px(48.0)), cx)
+        });
 
         let Some(_handle) = ui::LyricOverlay::open_window(cx, ui::LyricOverlay::new(), initial_bounds) else {
             crate::log_error!("failed to open overlay window");
             return;
         };
+        crate::log_info!("歌词覆盖层窗口已创建");
 
         // 冷启动初始化完成后回收一次冷页工作集。
         cx.spawn(async move |cx| {
