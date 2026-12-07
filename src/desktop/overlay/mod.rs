@@ -456,7 +456,14 @@ pub fn place_lyrics(
             if GetAncestor(hwnd, GA_PARENT) != bar {
                 let reason = attempted.err().map_or_else(
                     || "parent mismatch".to_owned(),
-                    |error| format!("SetParent error 0x{:08X}", error.code().0 as u32),
+                    |error| {
+                        let code = error.code().0 as u32;
+                        if code == 0x80070005 {
+                            format!("SetParent error 0x{code:08X}（任务栏权限高于本程序：请以管理员身份运行，或重启 Explorer）")
+                        } else {
+                            format!("SetParent error 0x{code:08X}")
+                        }
+                    },
                 );
                 SetWindowLongPtrW(hwnd, GWL_STYLE, (style & !(WS_CHILD.0 as isize)) | WS_POPUP.0 as isize);
                 SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);

@@ -538,10 +538,17 @@ FunctionEnd
 Function RunApp
   ClearErrors
   SetOutPath "$INSTDIR"
-  ExecShell "open" "$INSTDIR\${APP_EXE}" "" SW_SHOWNORMAL
+  ; 更新完成后优先以管理员身份启动：任务栏由管理员权限运行时，普通权限进程
+  ; 会被 UIPI 拒绝 SetParent/托盘注册，导致歌词无法嵌入。
+  ExecShell "runas" "$INSTDIR\${APP_EXE}" "" SW_SHOWNORMAL
   ${If} ${Errors}
-    MessageBox MB_OK|MB_ICONEXCLAMATION "无法启动 ${APP_NAME}，请检查安装目录中的程序文件。"
-    Abort
+    ; 用户取消 UAC 或系统不支持提权时退回普通启动，保证程序仍能打开。
+    ClearErrors
+    ExecShell "open" "$INSTDIR\${APP_EXE}" "" SW_SHOWNORMAL
+    ${If} ${Errors}
+      MessageBox MB_OK|MB_ICONEXCLAMATION "无法启动 ${APP_NAME}，请检查安装目录中的程序文件。"
+      Abort
+    ${EndIf}
   ${EndIf}
 FunctionEnd
 Function ToggleCheck

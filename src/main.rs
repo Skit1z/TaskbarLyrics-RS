@@ -257,7 +257,10 @@ fn main() {
                 crate::log_info!("托盘图标注册成功");
                 tray::retain(tray);
             }
-            Err(e) => crate::log_error!("tray init failed: {e}"),
+            Err(e) => {
+                crate::log_error!("tray init failed: {e}");
+                crate::log_warn!("若 Explorer 以管理员身份运行而本程序为普通权限，系统会拒绝托盘图标与任务栏嵌入；请以管理员身份运行本程序。");
+            }
         }
 
         // 隐藏创建后先完成原生任务栏定位，再显式同步 GPUI 布局尺寸。
