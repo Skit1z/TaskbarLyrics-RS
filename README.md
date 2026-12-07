@@ -11,12 +11,12 @@
 </p>
 
 <p align="center">
-  把同步歌词直接融进 Windows 任务栏，用 Rust + GPUI 原生重写，轻快、省内存、不折腾。
+  把同步歌词直接融进 Windows 任务栏，用 Rust + GPUI 原生重写，常驻内存降低10倍。
 </p>
 
 ## 为什么重写
 
-我重写 [TaskbarLyrics](https://github.com/ANYNC/TaskbarLyrics)，主要是为了降低歌词工具长期驻留后台的开销。歌词通常会跟着播放器开一整天，所以我更关心暂停、空闲和窗口隐藏时还会占多少资源，以及打开逐字扫描、频谱和多屏悬浮后会增加多少负担。
+重写 [TaskbarLyrics](https://github.com/ANYNC/TaskbarLyrics)，主要是降低内存占用，一个歌词显示还要占用大几百MB，让本就寸土寸金的内存更加捉襟见肘。
 
 原版通过 .NET、WPF 和 WebView2 显示歌词。RS 改用 Rust 和 GPUI，让歌词、设置和控制面板在同一个应用进程内原生渲染，省去 WebView2 进程组。重写也针对画面更新、音频采集和图像资源的生命周期做了优化。
 
