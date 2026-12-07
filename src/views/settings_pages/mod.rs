@@ -14,23 +14,32 @@ pub(super) fn card_base() -> gpui_kit::Div {
     use gpui_kit::{px, rgb, rgba, Styled};
     let c = crate::settings::colors();
     gpui_kit::div()
-        .p_3()
-        .rounded(px(9.0))
+        .px(px(18.0))
+        .py(px(14.0))
+        .rounded(px(10.0))
         .border_1()
         .border_color(rgba(c.card_border << 8 | 0xFF))
         .bg(rgb(c.card_bg))
+        .shadow_sm()
 }
 
 pub(super) fn section_head(title: &'static str, desc: &'static str) -> gpui_kit::AnyElement {
-    use gpui_kit::{px, rgb, IntoElement, ParentElement, Styled};
+    use gpui_kit::{px, rgb, FontWeight, IntoElement, ParentElement, Styled};
     gpui_kit::div()
         .flex()
         .flex_col()
-        .gap_0p5()
-        .child(gpui_kit::div().text_size(px(12.5)).child(crate::i18n::text(title)))
+        .gap(px(4.0))
         .child(
             gpui_kit::div()
-                .text_size(px(10.5))
+                .text_size(px(14.0))
+                .line_height(px(18.0))
+                .font_weight(FontWeight::BOLD)
+                .child(crate::i18n::text(title)),
+        )
+        .child(
+            gpui_kit::div()
+                .text_size(px(11.0))
+                .line_height(px(16.0))
                 .text_color(rgb(crate::settings::colors().text_sub))
                 .child(crate::i18n::text(desc)),
         )
@@ -42,25 +51,34 @@ pub(super) fn setting_row(
     desc: &'static str,
     control: gpui_kit::AnyElement,
 ) -> gpui_kit::AnyElement {
-    use gpui_kit::{px, rgb, IntoElement, ParentElement, Styled};
+    use gpui_kit::{px, rgb, FontWeight, IntoElement, ParentElement, Styled};
     gpui_kit::div()
         .flex()
         .flex_row()
         .flex_wrap()
         .items_center()
         .justify_between()
-        .gap_3()
-        .py_2()
+        .gap(px(24.0))
+        .min_h(px(58.0))
+        .px(px(18.0))
+        .py(px(10.0))
         .child(
             gpui_kit::div()
                 .flex()
                 .flex_col()
-                .gap_0p5()
+                .gap(px(3.0))
                 .min_w_0()
-                .child(gpui_kit::div().text_size(px(12.0)).child(crate::i18n::text(label)))
                 .child(
                     gpui_kit::div()
-                        .text_size(px(10.5))
+                        .text_size(px(13.0))
+                        .line_height(px(17.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(crate::i18n::text(label)),
+                )
+                .child(
+                    gpui_kit::div()
+                        .text_size(px(11.0))
+                        .line_height(px(16.0))
                         .text_color(rgb(crate::settings::colors().text_sub))
                         .child(crate::i18n::text(desc)),
                 ),
@@ -80,8 +98,9 @@ pub(super) fn card_with(title: &str, desc: &str, badge: Option<gpui_kit::AnyElem
         .gap_4()
         .w_full()
         .min_w_0()
-        .px_4()
-        .py_3()
+        .px(px(18.0))
+        .pt(px(15.0))
+        .pb(px(13.0))
         .border_b_1()
         .border_color(rgba(c.card_border << 8 | 0x80))
         .child(
@@ -90,18 +109,18 @@ pub(super) fn card_with(title: &str, desc: &str, badge: Option<gpui_kit::AnyElem
                 .flex_col()
                 .flex_1()
                 .min_w_0()
-                .gap_1()
+                .gap(px(4.0))
                 .child(
                     gpui_kit::div()
-                        .text_size(px(13.0))
+                        .text_size(px(14.0))
                         .line_height(px(18.0))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .font_weight(FontWeight::BOLD)
                         .child(crate::i18n::text(title)),
                 )
                 .child(
                     gpui_kit::div()
                         .text_size(px(11.0))
-                        .line_height(px(15.0))
+                        .line_height(px(16.0))
                         .text_color(rgb(c.text_sub))
                         .child(crate::i18n::text(desc)),
                 ),
@@ -119,6 +138,7 @@ pub(super) fn card_with(title: &str, desc: &str, badge: Option<gpui_kit::AnyElem
         .border_1()
         .border_color(rgba(c.card_border << 8 | 0xFF))
         .bg(rgb(c.card_bg))
+        .shadow_sm()
         .child(head)
 }
 
@@ -127,25 +147,26 @@ pub(super) fn titled_card(title: &str, desc: &str) -> gpui_kit::Div {
 }
 
 pub(super) fn row(label: &str, desc: &str, control: gpui_kit::AnyElement) -> gpui_kit::AnyElement {
-    use gpui_kit::{px, rgb, IntoElement, ParentElement, Styled};
+    use gpui_kit::{px, rgb, rgba, FontWeight, IntoElement, ParentElement, Styled};
     let c = crate::settings::colors();
     let mut copy = gpui_kit::div()
         .flex()
         .flex_col()
-        .gap_1()
+        .gap(px(3.0))
         .min_w(px(150.0))
         .flex_1()
         .child(
             gpui_kit::div()
-                .text_size(px(12.0))
-                .line_height(px(16.0))
+                .text_size(px(13.0))
+                .line_height(px(17.0))
+                .font_weight(FontWeight::SEMIBOLD)
                 .child(crate::i18n::text(label)),
         );
     if !desc.is_empty() {
         copy = copy.child(
             gpui_kit::div()
-                .text_size(px(10.5))
-                .line_height(px(14.0))
+                .text_size(px(11.0))
+                .line_height(px(16.0))
                 .text_color(rgb(c.text_sub))
                 .child(crate::i18n::text(desc)),
         );
@@ -156,10 +177,12 @@ pub(super) fn row(label: &str, desc: &str, control: gpui_kit::AnyElement) -> gpu
         .flex_wrap()
         .items_center()
         .justify_between()
-        .gap_4()
-        .min_h(px(52.0))
-        .px_4()
-        .py_2()
+        .gap(px(24.0))
+        .min_h(px(58.0))
+        .px(px(18.0))
+        .py(px(10.0))
+        .border_b_1()
+        .border_color(rgba(c.card_border << 8 | 0x66))
         .child(copy)
         .child(gpui_kit::div().max_w_full().child(control))
         .into_any_element()
@@ -168,6 +191,11 @@ pub(super) fn row(label: &str, desc: &str, control: gpui_kit::AnyElement) -> gpu
 /// The application composes settings pages with the retained window state.
 pub(crate) fn toggle_window(cx: &mut gpui_kit::App) {
     crate::settings::toggle_window(cx, render_page);
+}
+
+/// 托盘自绘菜单「调整当前歌曲偏移」：打开设置并直达单曲偏移页。
+pub(crate) fn open_offset_settings(cx: &mut gpui_kit::App) {
+    crate::settings::open_window_at(cx, render_page, 6);
 }
 
 fn render_page(

@@ -88,6 +88,7 @@ pub(crate) fn focus_color() -> gpui::Rgba { rgb(colors().toggle_on) }
 #[derive(Clone, Copy)]
 pub(crate) struct ToolColors {
     pub(crate) bg: u32,
+    pub(crate) sidebar_bg: u32,
     // 注意：gpui 的 rgba() 读取 0xRRGGBBAA，而不是 0xAARRGGBB。
     pub(crate) sidebar_item_hover: u32, // RRGGBBAA
     pub(crate) sidebar_item_active: u32, // RRGGBBAA
@@ -97,6 +98,7 @@ pub(crate) struct ToolColors {
     pub(crate) card_bg: u32,
     pub(crate) card_border: u32,
     pub(crate) toggle_on: u32,
+    pub(crate) success: u32,
 }
 
 pub(crate) fn system_uses_light_theme() -> bool {
@@ -127,6 +129,13 @@ pub(crate) fn system_uses_light_theme() -> bool {
     }
 }
 
+/// 当前工具窗口主题解析结果（设置、自绘托盘菜单共用）。
+pub(crate) fn tool_window_is_light() -> bool {
+    let theme = crate::config::peek(|c| c.tool_window_theme.clone());
+    crate::config::resolve_tool_window_theme(&theme, system_uses_light_theme())
+        == crate::config::ToolTheme::Light
+}
+
 pub(crate) fn colors() -> ToolColors {
     thread_local! { static CACHE: std::cell::Cell<Option<(u64, std::time::Instant, ToolColors)>> = const { std::cell::Cell::new(None) }; }
     let revision = crate::config::revision();
@@ -136,30 +145,36 @@ pub(crate) fn colors() -> ToolColors {
     let theme = crate::config::peek(|c| c.tool_window_theme.clone());
     let dark = crate::config::resolve_tool_window_theme(&theme, system_uses_light_theme())
         == crate::config::ToolTheme::Dark;
+    // 对齐原版 settings.css 的 oklch 灰阶：浅色背景 #FAFAFA / 侧栏 #F5F5F5 /
+    // 卡片纯白；深色背景 #0A0A0A / 侧栏与卡片 #171717。强调色保持中性灰。
     let result = if dark {
         ToolColors {
-            bg: 0x18181B,
-            sidebar_item_hover: 0xFFFFFF14,
-            sidebar_item_active: 0x2A2A2DFF,
-            selected_bg: 0x2A2A2DFF,
-            text_main: 0xF4F4F5,
-            text_sub: 0xA1A1AA,
-            card_bg: 0x232323,
-            card_border: 0x333333,
+            bg: 0x0A0A0A,
+            sidebar_bg: 0x171717,
+            sidebar_item_hover: 0x202020FF,
+            sidebar_item_active: 0x262626FF,
+            selected_bg: 0x262626FF,
+            text_main: 0xFAFAFA,
+            text_sub: 0xA1A1A1,
+            card_bg: 0x171717,
+            card_border: 0x2E2E2E,
             // 这两个值只经 rgb() 使用（rgb 取低 24 位），不能带 alpha 字节。
-            toggle_on: 0x002563EB,
+            toggle_on: 0xE5E5E5,
+            success: 0x1DD384,
         }
     } else {
         ToolColors {
-            bg: 0xFFFFFF,
-            sidebar_item_hover: 0x0A0A0A0E,
-            sidebar_item_active: 0x14141418,
-            selected_bg: 0x00000008,
-            text_main: 0x1A1A1A,
-            text_sub: 0x8A8A8A,
-            card_bg: 0xF7F7F7,
-            card_border: 0xE4E4E4,
-            toggle_on: 0x002B7BD3,
+            bg: 0xFAFAFA,
+            sidebar_bg: 0xF5F5F5,
+            sidebar_item_hover: 0xE9E9E9FF,
+            sidebar_item_active: 0xEBEBEBFF,
+            selected_bg: 0xEBEBEBFF,
+            text_main: 0x171717,
+            text_sub: 0x585858,
+            card_bg: 0xFFFFFF,
+            card_border: 0xE6E6E6,
+            toggle_on: 0x171717,
+            success: 0x00773D,
         }
     };
     CACHE.with(|cache| cache.set(Some((revision, std::time::Instant::now(), result))));
@@ -270,6 +285,17 @@ pub(crate) fn sync_component_theme(cx: &mut gpui::App) {
 }
 
 pub fn toggle_window(cx: &mut gpui::App, render_page: PageRenderer) {
+    open_window_at(cx, render_page, 3);
+}
+
+/// 打开设置窗口并定位到指定页（托盘菜单「调整当前歌曲偏移」直达第 6 页）。
+pub fn open_window_at(cx: &mut gpui::App, render_page: PageRenderer, page: usize) {
+    // 仅用于视觉回归预览：TL_PREVIEW_SETTINGS_PAGE=7 可直接打开指定页。
+    let page = std::env::var("TL_PREVIEW_SETTINGS_PAGE")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| *value < PAGES.len())
+        .unwrap_or(page);
     let _ = crate::fonts::ensure_weight(cx, crate::fonts::FontWeight::Regular);
     if let Some(handle) = SETTINGS_HANDLE.with(|cell| cell.borrow_mut().take()) {
         if handle.update(cx, |_, window, _| window.remove_window()).is_ok() { return; }
@@ -292,7 +318,11 @@ pub fn toggle_window(cx: &mut gpui::App, render_page: PageRenderer) {
     sync_component_theme(cx);
     eprintln!("[settings] opts.show={:?} focus={:?} kind={:?}", opts.show, opts.focus, opts.kind);
     let opened = gpui_kit::open_window(opts, cx, |window, cx| {
-        cx.new(|cx| SettingsWindow::new(window, cx, render_page))
+        cx.new(|cx| {
+            let mut settings = SettingsWindow::new(window, cx, render_page);
+            settings.page = page;
+            settings
+        })
     });
     match &opened {
         Ok((handle, _entity)) => {
@@ -829,7 +859,7 @@ impl Render for SettingsWindow {
         let compact_progress = (SIDEBAR_W - sidebar_width) / (SIDEBAR_W - COMPACT_SIDEBAR_W);
         let narrow = viewport_width < 900.0;
         self.content_narrow = narrow;
-        self.content_width = viewport_width - sidebar_width - 48.0;
+        self.content_width = viewport_width - sidebar_width - 56.0;
 
         if self.page_motion.as_ref().is_some_and(|motion| {
             cx.reduce_motion() || now.saturating_duration_since(motion.started) >= TITLE_OUT + TITLE_IN
@@ -866,37 +896,51 @@ impl Render for SettingsWindow {
             .w(px(sidebar_width))
             .overflow_hidden()
             .h_full()
-            .bg(rgb(colors().bg))
+            .bg(rgb(colors().sidebar_bg))
             .border_r_1()
             .border_color(rgba(colors().card_border << 8 | 0xFF))
-            .pt_4()
-            .px_3();
+            .pt(px(18.0))
+            .px(px(12.0))
+            .pb(px(12.0));
 
+        // 原版品牌区：42px 高，30×30 中性色 TL 标记 + 13px 粗体名称 + 11px 副标题。
         sidebar = sidebar.child(
             gpui::div()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap_2p5()
+                .gap(px(11.0))
                 .whitespace_nowrap()
-                .px_2()
-                .mb_4()
+                .px(px(8.0))
+                .h(px(42.0))
+                .mb(px(18.0))
                 .child(
-                    gpui::img("app-icon.ico")
+                    gpui::div()
                         .flex_none()
                         .w(px(30.0))
                         .h(px(30.0))
-                        .rounded(px(8.0)),
+                        .rounded(px(9.0))
+                        .border_1()
+                        .border_color(rgba(colors().card_border << 8 | 0x99))
+                        .bg(rgb(colors().selected_bg >> 8))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(11.0))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .child("TL"),
                 )
                 .when(show_labels, |d| d.child(
                     gpui::div()
                         .flex()
                         .flex_col()
+                        .gap(px(1.0))
                         .opacity(label_opacity)
                         .child(
                             gpui::div()
                                 .text_size(px(13.0))
                                 .line_height(px(17.0))
+                                .font_weight(gpui::FontWeight::BOLD)
                                 .child("TaskbarLyrics"),
                         )
                         .child(
@@ -922,15 +966,20 @@ impl Render for SettingsWindow {
                     .flex_row()
                     .items_center()
                     .justify_start()
-                    .gap_2p5()
-                    .h(px(34.0))
-                    .px_2p5()
-                    .mb(px(2.0))
-                    .rounded(px(6.0))
-                    .text_size(px(12.5))
-                    .when(active, |item| item.bg(rgba(colors().sidebar_item_active)))
+                    .gap(px(10.0))
+                    .h(px(40.0))
+                    .px(px(11.0))
+                    .mb(px(3.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(rgba(0x00000000))
+                    .text_size(px(13.0))
+                    .when(active, |item| {
+                        item.bg(rgba(colors().sidebar_item_active))
+                            .border_color(rgba(colors().card_border << 8 | 0x99))
+                    })
                     .on_click(cx.listener(move |this, _, window, cx| this.navigate(i, window, cx)))
-                    .child(gpui::div().flex().flex_row().items_center().w_full().gap_2p5()
+                    .child(gpui::div().flex().flex_row().items_center().w_full().gap(px(10.0))
                         .pl(px(4.0 * compact_progress))
                         .whitespace_nowrap()
                         .child(nav_icon(i, if active {
@@ -941,6 +990,7 @@ impl Render for SettingsWindow {
                     .when(show_labels, |d| d.child(
                         gpui::div()
                             .opacity(label_opacity)
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(if active {
                                 rgb(colors().text_main)
                             } else {
@@ -954,21 +1004,22 @@ impl Render for SettingsWindow {
         sidebar = sidebar.child(gpui::div().flex_1());
         sidebar = sidebar.child(
             gpui::div()
-                .mx_2()
-                .mb_1()
+                .mb_2()
                 .h(px(34.0))
-                .rounded(px(6.0))
+                .rounded(px(7.0))
                 .border_1()
                 .border_color(rgba(colors().card_border << 8 | 0xFF))
+                .bg(rgba(colors().sidebar_item_hover))
                 .flex()
                 .items_center()
-                .gap_1()
-                .pl(px(8.0 + 2.0 * compact_progress))
+                .gap(px(7.0))
+                .pl(px(11.0 + 2.0 * compact_progress))
                 .whitespace_nowrap()
                 .overflow_hidden()
                 .text_size(px(12.0))
-                .text_color(rgb(colors().text_sub))
-                .hover(|s| s.bg(rgba(colors().sidebar_item_hover)))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(rgb(colors().text_main))
+                .hover(|s| s.bg(rgba(colors().sidebar_item_active)))
                 .cursor_pointer()
                 .id(gpui_kit::SharedString::new("settings-command-633")).tab_index(0).focus_visible(|s| s.border_1().border_color(crate::settings::focus_color())).on_click( cx.listener(|_, _, window, cx| {
                     let weak = cx.entity().downgrade();
@@ -987,7 +1038,9 @@ impl Render for SettingsWindow {
         sidebar = sidebar.child(Button::new("sidebar-collapse")
             .ghost()
             .label(if compact { "›" } else { "‹" })
-            .h(px(30.0))
+            .w(px(32.0))
+            .h(px(32.0))
+            .rounded(px(7.0))
             .disabled(auto_compact)
             .on_click(cx.listener(|this, _, _, cx| {
                 this.sidebar_collapsed = !this.sidebar_collapsed;
@@ -1008,9 +1061,10 @@ impl Render for SettingsWindow {
             .items_start()
             .justify_between()
             .gap_4()
-            .px_6()
-            .pt_4()
-            .pb_3()
+            .min_h(px(72.0))
+            .px(px(28.0))
+            .pt(px(18.0))
+            .pb(px(14.0))
             .border_b_1()
             .border_color(rgba(colors().card_border << 8 | 0xFF))
             .child(
@@ -1023,14 +1077,42 @@ impl Render for SettingsWindow {
                         gpui::div()
                             .text_size(px(24.0))
                             .line_height(px(30.0))
+                            .font_weight(gpui::FontWeight::BOLD)
                             .child(crate::i18n::text(page_title)),
                     )
                     .child(
                         gpui::div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.0))
                             .text_size(px(12.0))
                             .line_height(px(17.0))
                             .text_color(rgb(colors().text_sub))
-                            .child(crate::i18n::text(subtitle_for(title_page))),
+                            .child(
+                                gpui::div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(crate::i18n::text(subtitle_for(title_page))),
+                            )
+                            .child(
+                                gpui::div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .flex_none()
+                                    .gap(px(6.0))
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(colors().text_sub))
+                                    .child(
+                                        gpui::div()
+                                            .w(px(6.0))
+                                            .h(px(6.0))
+                                            .rounded(px(3.0))
+                                            .bg(rgb(colors().success)),
+                                    )
+                                    .child(crate::i18n::t("UI_ChangesAppliedImmediately")),
+                            ),
                     ),
             );
         if page != 9 {
@@ -1062,9 +1144,9 @@ impl Render for SettingsWindow {
             .min_w_0()
             .min_h_0()
             .overflow_y_scroll()
-            .px_6()
-            .pt_4()
-            .pb_6();
+            .px(px(28.0))
+            .pt(px(22.0))
+            .pb(px(30.0));
 
         if let Some(message) = crate::config::save_error().or_else(|| FEEDBACK.lock().unwrap().clone()) {
             content = content.child(gpui::div().mb_3().child(crate::i18n::text(&message)));
@@ -1105,16 +1187,16 @@ impl Render for SettingsWindow {
 
 pub(crate) fn subtitle_for(page: usize) -> String {
     match page {
-        0 => "快速了解如何开始使用桌面歌词。".to_string(),
-        1 => "管理正在使用的音乐播放器与歌词来源。".to_string(),
+        0 => "选择播放器并查看配置说明。".to_string(),
+        1 => "选择要监控的音乐播放器，并配置各自的歌词来源。".to_string(),
         2 => "调整歌词来源、翻译与逐字扫描。".to_string(),
         3 => "调整歌词显示的尺寸、文字、窗口外观与位置，并在歌词窗口中即时检查效果。".to_string(),
-        4 => "常规行为与启动设置。".to_string(),
+        4 => "启动行为与工具窗口外观。".to_string(),
         5 => "全局媒体快捷键。".to_string(),
-        6 => "微调歌词时间轴，修正提前或延后。".to_string(),
-        7 => "高级参数与调试工具。".to_string(),
+        6 => "调整当前歌曲同步，并管理按来源保存的偏移。".to_string(),
+        7 => "管理歌词提示、诊断工具和缓存数据。".to_string(),
         8 => "查看候选歌词并人工修正匹配结果。".to_string(),
-        9 => "版本与项目信息。".to_string(),
+        9 => "查看版本、更新、许可证与项目技术信息。".to_string(),
         10 => "各播放器的 SMTC 识别能力与歌词来源参考。".to_string(),
         11 => "选择歌词字体家族、字重与前景色。".to_string(),
         12 => "切换工具窗口主题与预设色板。".to_string(),
@@ -1129,11 +1211,11 @@ pub(crate) fn placeholder_body() -> gpui::AnyElement {
     gpui::div()
         .mt_4()
         .p_4()
-        .rounded(px(8.0))
+        .rounded(px(10.0))
         .border_1()
         .border_color(rgba(colors().card_border << 8 | 0xFF))
         .text_color(rgb(colors().text_sub))
-        .text_size(px(12.5))
+        .text_size(px(12.0))
         .child(crate::i18n::text("该页面正在按原版 1:1 复刻中，敬请期待后续版本。"))
         .into_any_element()
 }
@@ -1142,11 +1224,18 @@ pub(crate) fn card_title(title: &'static str, desc: &str) -> gpui::AnyElement {
     gpui::div()
         .flex()
         .flex_col()
-        .gap_0p5()
-        .child(gpui::div().text_size(px(12.5)).child(crate::i18n::text(title)))
+        .gap(px(4.0))
+        .child(
+            gpui::div()
+                .text_size(px(14.0))
+                .line_height(px(18.0))
+                .font_weight(gpui::FontWeight::BOLD)
+                .child(crate::i18n::text(title)),
+        )
         .child(
             gpui::div()
                 .text_size(px(11.0))
+                .line_height(px(16.0))
                 .text_color(rgb(colors().text_sub))
                 .child(crate::i18n::text(desc)),
         )
@@ -1211,15 +1300,18 @@ pub(crate) fn action_button_notify(
     cx: &mut Context<SettingsWindow>,
     on_click: impl Fn() + 'static,
 ) -> gpui::AnyElement {
+    let c = colors();
+    let primary_text = if c.toggle_on < 0x808080 { 0xFFFFFF } else { 0x171717 };
     gpui::div()
         .flex_none()
-        .px_2()
-        .py_1()
-        .rounded(px(6.0))
-        .bg(rgb(0x2B7BD3))
-        .hover(|s| s.bg(rgb(0x3D8BE3)))
+        .h(px(28.0))
+        .px(px(9.0))
+        .rounded(px(7.0))
+        .bg(rgb(c.toggle_on))
+        .hover(move |s| s.bg(rgba(c.toggle_on << 8 | 0xD9)))
         .text_size(px(11.0))
-        .text_color(rgb(0xFFFFFF))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(rgb(primary_text))
         .id(gpui_kit::SharedString::new(format!("settings-command-2246-{}", label))).tab_index(0).focus_visible(|s| s.border_1().border_color(crate::settings::focus_color())).on_click( cx.listener(move |_, _, _, cx| {
             on_click();
             cx.notify();
@@ -1233,15 +1325,18 @@ pub(crate) fn action_button(
     label: &'static str,
     on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> gpui::AnyElement {
+    let c = colors();
+    let primary_text = if c.toggle_on < 0x808080 { 0xFFFFFF } else { 0x171717 };
     gpui::div()
         .flex_none()
-        .px_2()
-        .py_1()
-        .rounded(px(6.0))
-        .bg(rgb(0x2B7BD3))
-        .hover(|s| s.bg(rgb(0x3D8BE3)))
+        .h(px(28.0))
+        .px(px(9.0))
+        .rounded(px(7.0))
+        .bg(rgb(c.toggle_on))
+        .hover(move |s| s.bg(rgba(c.toggle_on << 8 | 0xD9)))
         .text_size(px(11.0))
-        .text_color(rgb(0xFFFFFF))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(rgb(primary_text))
         .id(gpui_kit::SharedString::new(format!("settings-command-2268-{}", label))).tab_index(0).focus_visible(|s| s.border_1().border_color(crate::settings::focus_color())).on_click( on_click)
         .child(crate::i18n::text(label))
         .into_any_element()

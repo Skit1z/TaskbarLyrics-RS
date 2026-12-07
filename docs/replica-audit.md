@@ -89,7 +89,7 @@
 | 封面与控制面板 | 360×124 面板、WinRT 高斯模糊材质与 250ms 回退、封面 440ms 交叉淡入、悬停遮罩、来源图标、点击及按住拖拽进度定位 | 键盘精细定位与完整触发区域/自动收起细分选项 | `src/views/ui/mod.rs`、`src/desktop/material.rs` |
 | 窗口与任务栏 | 多显示器任务栏 `WS_CHILD` 嵌入、四边任务栏检测、应用按钮区避让、全屏隐藏、系统右键菜单转交、防抢焦点；悬浮窗口按目标屏幕构建独立窗口组、归一化记忆位置、跨屏拖放、独立锁定 | 物理多屏热插拔、混合 DPI 和真实媒体回归 | `src/desktop/overlay/mod.rs`、`src/desktop/floating_displays.rs`、`src/desktop/floating_lock.rs` |
 | 频谱 | WASAPI loopback、原地 FFT、四档显示策略、空闲采集门控、完整参数调优页与调试窗口 | 歌词/搜索/频谱独立场景替换过渡（当前叠加于背景层） | `src/media/spectrum.rs`、`src/views/settings_pages/spectrum.rs` |
-| 设置、托盘、诊断 | 15 页完整响应式深/浅色设置界面、GIF 演示、实时诊断窗口、原生托盘菜单 | 原生 Win32 托盘菜单（非原版自绘 WPF 菜单）、UIA 无障碍 | `src/views/settings.rs`、`src/views/settings_pages/*.rs`、`src/desktop/tray.rs`、`src/desktop/monitor.rs` |
+| 设置、托盘、诊断 | 15 页完整响应式深/浅色设置界面、GIF 演示、实时诊断窗口、原版同款自绘托盘菜单（模式切换 / 快捷键开关 / 频谱子菜单） | UIA 无障碍 | `src/views/settings.rs`、`src/views/settings_pages/*.rs`、`src/views/context_menu.rs`、`src/desktop/tray.rs`、`src/desktop/monitor.rs` |
 | 生命周期与分发 | 命名管道单实例、全局自定义快捷键、开机启动、按日日志轮转、原版配置迁移、设置页/CLI GitHub Releases 更新检查与 SHA-256 事务安装/回滚、Inno Setup 简体中文安装器与 CI 发布流水线 | 后台定时自动检查更新调度器 | `src/desktop/single_instance.rs`、`src/desktop/hotkeys.rs`、`src/updater.rs`、`installer/` |
 
 ## 2026-12-01 验收与对齐更新
@@ -97,6 +97,8 @@
 - **磁盘缓存接线**：`src/media/netease.rs` 已切换至 `src/media/lyric_cache.rs`，具备 7 天 TTL、512 条 / 64 MB LRU 淘汰、parser/version 校验与定期自动清理。
 - **更新器接线**：`src/updater.rs` 默认仓库对齐为 `Skit1z/TaskbarLyrics-RS`，并在设置“关于”页接入异步「检查更新」与实时状态展示。
 - **封面与面板体验**：无曲目封面时任务栏与控制面板均回退为对应播放器图标；控制面板来源行显示播放器图标，进度条支持左键按住拖拽定位。
+- **设置与菜单视觉对齐**：设置窗口改为原版 220px 侧栏、TL 品牌标记、24px 粗体页标题、实时保存状态、10px 卡片圆角与 14px/13px/11px 字阶；关于、高级、显示与外观、开始使用页按原版卡片结构重排。托盘右键改为原版同款自绘菜单（210×339、深浅配色、快捷键与频谱子菜单），浮窗歌词右键复用同一菜单。
+- **歌词行距对齐**：双行副行字号改为原版 0.92 比例，行盒 18px、整体基线 +1.5px，水平内边距改为 8px/3px，使主副行与封面位置和原版一致。
 - **代码质量与清理**：清理 5 个已合并的旧 git worktree（释放约 3.39 GB），修复一批 `cargo clippy` 告警；`cargo test` 147 项全部通过。
 
 ## 本轮落地

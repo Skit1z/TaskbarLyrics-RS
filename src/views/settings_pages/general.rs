@@ -52,13 +52,34 @@ fn button(
     label: &str, id: impl Into<gpui_kit::ElementId>, style: ButtonStyle, cx: &mut Context<SettingsWindow>,
     action: impl Fn(&mut SettingsWindow, &MouseButtonEvent, &mut Window, &mut Context<SettingsWindow>) + 'static,
 ) -> AnyElement {
+    let c = colors();
     let button = Button::new(id).label(crate::i18n::text(label));
-    let button = match style {ButtonStyle::Danger => button.danger(), ButtonStyle::Ghost => button.ghost(), ButtonStyle::Secondary => button};
-    button.on_click(cx.listener(action)).into_any_element()
+    let button = match style {
+        // 原版危险操作是淡红底 + 红字 + 红边框，而不是整块实心红。
+        ButtonStyle::Danger => button
+            .bg(rgba(0xD92F38 << 8 | 0x1A))
+            .text_color(rgb(0xD92F38))
+            .border_1()
+            .border_color(rgba(0xD92F38 << 8 | 0x4D)),
+        ButtonStyle::Ghost => button.ghost(),
+        ButtonStyle::Secondary => button
+            .bg(rgba(c.sidebar_item_hover))
+            .text_color(rgb(c.text_main))
+            .border_1()
+            .border_color(rgba(c.card_border << 8 | 0xFF)),
+    };
+    button
+        .h(px(34.0))
+        .px(px(12.0))
+        .rounded(px(7.0))
+        .text_size(px(12.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .on_click(cx.listener(action))
+        .into_any_element()
 }
 
 fn root() -> gpui_kit::Div {
-    div().flex().flex_col().w_full().min_w_0().gap_3().mt_4().pb_8()
+    div().flex().flex_col().w_full().min_w_0().gap(px(16.0)).pb_8()
 }
 
 // ============================================================================
@@ -500,7 +521,7 @@ pub(crate) fn offset_page(
                     .child(badge(source_name(&source_app), 0xA1A1AA))
                     .child(badge(
                         format!("歌词来源 {lyric_source}"),
-                        0x60A5FA,
+                        colors().text_sub,
                     )),
             );
 
@@ -616,7 +637,7 @@ pub(crate) fn offset_page(
         "搜索、调整或删除按曲保存的歌词偏移；正数提前歌词，负数延后。",
         Some(badge(
             format!("{} 首", page.unfiltered_count),
-            0x60A5FA,
+            colors().text_sub,
         )),
     );
     const SOURCES: [(&str, &str); 9] = [
@@ -956,8 +977,8 @@ pub(crate) fn advanced_page(cx: &mut Context<SettingsWindow>) -> AnyElement {
         "清除缓存不会删除应用设置或已保存的单曲偏移。",
     );
     maintenance = maintenance.child(row(
-        "歌词缓存",
-        "清除后首次匹配歌词可能稍慢。",
+        "歌词与封面缓存",
+        "清除后首次匹配歌词与加载封面可能稍慢。",
         button(
             "清除缓存",
             "advanced-clear-cache",

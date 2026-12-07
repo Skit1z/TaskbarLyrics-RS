@@ -559,7 +559,7 @@ pub struct Appearance {
 impl Default for Appearance {
     fn default() -> Self {
         Self { x_anchor: 0, y_anchor: 50, blur: 24, brightness: 20, opacity: 65,
-            alignment: "Left".into(), cover_position: "Left".into(), text_shadow: true }
+            alignment: "Left".into(), cover_position: "Left".into(), text_shadow: false }
     }
 }
 

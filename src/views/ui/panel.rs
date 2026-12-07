@@ -29,15 +29,17 @@ struct TextTooltip(String);
 
 impl gpui::Render for TextTooltip {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        // 原版 .metadata-tooltip：5px 9px 内边距、12px/18px 行高、6px 圆角。
         gpui::div()
-            .px_2()
-            .py_1()
+            .px(px(9.0))
+            .py(px(5.0))
             .rounded(px(6.0))
-            .bg(rgba(0x1E1F22EE))
+            .bg(rgba(if system_uses_light_theme() { 0xFFFFFFFF } else { 0x2B2B2BFF }))
             .border_1()
-            .border_color(rgba(0xFFFFFF22))
-            .text_size(px(11.5))
-            .text_color(rgb(0xF6F7F8))
+            .border_color(rgba(if system_uses_light_theme() { 0x00000026 } else { 0xFFFFFF1F }))
+            .text_size(px(12.0))
+            .line_height(px(18.0))
+            .text_color(rgb(if system_uses_light_theme() { 0x1C1D20 } else { 0xF6F7F8 }))
             .child(self.0.clone())
     }
 }
@@ -347,8 +349,8 @@ impl Render for ControlPanel {
             gpui::div()
                 .id("panel-track-title")
                 .text_size(px(14.0))
-                .line_height(px(18.0))
-                .h(px(18.0))
+                .line_height(px(20.0))
+                .h(px(20.0))
                 .flex_none()
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(rgb(text))
@@ -362,9 +364,10 @@ impl Render for ControlPanel {
         info_col = info_col.child(
             gpui::div()
                 .id("panel-track-artist")
-                .text_size(px(11.5))
-                .line_height(px(15.0))
-                .h(px(15.0))
+                .mt(px(2.0))
+                .text_size(px(12.0))
+                .line_height(px(16.0))
+                .h(px(16.0))
                 .flex_none()
                 .text_color(rgb(subtle))
                 .truncate()
@@ -380,7 +383,7 @@ impl Render for ControlPanel {
             gpui::img(source_icon.clone())
                 .w(px(12.0))
                 .h(px(12.0))
-                .rounded(px(3.0))
+                .rounded(px(4.0))
                 .into_any_element()
         } else {
             gpui::svg()
@@ -391,10 +394,11 @@ impl Render for ControlPanel {
         };
         info_col = info_col.child(
             gpui::div()
+                .mt(px(4.0))
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap_1()
+                .gap(px(5.0))
                 .child(source_badge)
                 .child(
                     gpui::div()
@@ -405,7 +409,8 @@ impl Render for ControlPanel {
                 ),
         );
 
-        let mut buttons = gpui::div().flex_none().flex().flex_row().items_center().gap(px(6.0));
+        // 原版 .actions { gap: 12px }，两侧按钮 32px、图标 20px，中央 36px 圆按钮。
+        let mut buttons = gpui::div().flex_none().flex().flex_row().items_center().gap(px(12.0));
         for (glyph_default, cmd) in [("prev.svg", 3u8), ("pause.svg", 1u8), ("next.svg", 2u8)] {
             let glyph = if glyph_default == "pause.svg" && !playing {
                 "play.svg"
@@ -433,7 +438,7 @@ impl Render for ControlPanel {
                     .child(
                         gpui::svg()
                             .path(glyph)
-                            .size(px(22.0))
+                            .size(px(if central { 22.0 } else { 20.0 }))
                             .text_color(rgb(if central { button_text } else { text })),
                     ),
             );
@@ -452,9 +457,9 @@ impl Render for ControlPanel {
                     .flex_none()
                     .w(px(64.0))
                     .h(px(64.0))
-                    .rounded(px(8.0))
+                    .rounded(px(6.0))
                     .overflow_hidden()
-                    .bg(rgba(0xFFFFFF14))
+                    .bg(rgb(if light { 0xE6E8EB } else { 0x35383D }))
                     .child(match &cover {
                         Some(img) => {
                             gpui::img(img.clone()).w(px(64.0)).h(px(64.0)).into_any_element()
@@ -464,7 +469,7 @@ impl Render for ControlPanel {
                                 gpui::img(source_icon)
                                     .w(px(64.0))
                                     .h(px(64.0))
-                                    .rounded(px(8.0))
+                                    .rounded(px(6.0))
                                     .into_any_element()
                             } else {
                                 gpui::div()
@@ -475,8 +480,8 @@ impl Render for ControlPanel {
                                     .child(
                                         gpui::svg()
                                             .path("note.svg")
-                                            .size(px(22.0))
-                                            .text_color(rgba(0x9A9A9ACC)),
+                                            .size(px(25.0))
+                                            .text_color(rgb(subtle)),
                                     )
                                     .into_any_element()
                             }
@@ -520,12 +525,13 @@ impl Render for ControlPanel {
                 move |bounds, _, _| { sink.set(Some(bounds)); },
                 move |bounds, _, window, _| {
                     let width = f32::from(bounds.size.width);
-                    let y = bounds.origin.y + (bounds.size.height - px(3.0)) / 2.0;
-                    let bar = Bounds::new(point(bounds.origin.x, y), size(bounds.size.width, px(3.0)));
-                    let fill = Bounds::new(bar.origin, size(px(width * fraction), px(3.0)));
-                    window.paint_quad(gpui::fill(bar, rgba(line_color)).corner_radii(px(1.5)));
-                    window.paint_quad(gpui::fill(fill, rgb(fill_color)).corner_radii(px(1.5)));
-                    let diameter = width.clamp(0.0, 9.0);
+                    // 原版 range track 4px / radius 2px，thumb 12px。
+                    let y = bounds.origin.y + (bounds.size.height - px(4.0)) / 2.0;
+                    let bar = Bounds::new(point(bounds.origin.x, y), size(bounds.size.width, px(4.0)));
+                    let fill = Bounds::new(bar.origin, size(px(width * fraction), px(4.0)));
+                    window.paint_quad(gpui::fill(bar, rgba(line_color)).corner_radii(px(2.0)));
+                    window.paint_quad(gpui::fill(fill, rgb(fill_color)).corner_radii(px(2.0)));
+                    let diameter = width.clamp(0.0, 12.0);
                     let x = (width * fraction - diameter / 2.0).clamp(0.0, (width - diameter).max(0.0));
                     let thumb = Bounds::new(
                         point(bounds.origin.x + px(x), bounds.origin.y + (bounds.size.height - px(diameter)) / 2.0),

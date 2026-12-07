@@ -36,8 +36,23 @@ pub const CMD_TOGGLE_DISPLAY_MODE: u8 = 45;
 pub const CMD_OFFSET_BACKWARD: u8 = 11; // -0.1 秒
 pub const CMD_OFFSET_FORWARD: u8 = 12; // +0.1 秒
 pub const CMD_TOGGLE_SPECTRUM: u8 = 48;
+// 自绘托盘右键菜单：「调整当前歌曲偏移」打开设置页 6，与原生子菜单共用命令码段以外。
+pub const CMD_OPEN_OFFSET_SETTINGS: u8 = 49;
 
 pub static TRAY_CMD: AtomicU8 = AtomicU8::new(CMD_NONE);
+
+/// 托盘右键抬起的物理坐标：自绘菜单由 gpui 轮询循环消费后打开。
+static CONTEXT_MENU_REQUEST: std::sync::Mutex<Option<(i32, i32)>> = std::sync::Mutex::new(None);
+
+/// 记录一次托盘右键菜单请求（托盘事件线程调用）。
+pub fn request_context_menu(x: i32, y: i32) {
+    *CONTEXT_MENU_REQUEST.lock().unwrap() = Some((x, y));
+}
+
+/// 取走待打开的自绘菜单坐标（gpui 主线程调用）。
+pub fn take_context_menu_request() -> Option<(i32, i32)> {
+    CONTEXT_MENU_REQUEST.lock().unwrap().take()
+}
 
 /// 托盘通知：aux 线程可调用，gpui 轮询循环用 `take_notification` 取走并展示。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -214,6 +229,8 @@ struct Items {
 thread_local! {
     static ITEMS: RefCell<Option<Items>> = const { RefCell::new(None) };
     static TRAY_HANDLE: RefCell<Option<TrayIcon>> = const { RefCell::new(None) };
+    // 自绘菜单接管右键后仍保留原生菜单对象，避免 CheckMenuItem 句柄提前释放。
+    static NATIVE_MENU: RefCell<Option<Menu>> = const { RefCell::new(None) };
 }
 
 /// 主动销毁托盘图标句柄（程序退出前调用，避免在系统托盘残留幽灵图标）。
@@ -381,6 +398,8 @@ pub fn init() -> anyhow::Result<TrayIcon> {
     menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&mi_exit)?;
 
+    NATIVE_MENU.with(|cell| *cell.borrow_mut() = Some(menu.clone()));
+
     MenuEvent::set_event_handler(Some(Arc::new(move |ev: MenuEvent| match ev.id().as_ref() {
         "show-hide" => {
             let now = !ui::LYRICS_VISIBLE.load(Ordering::SeqCst);
@@ -425,13 +444,20 @@ pub fn init() -> anyhow::Result<TrayIcon> {
     })));
 
     TrayIconEvent::set_event_handler(Some(|ev: TrayIconEvent| {
-        if let TrayIconEvent::Click {
-            button: MouseButton::Left,
-            button_state: MouseButtonState::Up,
-            ..
-        } = ev
-        {
-            TRAY_CMD.store(CMD_TOGGLE_PANEL, Ordering::SeqCst);
+        match ev {
+            TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } => TRAY_CMD.store(CMD_TOGGLE_PANEL, Ordering::SeqCst),
+            // 原版托盘右键是自绘 WPF 菜单；这里不挂载原生菜单，改由 gpui 弹出同款窗口。
+            TrayIconEvent::Click {
+                button: MouseButton::Right,
+                button_state: MouseButtonState::Up,
+                position,
+                ..
+            } => request_context_menu(position.x.round() as i32, position.y.round() as i32),
+            _ => {}
         }
     }));
 
@@ -441,7 +467,6 @@ pub fn init() -> anyhow::Result<TrayIcon> {
         let mut builder = TrayIconBuilder::new()
             .with_icon(icon.clone())
             .with_tooltip(TOOLTIP)
-            .with_menu(Box::new(menu.clone()))
             .with_menu_on_left_click(false);
         if attempt == 0 {
             builder = builder.with_guid(*TRAY_GUID);

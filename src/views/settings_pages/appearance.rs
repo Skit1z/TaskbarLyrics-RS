@@ -10,8 +10,8 @@ use gpui_kit::AppContext;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, rgb, rgba, App, Context, Entity, IntoElement, InteractiveElement, ParentElement,
-    Styled, TextAlign,
+    div, px, rgb, rgba, App, Context, Entity, FontWeight, IntoElement, InteractiveElement,
+    ParentElement, Styled, TextAlign,
 };
 
 use crate::settings::{self, SettingsWindow};
@@ -147,13 +147,6 @@ use super::{card_base, section_head, setting_row};
 fn ghost_button(label: &'static str, cx: &mut Context<SettingsWindow>, on_click: Arc<dyn Fn() + Send + Sync>) -> gpui_kit::AnyElement {
     let location = std::panic::Location::caller();
     Button::new(gpui_kit::SharedString::new(format!("appearance-{}-{label}", location.line()))).label(crate::i18n::text(label)).ghost()
-        .on_click(cx.listener(move |_, _, _, cx| {on_click(); cx.notify();})).into_any_element()
-}
-
-#[track_caller]
-fn primary_button(label: &'static str, cx: &mut Context<SettingsWindow>, on_click: Arc<dyn Fn() + Send + Sync>) -> gpui_kit::AnyElement {
-    let location = std::panic::Location::caller();
-    Button::new(gpui_kit::SharedString::new(format!("appearance-{}-{label}", location.line()))).label(crate::i18n::text(label)).primary()
         .on_click(cx.listener(move |_, _, _, cx| {on_click(); cx.notify();})).into_any_element()
 }
 
@@ -333,35 +326,45 @@ pub(crate) fn appearance_page(
     this.sync_overlay_scale(layout_scale as f32, window, cx);
     let scale_f = layout_scale as f32 / 100.0;
 
-    let mut col = div().flex().flex_col().gap_3().mt_4();
+    let mut col = div().flex().flex_col().gap(px(16.0));
 
-    // 顶部提示条
+    // 顶部提示条：原版 .live-note（muted 底、11px 文案、幽灵按钮）
     col = col.child(
-        card_base()
+        div()
             .flex()
             .flex_row()
             .items_center()
             .justify_between()
-            .gap_3()
+            .gap(px(12.0))
+            .min_h(px(52.0))
+            .px(px(14.0))
+            .py(px(10.0))
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(rgba(c.card_border << 8 | 0xFF))
+            .bg(rgba(c.sidebar_item_hover))
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap_0p5()
+                    .gap(px(2.0))
                     .child(
                         div()
-                            .text_size(px(12.5))
+                            .text_size(px(11.0))
+                            .line_height(px(15.0))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(c.text_main))
                             .child(crate::i18n::text("设置即时生效")),
                     )
                     .child(
                         div()
                             .text_size(px(11.0))
+                            .line_height(px(15.0))
                             .text_color(rgb(c.text_sub))
                             .child(crate::i18n::text("请直接查看歌词窗口，真实效果会随参数同步更新。")),
                     ),
             )
-            .child(primary_button(
+            .child(ghost_button(
                 "显示歌词窗口",
                 cx,
                 Arc::new(|| {
@@ -380,20 +383,86 @@ pub(crate) fn appearance_page(
                          on_select: Arc<dyn Fn() + Send + Sync>| {
         let invoke = on_select.clone();
         let owner = cx.weak_entity();
-        card_base()
+        let taskbar = badge == "任务栏";
+        let mut diagram = div()
+            .relative()
+            .flex_none()
+            .w(px(72.0))
+            .h(px(48.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(rgba(c.card_border << 8 | 0xCC))
+            .bg(rgb(c.bg));
+        if taskbar {
+            diagram = diagram
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(6.0))
+                        .top(px(6.0))
+                        .right(px(6.0))
+                        .h(px(8.0))
+                        .rounded(px(2.0))
+                        .bg(rgba(c.card_border << 8 | 0xCC)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .h(px(12.0))
+                        .bg(rgba(c.card_border << 8 | 0x99))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(3.0))
+                        .px(px(7.0))
+                        .child(div().w(px(8.0)).h(px(8.0)).rounded(px(2.0)).bg(rgb(c.text_sub)))
+                        .child(div().flex_1().h(px(4.0)).rounded(px(2.0)).bg(rgb(c.text_sub))),
+                );
+        } else {
+            diagram = diagram.child(
+                div()
+                    .absolute()
+                    .left(px(10.0))
+                    .right(px(10.0))
+                    .top(px(9.0))
+                    .bottom(px(9.0))
+                    .rounded(px(5.0))
+                    .bg(rgba(c.card_border << 8 | 0x99))
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .gap(px(3.0))
+                    .px(px(7.0))
+                    .child(div().w_full().h(px(4.0)).rounded(px(2.0)).bg(rgb(c.text_sub)))
+                    .child(div().w(px(28.0)).h(px(3.0)).rounded(px(2.0)).bg(rgba(c.text_sub << 8 | 0x99))),
+            );
+        }
+        div()
             .flex()
             .flex_row()
             .items_center()
-            .gap_3()
+            .gap(px(14.0))
             .flex_1()
             .min_w_0()
-            .cursor_pointer()
-            .when(selected, |s| s.bg(rgba(c.selected_bg)))
+            .min_h(px(96.0))
+            .p(px(14.0))
+            .rounded(px(10.0))
+            .border_1()
             .border_color(if selected {
-                rgba(c.text_main << 8 | 0xFF)
+                rgba(c.toggle_on << 8 | 0x8C)
             } else {
                 rgba(c.card_border << 8 | 0xFF)
             })
+            .bg(if selected {
+                rgba(c.sidebar_item_hover)
+            } else {
+                rgb(c.card_bg)
+            })
+            .cursor_pointer()
+            .when(!selected, |s| s.hover(|s| s.bg(rgba(c.sidebar_item_hover))))
             .id(gpui_kit::SharedString::new(format!("appearance-mode-{title}")))
             .role(gpui_kit::Role::Button)
             .aria_label(crate::i18n::text(title))
@@ -407,33 +476,25 @@ pub(crate) fn appearance_page(
                     cx.notify();
                 }),
             )
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(58.0))
-                    .h(px(38.0))
-                    .rounded(px(5.0))
-                    .bg(rgb(0x1F1F22))
-                    .border_1()
-                    .border_color(rgba(c.card_border << 8 | 0xFF))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(9.5))
-                    .text_color(rgb(c.text_sub))
-                    .child(badge.to_string()),
-            )
+            .child(diagram)
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap_0p5()
+                    .gap(px(4.0))
                     .flex_1()
                     .min_w_0()
-                    .child(div().text_size(px(12.0)).child(crate::i18n::text(title)))
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(px(13.0))
+                            .line_height(px(17.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(crate::i18n::text(title)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .line_height(px(17.0))
                             .text_color(rgb(c.text_sub))
                             .child(crate::i18n::text(desc)),
                     ),
@@ -441,22 +502,22 @@ pub(crate) fn appearance_page(
             .child(
                 div()
                     .flex_none()
-                    .w(px(15.0))
-                    .h(px(15.0))
+                    .w(px(16.0))
+                    .h(px(16.0))
                     .rounded_full()
                     .border_1()
                     .border_color(if selected {
-                        rgba(c.text_main << 8 | 0xFF)
+                        rgba(c.toggle_on << 8 | 0xFF)
                     } else {
-                        rgba(c.card_border << 8 | 0xFF)
+                        rgba(c.text_sub << 8 | 0xCC)
                     })
                     .when(selected, |dot| {
-                        dot.flex().items_center().justify_center().child(
+                        dot.bg(rgb(c.toggle_on)).flex().items_center().justify_center().child(
                             div()
-                                .w(px(7.0))
-                                .h(px(7.0))
+                                .w(px(6.0))
+                                .h(px(6.0))
                                 .rounded_full()
-                                .bg(rgb(c.text_main)),
+                                .bg(rgb(c.card_bg)),
                         )
                     }),
             )
@@ -982,7 +1043,8 @@ pub(crate) fn appearance_page(
 
     // Stream the unmodified original GIF, then hold the final frame until replay.
     let demo = this.demo_preview();
-    let aspect = if cfg.floating_mode { 766.0 / 332.0 } else { 688.0 / 292.0 };
+    // 原版 .display-preview-stage 固定 8:5，视频以 contain 方式内嵌。
+    let aspect = 8.0 / 5.0;
     let preview = card_base().flex().flex_col().gap_3()
         .when(!narrow, |d| d.w(px(330.0)))
         .when(narrow, |d| d.w_full())
@@ -1193,7 +1255,7 @@ pub(crate) fn typography_page(
     let preview = crate::config::normalize_hex_color(&typed);
     let local = local_read();
 
-    let mut col = div().flex().flex_col().gap_3().mt_4();
+    let mut col = div().flex().flex_col().gap(px(16.0));
     col = col.child(
         card_base()
             .flex()
@@ -1367,7 +1429,7 @@ pub(crate) fn theme_page(cx: &mut Context<SettingsWindow>) -> gpui_kit::AnyEleme
         (cfg.tool_window_theme.clone(), cfg.color_palette_name.clone())
     });
 
-    let mut col = div().flex().flex_col().gap_3().mt_4();
+    let mut col = div().flex().flex_col().gap(px(16.0));
     col = col.child(
         card_base().flex().flex_col().gap_2().child(section_head(
             "工具窗口主题",
@@ -1542,7 +1604,7 @@ pub(crate) fn display_page(cx: &mut Context<SettingsWindow>) -> gpui_kit::AnyEle
     let displays = settings::available_displays();
     let connected_selected = displays.iter().filter(|id| selected.iter().any(|item| item.eq_ignore_ascii_case(id))).count();
 
-    let mut col = div().flex().flex_col().gap_3().mt_4();
+    let mut col = div().flex().flex_col().gap(px(16.0));
     col = col.child(
         card_base()
             .flex()

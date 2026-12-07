@@ -213,7 +213,7 @@ pub fn sync_for(title: &str, visible: bool, dpi: f32, floating_lock: Option<bool
                 return;
             }
             let cover = (cover_size.clamp(12.0, 200.0) * scale).round().max(12.0) as i32;
-            let margin = (6.0 * scale).round() as i32;
+            let margin = (8.0 * scale).round() as i32;
             let x = if cover_right {
                 rect.right - cover - (cover_gap * scale).round() as i32
             } else {

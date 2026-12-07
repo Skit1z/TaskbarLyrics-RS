@@ -67,7 +67,7 @@ fn palette(light: bool) -> Palette {
     }
 }
 
-fn system_uses_light_theme() -> bool {
+pub(crate) fn system_uses_light_theme() -> bool {
     use windows::core::{PCWSTR, HSTRING};
     use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 
@@ -867,6 +867,11 @@ impl LyricOverlay {
         self.tick = self.tick.wrapping_add(1);
         self.device_scale = window.scale_factor();
 
+        // 托盘右键：由 gpui 主线程弹出原版样式的自绘菜单（不挂载系统原生菜单）。
+        if let Some((x, y)) = tray::take_context_menu_request() {
+            crate::context_menu::open(cx, x, y, self.device_scale, crate::settings::tool_window_is_light());
+        }
+
         // 同步控制面板自身触发的关闭（如 Esc 键）
         if let Ok(mut shared) = self.panel_state.lock() {
             if shared.dismiss_requested {
@@ -935,6 +940,9 @@ impl LyricOverlay {
             }
             tray::CMD_OPEN_SETTINGS => {
                 crate::settings_pages::toggle_window(cx);
+            }
+            tray::CMD_OPEN_OFFSET_SETTINGS => {
+                crate::settings_pages::open_offset_settings(cx);
             }
             tray::CMD_EXIT => {
                 if let Err(error) = config::flush() {

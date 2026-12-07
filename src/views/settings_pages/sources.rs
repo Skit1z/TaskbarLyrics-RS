@@ -3,10 +3,11 @@ use crate::settings::SettingsInput;
 use gpui_kit as gpui;
 use gpui::component::{ActiveTheme, Disableable, Sizable};
 use gpui::base::StyledExt;
-use gpui::component::button::Button;
+use gpui::component::button::{Button, ButtonVariants};
 use gpui::component::switch::Switch;
-use gpui::{px, Context, IntoElement, ParentElement, SharedString, Styled};
+use gpui::{px, rgb, rgba, Context, FontWeight, IntoElement, ParentElement, SharedString, Styled};
 use crate::settings::SettingsWindow;
+use super::card_with;
 
 fn source_name(key: &str) -> String {
     crate::config::peek(|c| c.custom_sources.get(key).cloned())
@@ -53,11 +54,11 @@ fn provider_controls(state: &SettingsWindow, key: Option<String>, cx: &mut Conte
                 .on_change({let key = key.clone(); cx.listener(move |state, on, _, cx| {
                     state.edit_source_preferences(key.as_deref(), |p| if let Some(entry) = p.providers.iter_mut().find(|p| p.source == source) {entry.enabled = *on;}); cx.notify();
                 })}))
-            .child(Button::new(SharedString::new(format!("{id}-up"))).label(crate::i18n::text("上移")).small().disabled(index == 0)
+            .child(Button::new(SharedString::new(format!("{id}-up"))).label(crate::i18n::text("上移")).small().secondary().disabled(index == 0)
                 .on_click({let key = key.clone(); cx.listener(move |state, _, _, cx| {
                     state.edit_source_preferences(key.as_deref(), |p| {if let Some(i) = p.providers.iter().position(|p| p.source == source) {if i > 0 {p.providers.swap(i, i-1);}}}); cx.notify();
                 })}))
-            .child(Button::new(SharedString::new(format!("{id}-down"))).label(crate::i18n::text("下移")).small().disabled(index + 1 >= prefs.providers.len())
+            .child(Button::new(SharedString::new(format!("{id}-down"))).label(crate::i18n::text("下移")).small().secondary().disabled(index + 1 >= prefs.providers.len())
                 .on_click({let key = key.clone(); cx.listener(move |state, _, _, cx| {
                     state.edit_source_preferences(key.as_deref(), |p| {if let Some(i) = p.providers.iter().position(|p| p.source == source) {if i+1 < p.providers.len() {p.providers.swap(i, i+1);}}}); cx.notify();
                 })})));
@@ -109,10 +110,15 @@ pub(crate) fn sources_page(this: &mut SettingsWindow, cx: &mut Context<SettingsW
     let cfg = crate::config::peek(Clone::clone);
     let order = cfg.effective_source_order();
     let keys = cfg.source_keys();
-    let mut root = gpui::div().v_flex().gap_4().py_4().w_full().min_w_0().text_size(px(12.0));
-    root = root.child(gpui::div().child(crate::i18n::text("播放器")).text_lg())
-        .child(crate::i18n::text("播放中的播放器优先，再按顺序选择。仅识别已启用的来源；其他播放器可从媒体会话添加。"));
-    let mut grid = gpui::div().flex().flex_wrap().gap_3().w_full().min_w_0();
+    let c = crate::settings::colors();
+    let mut root = gpui::div().v_flex().gap(px(16.0)).w_full().min_w_0().text_size(px(12.0))
+        .text_color(rgb(c.text_main));
+    let mut players_card = card_with(
+        "播放器",
+        "播放中的播放器优先，再按顺序选择。仅识别已启用的来源；其他播放器可从媒体会话添加。",
+        None,
+    );
+    let mut grid = gpui::div().flex().flex_wrap().gap_3().w_full().min_w_0().p(px(18.0));
     for key in keys {
         let on = order.iter().any(|v| v.eq_ignore_ascii_case(&key));
         let priority = cfg.source_keys();
@@ -123,27 +129,27 @@ pub(crate) fn sources_page(this: &mut SettingsWindow, cx: &mut Context<SettingsW
             gpui::img(std::path::PathBuf::from(path)).size_8().into_any_element()
         } else {gpui::img(crate::icons::player_icon_source(&key)).size_8().into_any_element()};
         let header = gpui::div().h_flex().gap_3().w_full().min_w_0().child(icon)
-            .child(gpui::div().v_flex().flex_1().min_w_0().gap_1()
-                .child(gpui::div().text_size(px(13.0)).child(name.clone()))
-                .child(gpui::div().text_size(px(11.0)).text_color(cx.theme().muted_foreground)
+            .child(gpui::div().v_flex().flex_1().min_w_0().gap(px(2.0))
+                .child(gpui::div().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).child(name.clone()))
+                .child(gpui::div().text_size(px(11.0)).text_color(rgb(c.text_sub))
                     .child(crate::i18n::text(if on {"已启用"} else {"已关闭"}))))
             .child(Switch::new(SharedString::new(format!("source-enable-{key}")))
                 .accessibility_label(name).checked(on).on_change({let key = key.clone(); cx.listener(move |_, on, _, cx| {
                     set_enabled(&key, *on); cx.notify();
                 })}));
         let mut row = gpui::div().h_flex().gap_2().flex_wrap()
-            .child(Button::new(SharedString::new(format!("source-up-{key}"))).label(crate::i18n::text("上移")).small()
+            .child(Button::new(SharedString::new(format!("source-up-{key}"))).label(crate::i18n::text("上移")).small().secondary()
                 .disabled(index.is_none_or(|i| i == 0)).on_click({let key = key.clone(); cx.listener(move |_, _, _, cx| {move_source(&key, -1); cx.notify();})}))
-            .child(Button::new(SharedString::new(format!("source-down-{key}"))).label(crate::i18n::text("下移")).small()
+            .child(Button::new(SharedString::new(format!("source-down-{key}"))).label(crate::i18n::text("下移")).small().secondary()
                 .disabled(index.is_none_or(|i| i + 1 >= priority.len())).on_click({let key = key.clone(); cx.listener(move |_, _, _, cx| {move_source(&key, 1); cx.notify();})}))
-            .child(Button::new(SharedString::new(format!("source-detail-{key}"))).label(crate::i18n::text("设置…")).small().on_click({let key = key.clone(); cx.listener(move |state, _, window, cx| {
+            .child(Button::new(SharedString::new(format!("source-detail-{key}"))).label(crate::i18n::text("设置…")).small().secondary().on_click({let key = key.clone(); cx.listener(move |state, _, window, cx| {
                 let prefs = crate::config::peek(|c| c.player_preferences(&key));
                 state.set_input(SettingsInput::SourceOffset, prefs.offset_ms.to_string(), window, cx);
                 state.set_input(SettingsInput::SourceName, source_name(&key), window, cx);
                 state.show_source_detail(Some(key.clone())); cx.notify();
             })}));
         if is_custom {
-            row = row.child(Button::new(SharedString::new(format!("source-remove-{key}"))).label(crate::i18n::text("移除")).small()
+            row = row.child(Button::new(SharedString::new(format!("source-remove-{key}"))).label(crate::i18n::text("移除")).small().secondary()
                 .on_click(cx.listener(move |state, _, _, cx| {
                     let old = crate::config::peek(Clone::clone);
                     crate::config::with(false, |c| {
@@ -155,21 +161,26 @@ pub(crate) fn sources_page(this: &mut SettingsWindow, cx: &mut Context<SettingsW
                     state.set_source_message("已移除播放器，可撤销。".into()); cx.notify();
                 })));
         }
-        grid = grid.child(gpui::div().v_flex().flex_1().min_w(px(230.0)).gap_3().p_3()
-            .rounded(cx.theme().radius).border_1().border_color(cx.theme().border)
-            .bg(cx.theme().background).child(header).child(row));
+        grid = grid.child(gpui::div().v_flex().flex_1().min_w(px(230.0)).gap(px(10.0)).p(px(12.0)).min_h(px(82.0))
+            .rounded(px(9.0)).border_1().border_color(rgba(c.card_border << 8 | 0xFF))
+            .bg(rgb(c.bg)).child(header).child(row));
     }
-    root = root.child(grid);
+    players_card = players_card.child(grid);
     if this.has_source_undo() {
-        root = root.child(Button::new("undo-source-remove").label(crate::i18n::text("撤销移除")).on_click(cx.listener(|state, _, _, cx| {
+        players_card = players_card.child(Button::new("undo-source-remove").label(crate::i18n::text("撤销移除")).on_click(cx.listener(|state, _, _, cx| {
             if let Some(old) = state.take_source_undo() {
                 crate::config::with(false, |c| { c.source_order = old.source_order; c.source_order_custom = old.source_order_custom; c.custom_sources = old.custom_sources; c.source_enabled = old.source_enabled; c.player_settings = old.player_settings; c.player_icons = old.player_icons; });
                 state.set_source_message("已恢复播放器。".into()); cx.notify();
             }
         })));
     }
-    root = root.child(Button::new("source-add-open").label(crate::i18n::text(if this.source_add_open() {"收起添加播放器"} else {"添加播放器…"}))
-        .on_click(cx.listener(|state, _, _, cx| {state.toggle_source_add(); cx.notify();})));
+    players_card = players_card.child(
+        gpui::div().flex().flex_row().items_center().gap(px(8.0)).px(px(18.0)).pb(px(14.0))
+            .child(Button::new("source-add-open").label(crate::i18n::text(if this.source_add_open() {"收起添加播放器"} else {"添加播放器…"}))
+                .secondary()
+                .on_click(cx.listener(|state, _, _, cx| {state.toggle_source_add(); cx.notify();}))),
+    );
+    root = root.child(players_card);
     if this.source_add_open() {
         root = root.child(Switch::new("source-add-recognition").label(crate::i18n::text("播放器识别")).checked(this.source_recognition())
             .on_change(cx.listener(|state, on, _, cx| {state.set_source_recognition(*on); cx.notify();})))

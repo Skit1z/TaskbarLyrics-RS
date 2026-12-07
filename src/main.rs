@@ -18,6 +18,8 @@ mod sticky;
 mod config_migration;
 #[path = "views/fonts.rs"]
 mod fonts;
+#[path = "views/context_menu.rs"]
+mod context_menu;
 #[path = "desktop/floating_displays.rs"]
 mod floating_displays;
 #[path = "desktop/floating_lock.rs"]
@@ -170,6 +172,9 @@ fn main() {
         cx.on_app_quit(|_| async {if let Err(error) = config::flush() {crate::log_error!("save on quit: {error}");}}).detach();
         let use_bold_face = config::peek(|c| matches!(c.font_weight.as_str(), "Bold" | "SemiBold"));
         if let Err(error) = fonts::register(cx, use_bold_face) { crate::log_error!("font registration: {error}"); }
+        if std::env::var_os("TL_PREVIEW_LIGHT").is_some() {
+            config::with(true, |c| c.tool_window_theme = "Light".into());
+        }
         // Standalone, isolated UI preview for visual regression checks.
         if std::env::args().any(|a| a == "--preview-settings") {
             crate::settings_pages::toggle_window(cx);
@@ -197,6 +202,15 @@ fn main() {
         spectrum::start();
         // 后台定时自动检查更新（启动 30 秒后首次检查，之后每 12 小时检查一次）
         updater::start_auto_check_scheduler(30, 12 * 3600);
+        if std::env::args().any(|arg| arg == "--preview-tray-menu") {
+            use windows::Win32::Foundation::POINT;
+            use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+            let mut cursor = POINT::default();
+            let _ = unsafe { GetCursorPos(&mut cursor) };
+            let light = std::env::var_os("TLR_MENU_LIGHT").is_some() || ui::system_uses_light_theme();
+            crate::context_menu::open(cx, cursor.x, cursor.y, 1.0, light);
+            return;
+        }
         if std::env::args().any(|arg| arg == "--preview-panel") {
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -284,6 +298,7 @@ fn diagnostic_invocation() -> bool {
             "--preview-floating"
             | "--preview-settings"
             | "--check-taskbar"
+            | "--preview-tray-menu"
             | "--preview-panel"
             | "--preview-lyrics"
             | "--fullscreen"

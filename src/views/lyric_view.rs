@@ -14,9 +14,11 @@ use crate::motion::{
 };
 
 // 基础字号由 config 驱动（设置页"高级尺寸调整"），这里只保留比例
-const SUB_RATIO: f32 = 12.0 / 15.0; // 副行字号 = 主行 × 0.8
-const MAIN_H_RATIO: f32 = 20.0 / 15.0; // 主行行高 = 字号 × 1.333
-const SUB_H_RATIO: f32 = 17.0 / 12.0; // 副行行高 = 副行字号 × 1.417
+// 原版运行时由 viewport 计算行高：14px 主行对应约 12.88px 副行（0.92×），
+// 双行在 48px 任务栏中为两个 18px 行盒。这里保留相同比例，避免副行明显偏小。
+const SUB_RATIO: f32 = 0.92;
+const MAIN_H_RATIO: f32 = 18.0 / 14.0;
+const SUB_H_RATIO: f32 = 18.0 / 14.0;
 
 /// `--word-scan-feather-width: 0.12em`, clamped to a few physical pixels.
 const FEATHER_EM: f32 = 0.12;
@@ -30,7 +32,9 @@ const EDGE_STEPS: usize = 5;
 /// 当前配置下的主/副行字号与行高。
 fn layout_metrics() -> (f32, f32, f32, f32) {
     crate::config::peek(|c| {
-        let main = c.font_size.clamp(6.0, 96.0);
+        // 原版单行模式把字号放大到 1.4×，双行保持基础字号。
+        let base = c.font_size.clamp(6.0, 96.0);
+        let main = base * if c.single_line { 1.4 } else { 1.0 };
         let sub = main * SUB_RATIO;
         (main, sub, main * MAIN_H_RATIO, sub * SUB_H_RATIO)
     })
@@ -187,8 +191,9 @@ impl Presentation {
                     if pair {
                         let old_two = secondary_visible(&old, out_alpha);
                         let new_two = secondary_visible(&current, in_alpha);
-                        let old_pitch = if old_two { main_h + sub_h } else { main_h };
-                        let new_pitch = if new_two { main_h + sub_h } else { main_h };
+                        // 原版整行滚动一步为一行行高（双行也是 18px），不是两行之和。
+                        let old_pitch = main_h;
+                        let new_pitch = main_h;
                         let old_top = center_top(height, scale, main_h, sub_h, old_two);
                         let new_top = center_top(height, scale, main_h, sub_h, new_two);
                         rows.push(Row::primary(&old, old_top / scale - old_pitch * progress, main_size, main_h, out_alpha));
@@ -249,7 +254,11 @@ fn secondary_visible(frame: &Frame, _opacity: f32) -> bool {
 /// secondary line must not steal half the viewport height.
 fn center_top(height: f32, scale: f32, main_h: f32, sub_h: f32, two_rows: bool) -> f32 {
     let stack = if two_rows { main_h + sub_h } else { main_h };
-    (height - stack * scale) * crate::config::peek(|c| c.appearance.y_anchor.clamp(0, 100) as f32 / 100.0)
+    let base = (height - stack * scale)
+        * crate::config::peek(|c| c.appearance.y_anchor.clamp(0, 100) as f32 / 100.0);
+    // 原版双行文字相对行盒中心上移约 1px（行内 padding-bottom），
+    // 再叠加 0.5px 的行盒取整差，整体下移 1.5px 才能与行盒中心对齐。
+    if two_rows { base + 1.5 * scale } else { base - 1.0 * scale }
 }
 
 /// Normalized distance across the feather band: 1 at the sung edge, 0 at the
@@ -658,8 +667,9 @@ mod tests {
         let (height, scale, main_h, sub_h) = (40.0, 1.0, 16.0, 14.0);
         let single = center_top(height, scale, main_h, sub_h, false);
         let two = center_top(height, scale, main_h, sub_h, true);
-        assert_eq!(single, 12.0);
-        assert_eq!(two, 5.0);
+        // 单行上移 1px，双行下移 1.5px 对齐原版行盒基线。
+        assert_eq!(single, 11.0);
+        assert_eq!(two, 6.5);
         let mut frame = Frame::placeholder("测试".into());
         assert!(!secondary_visible(&frame, 1.0));
         frame.secondary = "翻译".into();
@@ -668,7 +678,7 @@ mod tests {
         frame.secondary = "   ".into();
         assert!(!secondary_visible(&frame, 1.0));
         // Non-unit scale keeps the same logical centering rule.
-        assert_eq!(center_top(80.0, 2.0, main_h, sub_h, false), 24.0);
+        assert_eq!(center_top(80.0, 2.0, main_h, sub_h, false), 22.0);
     }
 
     #[test]

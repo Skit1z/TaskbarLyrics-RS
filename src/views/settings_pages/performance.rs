@@ -192,7 +192,7 @@ fn chart_card(
 ) -> AnyElement {
     let c = colors();
     let grid_color = (c.card_border << 8) | 0x99;
-    let plot_bg = if c.bg == 0x18181A { 0x121214FF } else { 0xF5F5F7FF };
+    let plot_bg = if c.bg < 0x808080 { 0x121214FF } else { 0xF5F5F7FF };
 
     let mut header = gpui::div()
         .flex()

@@ -366,9 +366,11 @@ fn switch_row(
         .justify_between()
         .gap_2()
         .p_3()
-        .rounded(px(8.0))
+        .rounded(px(10.0))
         .border_1()
         .border_color(border_color())
+        .bg(rgb(colors().card_bg))
+        .shadow_sm()
         .child(
             gpui::div()
                 .flex()
@@ -385,24 +387,34 @@ fn switch_row(
                 ),
         )
         .child(
+            // 原版开关：42×23 中性色轨道 + 17px 滑块，不写“开启/关闭”文字。
             gpui::div()
                 .flex_none()
-                .w(px(52.0))
-                .h(px(24.0))
+                .w(px(42.0))
+                .h(px(23.0))
                 .rounded_full()
+                .border_1()
+                .border_color(rgba(colors().card_border << 8 | 0xFF))
+                .bg(if on { rgb(colors().toggle_on) } else { rgba(colors().card_border << 8 | 0xCC) })
+                .p(px(2.0))
                 .flex()
                 .items_center()
-                .justify_center()
-                .text_size(px(10.5))
-                .text_color(rgb(0xFFFFFF))
-                .bg(if on { rgb(0x2B7BD3) } else { rgb(0xB9B9B9) })
-                .id(gpui_kit::SharedString::new(format!("lyrics-switch-{title}"))).tab_index(0).focus_visible(|s| s.border_1().border_color(crate::settings::focus_color())).on_click(
-                    cx.listener(move |_, _, _, cx| {
-                        on_click();
-                        cx.notify();
-                    }),
-                )
-                .child(crate::i18n::text(if on { "开启" } else { "关闭" })),
+                .when(on, |d| d.justify_end())
+                .when(!on, |d| d.justify_start())
+                .id(gpui_kit::SharedString::new(format!("lyrics-switch-{title}")))
+                .tab_index(0)
+                .focus_visible(|s| s.border_1().border_color(crate::settings::focus_color()))
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    on_click();
+                    cx.notify();
+                }))
+                .child(
+                    gpui::div()
+                        .w(px(17.0))
+                        .h(px(17.0))
+                        .rounded_full()
+                        .bg(rgb(colors().card_bg)),
+                ),
         )
         .into_any_element()
 }
@@ -486,9 +498,11 @@ fn fallback_row(
         .flex_col()
         .gap_2()
         .p_3()
-        .rounded(px(8.0))
+        .rounded(px(10.0))
         .border_1()
-        .border_color(border_color());
+        .border_color(border_color())
+        .bg(rgb(colors().card_bg))
+        .shadow_sm();
 
     let mut summary = gpui::div()
         .flex()
@@ -589,7 +603,7 @@ pub(crate) fn lyrics_page(narrow: bool, cx: &mut Context<SettingsWindow>) -> gpu
     let translation = crate::playback_state::SHOW_TRANSLATION.load(Ordering::SeqCst);
     let word_scan = crate::playback_state::WORD_SCAN_ON.load(Ordering::SeqCst);
     let visible = crate::playback_state::LYRICS_VISIBLE.load(Ordering::SeqCst);
-    let mut col = gpui::div().flex().flex_col().gap_2().mt_4();
+    let mut col = gpui::div().flex().flex_col().gap(px(16.0));
 
     // 卡片：播放时显示
     col = col.child(
@@ -598,9 +612,11 @@ pub(crate) fn lyrics_page(narrow: bool, cx: &mut Context<SettingsWindow>) -> gpu
             .flex_col()
             .gap_3()
             .p_3()
-            .rounded(px(8.0))
+            .rounded(px(10.0))
             .border_1()
             .border_color(border_color())
+            .bg(rgb(colors().card_bg))
+            .shadow_sm()
             .child(
                 gpui::div()
                     .flex()
@@ -656,9 +672,11 @@ pub(crate) fn lyrics_page(narrow: bool, cx: &mut Context<SettingsWindow>) -> gpu
         .flex_col()
         .gap_2()
         .p_3()
-        .rounded(px(8.0))
+        .rounded(px(10.0))
         .border_1()
         .border_color(border_color())
+        .bg(rgb(colors().card_bg))
+        .shadow_sm()
         .child(
             gpui::div()
                 .flex()
@@ -684,9 +702,11 @@ pub(crate) fn lyrics_page(narrow: bool, cx: &mut Context<SettingsWindow>) -> gpu
         .flex_col()
         .gap_2()
         .p_3()
-        .rounded(px(8.0))
+        .rounded(px(10.0))
         .border_1()
         .border_color(border_color())
+        .bg(rgb(colors().card_bg))
+        .shadow_sm()
         .child(card_title(
             "歌词行为",
             if state.primary == PrimaryMode::Lyrics {
@@ -727,9 +747,11 @@ pub(crate) fn lyrics_page(narrow: bool, cx: &mut Context<SettingsWindow>) -> gpu
             .flex_col()
             .gap_2()
             .p_3()
-            .rounded(px(8.0))
+            .rounded(px(10.0))
             .border_1()
             .border_color(border_color())
+            .bg(rgb(colors().card_bg))
+            .shadow_sm()
             .child(card_title("系统音频访问", "系统音频捕获权限与频谱运行状态。"))
             .child(
                 gpui::div()
@@ -779,9 +801,11 @@ pub(crate) fn lyrics_page(narrow: bool, cx: &mut Context<SettingsWindow>) -> gpu
         .flex_col()
         .gap_2()
         .p_3()
-        .rounded(px(8.0))
+        .rounded(px(10.0))
         .border_1()
         .border_color(border_color())
+        .bg(rgb(colors().card_bg))
+        .shadow_sm()
         .child(card_title("窗口显示", "歌词窗口的启动与空闲行为。"));
     window_card = window_card.child(switch_row(
         cx,
@@ -813,16 +837,18 @@ pub(crate) fn lyrics_page(narrow: bool, cx: &mut Context<SettingsWindow>) -> gpu
 pub(crate) fn matching_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
     let diag = crate::netease::MATCH_DIAG.lock().unwrap().clone();
     let track = crate::netease::MATCH_STATE.lock().unwrap().clone();
-    let mut col = gpui::div().flex().flex_col().gap_2().mt_4();
+    let mut col = gpui::div().flex().flex_col().gap(px(16.0));
 
     let mut card = gpui::div()
         .flex()
         .flex_col()
         .gap_2()
         .p_3()
-        .rounded(px(8.0))
+        .rounded(px(10.0))
         .border_1()
         .border_color(border_color())
+        .bg(rgb(colors().card_bg))
+        .shadow_sm()
         .child(
             gpui::div()
                 .flex()
@@ -881,9 +907,11 @@ pub(crate) fn matching_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElemen
                 .items_center()
                 .gap_2()
                 .p_3()
-                .rounded(px(8.0))
+                .rounded(px(10.0))
                 .border_1()
                 .border_color(border_color())
+                .bg(rgb(colors().card_bg))
+                .shadow_sm()
                 .child(
                     gpui::div()
                         .flex_none()
@@ -952,9 +980,11 @@ pub(crate) fn matching_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElemen
                     .justify_between()
                     .gap_2()
                     .p_3()
-                    .rounded(px(8.0))
+                    .rounded(px(10.0))
                     .border_1()
                     .border_color(border_color())
+                    .bg(rgb(colors().card_bg))
+                    .shadow_sm()
                     .child(
                         gpui::div()
                             .flex()
@@ -1021,9 +1051,11 @@ pub(crate) fn matching_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElemen
                     .items_center()
                     .justify_between()
                     .p_3()
-                    .rounded(px(8.0))
+                    .rounded(px(10.0))
                     .border_1()
                     .border_color(border_color())
+                    .bg(rgb(colors().card_bg))
+                    .shadow_sm()
                     .child(gpui::div().text_size(px(11.5)).child(o.label))
                     .child(crate::settings::action_button_notify("移除", cx, move || {
                         crate::config::with(false, |c| {

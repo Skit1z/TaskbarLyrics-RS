@@ -14,7 +14,7 @@ use gpui_kit::{
     px, rgb, rgba, Context, IntoElement, InteractiveElement, ParentElement, SharedString, Styled,
 };
 
-use crate::settings::{card_title, colors, SettingsWindow};
+use crate::settings::{colors, SettingsWindow};
 
 /// 引导页当前选中的播放器（仅影响说明文案，不写入配置）。
 static SELECTED_PLAYER: AtomicUsize = AtomicUsize::new(0);
@@ -93,9 +93,12 @@ pub(crate) fn getting_started_page(narrow: bool, cx: &mut Context<SettingsWindow
         .flex()
         .flex_col()
         .flex_none()
-        .when(!narrow, |d| d.w(px(260.0)))
+        .when(!narrow, |d| d.w(px(228.0)).border_r_1().border_color(rgba(c.card_border << 8 | 0xFF)))
         .when(narrow, |d| d.w_full())
-        .gap_3();
+        .px(px(12.0))
+        .pt(px(20.0))
+        .pb(px(12.0))
+        .gap(px(12.0));
 
     selector = selector.child(
         gpui::div()
@@ -233,11 +236,8 @@ pub(crate) fn getting_started_page(narrow: bool, cx: &mut Context<SettingsWindow
         .when(!narrow, |d| d.flex_1())
         .min_w_0()
         .gap_3()
-        .p_4()
-        .rounded(px(10.0))
-        .border_1()
-        .border_color(rgba(c.card_border << 8 | 0xFF))
-        .bg(rgb(c.card_bg));
+        .px(px(28.0))
+        .py(px(24.0));
 
     detail = detail.child(
         gpui::div()
@@ -386,9 +386,14 @@ pub(crate) fn getting_started_page(narrow: bool, cx: &mut Context<SettingsWindow
         .flex()
         .when(narrow, |d| d.flex_col())
         .when(!narrow, |d| d.flex_row())
-        .items_start()
-        .gap_4()
-        .mt_4()
+        .items_stretch()
+        .w_full()
+        .rounded(px(10.0))
+        .border_1()
+        .border_color(rgba(c.card_border << 8 | 0xFF))
+        .bg(rgb(c.card_bg))
+        .shadow_sm()
+        .overflow_hidden()
         .child(selector)
         .child(detail)
         .into_any_element()
@@ -397,73 +402,96 @@ pub(crate) fn getting_started_page(narrow: bool, cx: &mut Context<SettingsWindow
 /// 关于：当前项目（TaskbarLyrics RS）的版本、目标与技术信息。
 pub(crate) fn about_page(narrow: bool, window: &mut gpui::Window, cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
     let c = colors();
-    let mut col = gpui::div().flex().flex_col().gap_3().mt_4();
+    let mut col = gpui::div().flex().flex_col().w_full().gap(px(16.0));
 
-    // 版本卡片。
+    // ===== 产品卡片：58px TL 标记 + 19px 标题 + 版本徽章 + 更新条 =====
     let mut hero = gpui::div()
         .flex()
         .flex_col()
-        .gap_3()
-        .p_4()
+        .w_full()
+        .min_w_0()
         .rounded(px(10.0))
         .border_1()
         .border_color(rgba(c.card_border << 8 | 0xFF))
         .bg(rgb(c.card_bg))
+        .shadow_sm()
         .child(
             gpui::div()
                 .flex()
                 .flex_row()
-                .flex_wrap()
                 .items_center()
-                .gap_3()
+                .gap(px(16.0))
+                .p(px(20.0))
                 .child(
-                    gpui::img("app-icon.ico")
+                    gpui::div()
                         .flex_none()
-                        .w(px(48.0))
-                        .h(px(48.0))
-                        .rounded(px(10.0)),
+                        .w(px(58.0))
+                        .h(px(58.0))
+                        .rounded(px(14.0))
+                        .border_1()
+                        .border_color(rgba(c.card_border << 8 | 0x99))
+                        .bg(rgba(c.selected_bg))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(16.0))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .child("TL"),
                 )
                 .child(
                     gpui::div()
                         .flex()
                         .flex_col()
-                        .flex_1().min_w(px(200.0))
-                        .gap_1()
+                        .flex_1()
+                        .min_w(px(200.0))
+                        .gap(px(4.0))
                         .child(
                             gpui::div()
                                 .flex()
                                 .flex_row()
                                 .items_center()
-                                .gap_2()
+                                .gap(px(8.0))
                                 .child(
                                     gpui::div()
-                                        .text_size(px(15.0))
-                                        .text_color(rgb(c.text_main))
-                                        .child("TaskbarLyrics RS"),
+                                        .text_size(px(19.0))
+                                        .line_height(px(24.0))
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .child("TaskbarLyrics"),
                                 )
                                 .child(
                                     gpui::div()
-                                        .px_2()
-                                        .py_0p5()
+                                        .h(px(22.0))
+                                        .px(px(8.0))
                                         .rounded_full()
-                                        .bg(rgba(c.sidebar_item_active))
-                                        .text_size(px(10.5))
+                                        .bg(rgba(c.sidebar_item_hover))
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(11.0))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(rgb(c.text_sub))
                                         .child(format!("Version {}", env!("CARGO_PKG_VERSION"))),
                                 ),
                         )
                         .child(
                             gpui::div()
-                                .text_size(px(11.5))
+                                .text_size(px(12.0))
+                                .line_height(px(19.0))
                                 .text_color(rgb(c.text_sub))
-                                .child(crate::i18n::text("任务栏歌词的 GPUI 原生重写版：单进程、低内存、逐词卡拉 OK。")),
+                                .child(crate::i18n::text(
+                                    "利用任务栏闲置区域显示歌词的轻量、现代桌面歌词工具。",
+                                )),
                         ),
                 )
-                .child(gpui::div().flex_1())
-                .child(ghost_button("GitHub 仓库", cx, |_, cx| {
-                    cx.open_url("https://github.com/Skit1z/TaskbarLyrics-RS");
-                })),
+                .child(
+                    Button::new("about-github")
+                        .label(format!("{}  ↗", crate::i18n::text("GitHub 仓库")))
+                        .outline()
+                        .on_click(cx.listener(|_, _, _, cx| {
+                            cx.open_url("https://github.com/Skit1z/TaskbarLyrics-RS");
+                        })),
+                ),
         );
+
     let update_state = crate::updater::latest_ui_state();
     let (status_dot, status_text, release_url, is_busy, can_install, download_ratio, is_retry) =
         match &update_state {
@@ -477,7 +505,7 @@ pub(crate) fn about_page(narrow: bool, window: &mut gpui::Window, cx: &mut Conte
                 false,
             ),
             crate::updater::UpdateUiState::Checking => (
-                ACCENT,
+                c.toggle_on,
                 "正在检查 GitHub Releases 最新版本…".to_string(),
                 "https://github.com/Skit1z/TaskbarLyrics-RS/releases".to_string(),
                 true,
@@ -495,7 +523,7 @@ pub(crate) fn about_page(narrow: bool, window: &mut gpui::Window, cx: &mut Conte
                 false,
             ),
             crate::updater::UpdateUiState::Available(info) => (
-                ACCENT,
+                c.toggle_on,
                 format!("发现新版本 {}（当前 v{}）", info.tag, info.current_version),
                 info.release_url.clone(),
                 false,
@@ -503,18 +531,14 @@ pub(crate) fn about_page(narrow: bool, window: &mut gpui::Window, cx: &mut Conte
                 None,
                 false,
             ),
-            crate::updater::UpdateUiState::Downloading {
-                info,
-                downloaded,
-                total,
-            } => {
+            crate::updater::UpdateUiState::Downloading { info, downloaded, total } => {
                 let ratio = if *total > 0 {
                     Some((*downloaded as f32 / *total as f32).clamp(0.0, 1.0))
                 } else {
                     None
                 };
                 (
-                    ACCENT,
+                    c.toggle_on,
                     crate::updater::format_download_progress(&info.tag, *downloaded, *total),
                     info.release_url.clone(),
                     true,
@@ -533,7 +557,7 @@ pub(crate) fn about_page(narrow: bool, window: &mut gpui::Window, cx: &mut Conte
                 false,
             ),
             crate::updater::UpdateUiState::Installing { info } => (
-                ACCENT,
+                c.toggle_on,
                 format!("正在校验并安装 {}，请稍候…", info.tag),
                 info.release_url.clone(),
                 true,
@@ -564,38 +588,31 @@ pub(crate) fn about_page(narrow: bool, window: &mut gpui::Window, cx: &mut Conte
             ),
         };
     let release_url_for_log = release_url.clone();
-    let mut update_banner = gpui::div()
-        .flex()
-        .flex_col()
-        .gap_2()
-        .p_3()
-        .rounded(px(8.0))
-        .border_1()
-        .border_color(rgba(c.card_border << 8 | 0xFF))
-        .bg(rgb(c.bg));
     let mut update_row = gpui::div()
         .flex()
         .flex_row()
         .flex_wrap()
         .items_center()
-        .gap_2()
+        .gap(px(12.0))
         .child(
             gpui::div()
                 .flex_none()
-                .w(px(8.0))
-                .h(px(8.0))
+                .w(px(7.0))
+                .h(px(7.0))
                 .rounded_full()
                 .bg(rgb(status_dot)),
         )
         .child(
             gpui::div()
                 .flex_1()
-                .min_w(px(160.0))
-                .text_size(px(12.0))
+                .min_w(px(180.0))
+                .text_size(px(13.0))
+                .line_height(px(18.0))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(rgb(c.text_main))
                 .child(status_text),
         )
-        .child(ghost_button("查看发布页", cx, move |_, cx| {
+        .child(ghost_button("查看更新日志", cx, move |_, cx| {
             cx.open_url(&release_url_for_log);
         }));
     if can_install {
@@ -604,15 +621,14 @@ pub(crate) fn about_page(narrow: bool, window: &mut gpui::Window, cx: &mut Conte
             crate::updater::UpdateUiState::Available(info) => Some(info.version.clone()),
             _ => None,
         };
-        update_row = update_row
-            .child(primary_button(
-                if ready { "重启并更新" } else if is_retry { "重试下载" } else { "下载更新" },
-                cx,
-                |_, cx| {
-                    crate::updater::trigger_update_async();
-                    cx.notify();
-                },
-            ));
+        update_row = update_row.child(primary_button(
+            if ready { "重启并更新" } else if is_retry { "重试下载" } else { "下载更新" },
+            cx,
+            |_, cx| {
+                crate::updater::trigger_update_async();
+                cx.notify();
+            },
+        ));
         if let Some(ver) = available_ver {
             let ignored = crate::updater::is_version_ignored(&ver);
             update_row = update_row.child(ghost_button(
@@ -643,12 +659,22 @@ pub(crate) fn about_page(narrow: bool, window: &mut gpui::Window, cx: &mut Conte
             cx.notify();
         }));
     }
-    update_banner = update_banner.child(update_row);
+
+    let mut update_section = gpui::div()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .px(px(20.0))
+        .py(px(14.0))
+        .border_t_1()
+        .border_color(rgba(c.card_border << 8 | 0xFF))
+        .bg(rgba(c.bg << 8 | 0xFF))
+        .child(update_row);
     if let Some(ratio) = download_ratio {
-        update_banner = update_banner.child(
+        update_section = update_section.child(
             gpui::div()
                 .w_full()
-                .h(px(4.0))
+                .h(px(6.0))
                 .rounded_full()
                 .overflow_hidden()
                 .bg(rgba(c.card_border << 8 | 0x80))
@@ -657,13 +683,13 @@ pub(crate) fn about_page(narrow: bool, window: &mut gpui::Window, cx: &mut Conte
                         .h_full()
                         .w(gpui::relative(ratio))
                         .rounded_full()
-                        .bg(rgb(ACCENT)),
+                        .bg(rgb(c.toggle_on)),
                 ),
         );
     }
     use crate::config::{Config, UpdateDownloadSource};
     let source = crate::config::peek(Config::download_source);
-    update_banner = update_banner.child(
+    update_section = update_section.child(
         gpui::div()
             .flex()
             .flex_wrap()
@@ -671,10 +697,12 @@ pub(crate) fn about_page(narrow: bool, window: &mut gpui::Window, cx: &mut Conte
             .justify_between()
             .gap_3()
             .pt_1()
-            .child(gpui::div()
-                .text_size(px(11.5))
-                .text_color(rgb(c.text_sub))
-                .child(crate::i18n::text("下载加速")))
+            .child(
+                gpui::div()
+                    .text_size(px(11.0))
+                    .text_color(rgb(c.text_sub))
+                    .child(crate::i18n::text("下载加速")),
+            )
             .child(super::choice(
                 "下载加速",
                 [
@@ -686,81 +714,111 @@ pub(crate) fn about_page(narrow: bool, window: &mut gpui::Window, cx: &mut Conte
                 180.0,
                 window,
                 cx,
-                |source, _| crate::config::with(false, |cfg| {
-                    cfg.update_download_source = Some(source);
-                    cfg.update_use_gh_proxy = source == UpdateDownloadSource::GhProxy;
-                }),
+                |source, _| {
+                    crate::config::with(false, |cfg| {
+                        cfg.update_download_source = Some(source);
+                        cfg.update_use_gh_proxy = source == UpdateDownloadSource::GhProxy;
+                    })
+                },
             )),
     );
-    hero = hero.child(divider()).child(update_banner);
+    hero = hero.child(update_section);
     col = col.child(hero);
 
-    // 开源与技术：两列信息。
-    let mut meta = gpui::div()
+    // ===== 开源与技术：2×2 信息网格 =====
+    let cell = |label: &'static str, value: String| {
+        gpui::div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .flex_1()
+            .min_w(px(180.0))
+            .px(px(20.0))
+            .py(px(14.0))
+            .child(
+                gpui::div()
+                    .text_size(px(11.0))
+                    .line_height(px(15.0))
+                    .text_color(rgb(c.text_sub))
+                    .child(crate::i18n::text(label)),
+            )
+            .child(
+                gpui::div()
+                    .text_size(px(13.0))
+                    .line_height(px(18.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(c.text_main))
+                    .child(value),
+            )
+    };
+    let meta = gpui::div()
         .flex()
         .flex_col()
-        .gap_3()
-        .p_4()
+        .w_full()
         .rounded(px(10.0))
         .border_1()
         .border_color(rgba(c.card_border << 8 | 0xFF))
-        .bg(rgb(c.card_bg));
-    meta = meta.child(card_title(
-        "关于本项目",
-        "TaskbarLyrics RS 的定位、源码与技术实现。",
-    ));
-
-    let mut left = gpui::div().flex().flex_col().flex_1().min_w_0().gap_3();
-    for (label, value) in [
-        ("项目", "TaskbarLyrics RS · GPUI 原生重写"),
-        ("目标", "单进程 / 内存 < 120 MB / 逐词卡拉 OK"),
-    ] {
-        left = left.child(
+        .bg(rgb(c.card_bg))
+        .shadow_sm()
+        .child(
             gpui::div()
                 .flex()
                 .flex_col()
-                .gap_0p5()
+                .gap(px(4.0))
+                .px(px(18.0))
+                .pt(px(15.0))
+                .pb(px(13.0))
+                .border_b_1()
+                .border_color(rgba(c.card_border << 8 | 0x80))
                 .child(
                     gpui::div()
-                        .text_size(px(10.5))
-                        .text_color(rgb(c.text_sub))
-                        .child(crate::i18n::text(label)),
+                        .text_size(px(14.0))
+                        .line_height(px(18.0))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .child(crate::i18n::t("UI_OpenSourceTechnology")),
                 )
                 .child(
                     gpui::div()
-                        .text_size(px(12.0))
-                        .text_color(rgb(c.text_main))
-                        .child(value),
+                        .text_size(px(11.0))
+                        .line_height(px(16.0))
+                        .text_color(rgb(c.text_sub))
+                        .child(crate::i18n::text("项目源代码、许可证和主要技术信息。")),
                 ),
-        );
-    }
-    let mut right = gpui::div().flex().flex_col().flex_1().min_w_0().gap_3();
-    for (label, value) in [
-        ("源代码", "github.com/Skit1z/TaskbarLyrics-RS"),
-        ("主要依赖", "gpui-kit / windows-rs / reqwest / tokio"),
-        ("字体", "思源黑体 SC（SIL OFL）"),
-        ("参考原版", "ANYNC/TaskbarLyrics"),
-    ] {
-        right = right.child(
+        )
+        .child(
             gpui::div()
                 .flex()
-                .flex_col()
-                .gap_0p5()
+                .when(narrow, |d| d.flex_col())
+                .when(!narrow, |d| d.flex_row())
                 .child(
                     gpui::div()
-                        .text_size(px(10.5))
-                        .text_color(rgb(c.text_sub))
-                        .child(crate::i18n::text(label)),
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .border_r_1()
+                        .border_color(rgba(c.card_border << 8 | 0x80))
+                        .child(cell("开源许可证", "MIT License".to_string()))
+                        .child(
+                            cell("源代码", "github.com/Skit1z/TaskbarLyrics-RS".to_string())
+                                .border_t_1()
+                                .border_color(rgba(c.card_border << 8 | 0x80)),
+                        ),
                 )
                 .child(
                     gpui::div()
-                        .text_size(px(12.0))
-                        .text_color(rgb(c.text_main))
-                        .child(value),
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .child(cell("界面技术", "Rust + GPUI".to_string()))
+                        .child(
+                            cell("主要依赖", "gpui-kit / windows-rs / reqwest / tokio".to_string())
+                                .border_t_1()
+                                .border_color(rgba(c.card_border << 8 | 0x80)),
+                        ),
                 ),
         );
-    }
-    meta = meta.child(gpui::div().flex().when(narrow, |d| d.flex_col()).when(!narrow, |d| d.flex_row()).gap_4().child(left).child(right));
     col = col.child(meta);
 
     col.into_any_element()

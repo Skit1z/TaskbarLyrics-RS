@@ -58,13 +58,14 @@ impl Render for LyricOverlay {
             },
         ) as f32 / 100.0;
         // 尺寸全部来自"高级尺寸调整"基础值 × 整体缩放（对齐原版）
-        let (cover_base, gap_base, radius_base, show_cover, single_line) = config::peek(|c| {
+        let (cover_base, gap_base, radius_base, show_cover, single_line, cover_right) = config::peek(|c| {
             (
                 c.cover_size.clamp(12.0, 200.0),
                 c.cover_gap.clamp(0.0, 240.0),
                 c.cover_radius.clamp(0.0, 100.0),
                 c.show_cover,
                 c.single_line,
+                c.appearance.cover_position == "Right",
             )
         });
         let cover_px = px(cover_base * scale);
@@ -98,8 +99,8 @@ impl Render for LyricOverlay {
             .w(cover_px)
             .h(cover_px)
             .mt(px(overlay::cover_vertical_offset(lyric_height, cover_base * scale)))
-            .ml(px(6.0 * scale))
-            .mr(px(gap_px))
+            .ml(px(if cover_right { gap_px } else { 0.0 }))
+            .mr(px(if cover_right { 0.0 } else { gap_px }))
             .rounded(px(radius_px))
             .overflow_hidden()
             .flex()
@@ -287,7 +288,7 @@ impl Render for LyricOverlay {
             .flex_1()
             .min_w_0()
             .h_full()
-            .pl_1()
+            .pl(px(3.0 * scale))
             .overflow_hidden()
             .opacity(scene_opacity)
             .relative();
@@ -361,9 +362,18 @@ impl Render for LyricOverlay {
         }
         let mut root = gpui::div()
             .when(!floating, |root| root.on_mouse_up(MouseButton::Right, |_, _, _| overlay::show_taskbar_context_menu()))
+            .when(floating, |root| root.on_mouse_up(MouseButton::Right, cx.listener(|_, _, window, cx| {
+                crate::context_menu::open_at_cursor(
+                    cx,
+                    window.scale_factor(),
+                    crate::settings::tool_window_is_light(),
+                );
+            })))
             .flex()
             .flex_row()
             .overflow_hidden()
+            .pl(px(8.0 * scale))
+            .pr(px(8.0 * scale))
             .h(px(lyric_height))
             .w_full();
 
@@ -385,7 +395,6 @@ impl Render for LyricOverlay {
                 .border_1()
                 .border_color(rgba(border));
         }
-        let cover_right = config::peek(|c| c.appearance.cover_position == "Right");
         let row = if show_cover {
             if cover_right { root.child(lyrics_col).child(cover_cell) } else { root.child(cover_cell).child(lyrics_col) }
         } else { root.child(lyrics_col) };
