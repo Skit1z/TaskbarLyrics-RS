@@ -851,7 +851,11 @@ impl Render for SettingsWindow {
         let sidebar_width = self.sidebar_width.value(now);
         let label_opacity = self.sidebar_labels.value(now);
         let show_labels = label_opacity > 0.0 || !compact;
-        let compact_progress = (SIDEBAR_W - sidebar_width) / (SIDEBAR_W - COMPACT_SIDEBAR_W);
+        let compact_progress =
+            ((SIDEBAR_W - sidebar_width) / (SIDEBAR_W - COMPACT_SIDEBAR_W)).clamp(0.0, 1.0);
+        // 收窄/展开后的几何布局要等宽度动画结束再切换：如果一按下按钮就套用收窄布局，
+        // 图标会先跳到居中位置、再随宽度动画滑回去，看起来就是一次闪烁。
+        let compact_layout = compact && compact_progress >= 0.999;
         let narrow = viewport_width < 900.0;
         self.content_width = viewport_width - sidebar_width - 56.0;
         self.viewport_width = viewport_width;
@@ -898,7 +902,7 @@ impl Render for SettingsWindow {
             .px(px(12.0))
             .pb(px(12.0))
             // 收窄时图标按钮改成固定方块，统一水平居中；展开时保持整行铺满。
-            .when(compact, |this| this.items_center());
+            .when(compact_layout, |this| this.items_center());
 
         // 原版品牌区：42px 高，30×30 中性色 TL 标记 + 13px 粗体名称 + 11px 副标题。
         sidebar = sidebar.child(
@@ -911,7 +915,7 @@ impl Render for SettingsWindow {
                 .px(px(8.0))
                 .h(px(42.0))
                 .mb(px(18.0))
-                .when(compact, |this| this.w_full().justify_center().px(px(0.0)))
+                .when(compact_layout, |this| this.w_full().justify_center().px(px(0.0)))
                 .child(
                     gpui::div()
                         .flex_none()
@@ -964,8 +968,10 @@ impl Render for SettingsWindow {
                     .items_center()
                     .gap(px(10.0))
                     .mb(px(3.0))
-                    .when(compact, |this| this.w(px(36.0)).h(px(36.0)).px(px(0.0)).justify_center())
-                    .when(!compact, |this| this.w_full().h(px(40.0)).px(px(11.0)).justify_start())
+                    // 高度随宽度动画连续过渡（40→36px），避免收窄结束时整列瞬间上跳。
+                    .h(px(40.0 - 4.0 * compact_progress))
+                    .when(compact_layout, |this| this.w(px(36.0)).px(px(0.0)).justify_center())
+                    .when(!compact_layout, |this| this.w_full().px(px(11.0)).justify_start())
                     .rounded(px(8.0))
                     .border_1()
                     .border_color(rgba(0x00000000))
@@ -976,8 +982,8 @@ impl Render for SettingsWindow {
                     })
                     .on_click(cx.listener(move |this, _, window, cx| this.navigate(i, window, cx)))
                     .child(gpui::div().flex().flex_row().items_center().w_full().gap(px(10.0))
-                        .when(!compact, |this| this.pl(px(4.0 * compact_progress)))
-                        .when(compact, |this| this.justify_center())
+                        .when(!compact_layout, |this| this.pl(px(4.0 * compact_progress)))
+                        .when(compact_layout, |this| this.justify_center())
                         .whitespace_nowrap()
                         .child(nav_icon(i, if active {
                         colors().text_main
@@ -1009,8 +1015,10 @@ impl Render for SettingsWindow {
                 .flex()
                 .items_center()
                 .gap(px(7.0))
-                .when(compact, |this| this.w(px(36.0)).h(px(36.0)).justify_center().pl(px(0.0)))
-                .when(!compact, |this| this.h(px(34.0)).pl(px(11.0 + 2.0 * compact_progress)))
+                // 高度固定 34px，收窄/展开都不缩放，避免底部按钮视觉上变大变小。
+                .h(px(34.0))
+                .when(compact_layout, |this| this.w(px(34.0)).justify_center().pl(px(0.0)))
+                .when(!compact_layout, |this| this.pl(px(11.0 + 2.0 * compact_progress)))
                 .whitespace_nowrap()
                 .overflow_hidden()
                 .text_size(px(12.0))
@@ -1041,16 +1049,17 @@ impl Render for SettingsWindow {
 
         sidebar = sidebar.child(Button::new("sidebar-collapse")
             .outline()
-            .label(if compact { "›" } else { "‹" })
-            .when(compact, |this| this.w(px(36.0)).h(px(36.0)))
-            .when(!compact, |this| this.w(px(32.0)).h(px(32.0)))
+            .label(if compact_layout { "›" } else { "‹" })
+            // 尺寸固定 32×32，收窄/展开都不缩放，与「恢复默认」一样保持高度不变。
+            .w(px(32.0))
+            .h(px(32.0))
             .rounded(px(7.0))
             .bg(rgba(colors().sidebar_item_hover))
             .border_1()
             .border_color(rgba(colors().card_border << 8 | 0xFF))
             .text_color(rgb(colors().text_main))
-            .tooltip(crate::i18n::text(if compact { "展开侧栏" } else { "收起侧栏" }))
-            .accessibility_label(crate::i18n::text(if compact { "展开侧栏" } else { "收起侧栏" }))
+            .tooltip(crate::i18n::text(if compact_layout { "展开侧栏" } else { "收起侧栏" }))
+            .accessibility_label(crate::i18n::text(if compact_layout { "展开侧栏" } else { "收起侧栏" }))
             .disabled(auto_compact)
             .on_click(cx.listener(|this, _, _, cx| {
                 this.sidebar_collapsed = !this.sidebar_collapsed;
@@ -1283,6 +1292,19 @@ pub(crate) fn subtitle_for(page: usize) -> String {
         14 => "选择歌词显示所在的显示器。".to_string(),
         15 => "查看软件实时 CPU 与内存占用趋势。".to_string(),
         _ => "更多设置。".to_string(),
+    }
+}
+
+/// 「关于」页展示的版本号：开发构建带 beta 标记与构建时间，发布构建只显示语义化版本。
+pub(crate) fn display_version() -> String {
+    if cfg!(debug_assertions) {
+        format!(
+            "{}-beta · {}",
+            env!("CARGO_PKG_VERSION"),
+            option_env!("BUILD_TIMESTAMP").unwrap_or("dev")
+        )
+    } else {
+        env!("CARGO_PKG_VERSION").to_string()
     }
 }
 

@@ -487,7 +487,7 @@ pub(crate) fn about_page(narrow: bool, window: &mut gpui::Window, cx: &mut Conte
                                         .text_size(px(11.0))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(rgb(c.text_sub))
-                                        .child(format!("Version {}", env!("CARGO_PKG_VERSION"))),
+                                        .child(format!("Version {}", crate::settings::display_version())),
                                 ),
                         )
                         .child(
