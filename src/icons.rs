@@ -88,6 +88,18 @@ pub fn player_icon_source(key: &str) -> SharedString {
     SharedString::from("player-other.svg")
 }
 
+/// 将内嵌的应用图标（TL logo）解码为指定尺寸的 RGBA，供托盘图标使用。
+pub fn app_icon_rgba(size: u32) -> Option<Vec<u8>> {
+    let icon = image::load_from_memory_with_format(APP_ICON, image::ImageFormat::Ico).ok()?;
+    let rgba = icon.to_rgba8();
+    let rgba = if rgba.width() == size && rgba.height() == size {
+        rgba
+    } else {
+        image::imageops::resize(&rgba, size, size, image::imageops::FilterType::Lanczos3)
+    };
+    Some(rgba.into_raw())
+}
+
 #[derive(Clone)]
 struct ResolvedShellApp {
     display_name: Option<String>,
@@ -349,7 +361,8 @@ pub fn apply_native_icon(hwnd: windows::Win32::Foundation::HWND) {
     if assigned.contains(&(hwnd.0 as isize)) { return; }
     let (small, big) = *ICONS.get_or_init(|| unsafe {
         let Ok(module) = GetModuleHandleW(None) else { return (0,0); };
-        let load = |size| LoadImageW(Some(module.into()), PCWSTR(std::ptr::dangling::<u16>()), IMAGE_ICON, size, size, LR_DEFAULTCOLOR)
+        // build.rs 把 app-icon.ico 以资源 ID 1 嵌入；MAKEINTRESOURCE(1) 才能加载到图标组。
+        let load = |size| LoadImageW(Some(module.into()), PCWSTR(1 as *const u16), IMAGE_ICON, size, size, LR_DEFAULTCOLOR)
             .map(|handle| handle.0 as isize).unwrap_or(0);
         (load(GetSystemMetrics(SM_CXSMICON)), load(GetSystemMetrics(SM_CXICON)))
     });

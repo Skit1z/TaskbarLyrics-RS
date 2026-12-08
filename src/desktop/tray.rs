@@ -326,7 +326,15 @@ fn icon_rgba() -> Vec<u8> {
 pub fn init() -> anyhow::Result<TrayIcon> {
     use crate::playback_state as ui;
 
-    let icon = tray_icon::Icon::from_rgba(icon_rgba(), 32, 32)?;
+    // 托盘图标使用应用 logo（TL），与窗口/可执行文件图标保持一致。
+    let icon = tray_icon::Icon::from_rgba(
+        crate::icons::app_icon_rgba(32).unwrap_or_else(|| {
+            crate::log_warn!("应用图标解码失败，托盘回退到内置占位图标");
+            icon_rgba()
+        }),
+        32,
+        32,
+    )?;
 
     let floating0 = ui::FLOATING_MODE.load(Ordering::SeqCst);
     let mi_taskbar = CheckMenuItem::with_id("mode-taskbar", crate::i18n::text("任务栏模式"), true, !floating0, None);
@@ -513,13 +521,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn icon_has_visible_pixels() {
-        let rgba = icon_rgba();
+    fn tray_icon_uses_app_logo() {
+        let rgba = crate::icons::app_icon_rgba(32).expect("embedded app icon should decode");
+        assert_eq!(rgba.len(), 32 * 32 * 4);
         let opaque = rgba.as_chunks::<4>().0.iter().filter(|p| p[3] > 200).count();
         let white = rgba.as_chunks::<4>().0.iter().filter(|p| p[3] > 200 && p[0] > 200).count();
-        println!("opaque px: {opaque}, white px: {white}");
         assert!(opaque > 500, "图标几乎全透明: {opaque}");
-        assert!(white > 50, "白色歌词线缺失: {white}");
+        assert!(white > 50, "logo 白色笔画缺失: {white}");
     }
 
     #[test]

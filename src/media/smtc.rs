@@ -1020,10 +1020,16 @@ impl Smtc {
         if require_playing && !playing {
             return None;
         }
-        let Some((raw_position_ms, age_ms, duration_ms)) = read_timeline(session) else {
+        let Some((raw_position_ms, age_ms, duration_ms, has_anchor)) = read_timeline(session) else {
             *self.cache.lock().unwrap() = None;
             return None;
         };
+        // 幽灵会话（常见于 InfLink 重建）：既没有有效时间轴锚点，也没有总时长。
+        // 播放中会把几百年的“播放龄”外推进度；跳过后让调用方尝试下一个会话。
+        if !timeline_is_usable(has_anchor, duration_ms) {
+            *self.cache.lock().unwrap() = None;
+            return None;
+        }
         let (mut media_age, props) = match &cached {
             Some((props, position_ms, cached_duration, age)) => {
                 let track_changed = raw_position_ms.saturating_add(REWIND_TRACK_CHANGE_MS) < *position_ms
@@ -1148,6 +1154,28 @@ impl Smtc {
 }
 
 /// LastUpdatedTime 是 FILETIME 的 100ns 滴答；用系统时间算龄并夹到非负。
+/// 1601 年默认值（UniversalTime = 0）或超过 1 小时的旧锚点不可信，直接按 0 处理，
+/// 避免播放中的幽灵会话把几百年的“播放龄”加到进度上。
+const MAX_PLAUSIBLE_TIMELINE_AGE_MS: u64 = 60 * 60 * 1000;
+
+fn timeline_age_from_ticks(now_ticks: u128, updated_ticks: i64) -> u64 {
+    if updated_ticks <= 0 {
+        return 0;
+    }
+    let age = now_ticks.saturating_sub(updated_ticks as u128) / 10_000;
+    if age > MAX_PLAUSIBLE_TIMELINE_AGE_MS as u128 {
+        0
+    } else {
+        age as u64
+    }
+}
+
+/// 没有时间轴锚点且没有总时长的会话是 InfLink 等插件重建后残留的幽灵会话，
+/// 不能用来显示进度；有其他会话时应当跳过。
+fn timeline_is_usable(has_anchor: bool, duration_ms: Option<u64>) -> bool {
+    has_anchor || duration_ms.is_some()
+}
+
 fn timeline_age_ms(timeline: &windows::Media::Control::GlobalSystemMediaTransportControlsSessionTimelineProperties) -> u64 {
     let now_ticks = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1156,11 +1184,8 @@ fn timeline_age_ms(timeline: &windows::Media::Control::GlobalSystemMediaTranspor
     timeline
         .LastUpdatedTime()
         .ok()
-        .map(|updated| {
-            now_ticks.saturating_sub(updated.UniversalTime.max(0) as u128) / 10_000
-        })
+        .map(|updated| timeline_age_from_ticks(now_ticks, updated.UniversalTime))
         .unwrap_or(0)
-        .min(u64::MAX as u128) as u64
 }
 
 fn playback_status(session: &GlobalSystemMediaTransportControlsSession) -> Option<bool> {
@@ -1170,16 +1195,20 @@ fn playback_status(session: &GlobalSystemMediaTransportControlsSession) -> Optio
     ))
 }
 
-/// 原始进度、时间轴距今的毫秒数与总时长。
+/// 原始进度、时间轴距今的毫秒数、总时长，以及时间轴是否有有效锚点。
 fn read_timeline(
     session: &GlobalSystemMediaTransportControlsSession,
-) -> Option<(u64, u64, Option<u64>)> {
+) -> Option<(u64, u64, Option<u64>, bool)> {
     let timeline_props = session.GetTimelineProperties().ok()?;
     let raw_position_ms = (timeline_props.Position().ok()?.Duration / 10_000).max(0) as u64;
     let age_ms = timeline_age_ms(&timeline_props);
+    let has_anchor = timeline_props
+        .LastUpdatedTime()
+        .ok()
+        .is_some_and(|updated| updated.UniversalTime > 0);
     let end = timeline_props.EndTime().ok()?.Duration;
     let duration_ms = (end > 0).then(|| (end / 10_000).max(0) as u64);
-    Some((raw_position_ms, age_ms, duration_ms))
+    Some((raw_position_ms, age_ms, duration_ms, has_anchor))
 }
 
 async fn read_media_props(session: &GlobalSystemMediaTransportControlsSession) -> Option<MediaProps> {
@@ -1218,6 +1247,24 @@ mod tests {
             thumb: None,
             observed_at,
         }
+    }
+
+    #[test]
+    fn invalid_or_ancient_timeline_ages_are_ignored() {
+        let now = 116_444_736_000_000_000u128 + 10_000_000_000_000;
+        assert_eq!(timeline_age_from_ticks(now, 0), 0);
+        assert_eq!(timeline_age_from_ticks(now, -1), 0);
+        let one_second_ago = (now - 10_000_000) as i64;
+        assert_eq!(timeline_age_from_ticks(now, one_second_ago), 1_000);
+        let too_old = (now - (MAX_PLAUSIBLE_TIMELINE_AGE_MS as u128 + 1) * 10_000) as i64;
+        assert_eq!(timeline_age_from_ticks(now, too_old), 0);
+    }
+
+    #[test]
+    fn ghost_sessions_without_anchor_or_duration_are_rejected() {
+        assert!(!timeline_is_usable(false, None));
+        assert!(timeline_is_usable(true, None));
+        assert!(timeline_is_usable(false, Some(200_000)));
     }
 
     #[test]
