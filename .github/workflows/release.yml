@@ -105,7 +105,7 @@ jobs:
 
               if ($notesBody) {
                 $today = (Get-Date).ToString("yyyy-MM-dd")
-                $emptyTemplate = "## [Unreleased]`n`n### 新增`n`n### 修复`n`n### 优化`n`n## [$tag] - $today`n`n$notesBody"
+                $emptyTemplate = "## [Unreleased]`n`n### 新增`n`n### 修复`n`n### 优化`n`n## [$tag] - $today`n`n$notesBody`n"
                 $newChangelog = [regex]::Replace($changelog, $pattern, $emptyTemplate, 1)
                 [System.IO.File]::WriteAllText((Resolve-Path "CHANGELOG.md"), $newChangelog, [System.Text.UTF8Encoding]::new($false))
               }
