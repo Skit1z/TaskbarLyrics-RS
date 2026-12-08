@@ -15,7 +15,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState, SliderValue};
 use gpui_kit::StatefulInteractiveElement;
 use gpui_kit::base::{Disableable, ElementExt};
-use gpui_kit::component::{button::{Button, ButtonVariants}, TitleBar, WindowExt};
+use gpui_kit::component::{button::{Button, ButtonVariants}, Icon, IconName, Sizable, TitleBar, WindowExt};
 use crate::config::{SpectrumParam, TrackOffsetSort};
 use crate::motion::{ease_out_cubic, Easing, Motion};
 use crate::playback_state::{OVERLAY_WIDTH, SCALE_PERCENT};
@@ -1196,27 +1196,29 @@ impl Render for SettingsWindow {
             .child(control(
                 "settings-win-min",
                 WindowControlArea::Min,
-                gpui::div().w(px(10.0)).h(px(1.0)).bg(icon_color).into_any_element(),
+                Icon::new(IconName::WindowMinimize)
+                    .with_size(px(11.0))
+                    .text_color(icon_color)
+                    .into_any_element(),
             ))
             .child(control(
                 "settings-win-max",
                 WindowControlArea::Max,
-                gpui::div()
-                    .w(px(9.0))
-                    .h(px(9.0))
-                    .border_1()
-                    .border_color(icon_color)
-                    .rounded(px(1.0))
-                    .into_any_element(),
+                Icon::new(if window.is_maximized() {
+                    IconName::WindowRestore
+                } else {
+                    IconName::WindowMaximize
+                })
+                .with_size(px(11.0))
+                .text_color(icon_color)
+                .into_any_element(),
             ))
             .child(control(
                 "settings-win-close",
                 WindowControlArea::Close,
-                gpui::div()
-                    .text_size(px(12.0))
-                    .line_height(px(12.0))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child("✕")
+                Icon::new(IconName::WindowClose)
+                    .with_size(px(11.0))
+                    .text_color(icon_color)
                     .into_any_element(),
             ));
 
