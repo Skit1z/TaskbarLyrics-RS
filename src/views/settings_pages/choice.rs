@@ -1,15 +1,15 @@
 use std::{rc::Rc, time::Instant};
 
 use gpui_kit::base::{
-    DeferredPopover, ElementExt, GlobalState, Placement, Positioner, Select,
+    DeferredPopover, GlobalState, Placement, Positioner, Select,
     actions::{Confirm, SelectDown, SelectUp},
 };
-use gpui_kit::component::{ActiveTheme, IconName, IconNamed};
+use gpui_kit::component::ActiveTheme;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, App, Bounds, Context, FocusHandle, InteractiveElement, IntoElement, ParentElement,
-    Pixels, Radians, Role, SharedString, StatefulInteractiveElement, Styled, Transformation,
-    Window, deferred, div, px, svg,
+    AnyElement, App, Bounds, Context, FocusHandle, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, Pixels, Radians, Role, SharedString, StatefulInteractiveElement, Styled,
+    Transformation, Window, canvas, deferred, div, px, svg,
 };
 
 use crate::motion::{Easing, Motion};
@@ -144,32 +144,26 @@ pub(super) fn choice<T: PartialEq + Clone + 'static>(
             div()
                 .id("trigger")
                 .h(px(32.0))
-                .px_2()
+                .pl(px(11.0))
+                .pr(px(10.0))
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap_2()
+                .gap(px(10.0))
                 .border_1()
-                .rounded(theme.radius)
+                .rounded(px(7.0))
                 .bg(theme.secondary)
+                .when(open, |trigger| trigger.bg(theme.secondary_hover))
+                .hover(move |trigger| trigger.bg(theme.secondary_hover))
                 .text_color(theme.foreground)
+                .text_size(px(12.0))
+                .font_family(crate::fonts::FAMILY)
+                .font_weight(FontWeight::MEDIUM)
+                .cursor_pointer()
                 .border_color(if open || trigger_focus.is_focused(window) {
                     theme.ring
                 } else {
-                    theme.input
-                })
-                .on_prepaint({
-                    let state = state.clone();
-                    move |bounds, _, cx| {
-                        state.update(cx, |state, cx| {
-                            if state.bounds != bounds {
-                                state.bounds = bounds;
-                                if state.is_open() {
-                                    cx.notify();
-                                }
-                            }
-                        })
-                    }
+                    theme.border
                 })
                 .on_click({
                     let list_focus = list_focus.clone();
@@ -190,13 +184,36 @@ pub(super) fn choice<T: PartialEq + Clone + 'static>(
                 .child(div().min_w_0().truncate().child(value))
                 .child(
                     svg()
-                        .path(IconName::ChevronDown.path())
-                        .size(px(14.0))
+                        .path("chevron-down.svg")
+                        .size(px(12.0))
                         .flex_none()
                         .text_color(theme.muted_foreground)
                         .with_transformation(Transformation::rotate(Radians(
                             std::f32::consts::PI * rotation,
                         ))),
+                )
+                .child(
+                    // 绝对定位的测量探针填满触发器的 padding box；dilate(1)
+                    // 把 1px 边框也算进去，浮层才能与触发器等宽。
+                    {
+                        let probe_state = state.clone();
+                        canvas(
+                            move |bounds, _, cx| {
+                                probe_state.update(cx, |state, cx| {
+                                    let bounds = bounds.dilate(px(1.0));
+                                    if state.bounds != bounds {
+                                        state.bounds = bounds;
+                                        if state.is_open() {
+                                            cx.notify();
+                                        }
+                                    }
+                                })
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0()
+                    },
                 ),
         );
 
@@ -206,13 +223,16 @@ pub(super) fn choice<T: PartialEq + Clone + 'static>(
             .relative()
             .top(px(-3.0 * (1.0 - opacity)))
             .opacity(opacity)
-            .w(bounds.size.width)
-            .p_1()
-            .rounded(theme.radius)
+            .min_w(bounds.size.width)
+            .max_w(px(360.0))
+            .p(px(4.0))
+            .rounded(px(8.0))
             .border_1()
-            .border_color(theme.border)
+            .border_color(theme.input)
             .bg(theme.popover)
             .text_color(theme.popover_foreground)
+            .text_size(px(12.0))
+            .font_family(crate::fonts::FAMILY)
             .shadow_md();
         if open {
             let count = options.len();
@@ -258,22 +278,33 @@ pub(super) fn choice<T: PartialEq + Clone + 'static>(
         }
         for (index, (title, _)) in options.iter().enumerate() {
             let row = div()
+                .relative()
                 .flex()
                 .items_center()
-                .gap_2()
-                .h(px(30.0))
-                .px_2()
-                .rounded(theme.radius)
+                .h(px(32.0))
+                .px(px(12.0))
+                .rounded(px(5.0))
+                .whitespace_nowrap()
                 .when(active == index, |row| {
                     row.bg(theme.accent).text_color(theme.accent_foreground)
                 })
-                .child(
-                    div()
-                        .w(px(14.0))
-                        .flex_none()
-                        .child(if selected == Some(index) { "✓" } else { "" }),
-                )
-                .child(div().min_w_0().truncate().child(title.clone()));
+                .when(selected == Some(index), |row| {
+                    row.child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top(px(8.0))
+                            .w(px(3.0))
+                            .h(px(16.0))
+                            .rounded(px(2.0))
+                            .bg(if active == index {
+                                theme.accent_foreground
+                            } else {
+                                theme.foreground
+                            }),
+                    )
+                })
+                .child(div().whitespace_nowrap().child(title.clone()));
             list = if open {
                 list.child(
                     row.id(index)
@@ -281,7 +312,7 @@ pub(super) fn choice<T: PartialEq + Clone + 'static>(
                         .aria_label(title.clone())
                         .aria_selected(selected == Some(index))
                         .when(active == index, |row| row.aria_active_descendant())
-                        .hover(|row| row.bg(theme.accent))
+                        .hover(|row| row.bg(theme.accent).text_color(theme.accent_foreground))
                         .on_click({
                             let choose = choose.clone();
                             move |_, window, cx| choose(index, window, cx)

@@ -109,11 +109,6 @@ pub fn ignore_version(version: &str) {
     UPDATE_UI_VERSION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
-pub fn clear_ignored_version() {
-    crate::config::with(false, |c| c.ignored_update_version.clear());
-    UPDATE_UI_VERSION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-}
-
 pub fn pending_update_banner() -> Option<UpdateInfo> {
     match latest_ui_state() {
         UpdateUiState::Available(info) if !is_version_ignored(&info.version) => Some(info),
@@ -372,7 +367,17 @@ pub fn start_auto_check_scheduler(initial_delay_secs: u64, interval_secs: u64) {
                         crate::log_warn!("auto update check failed: {err}");
                     }
                 }
-                std::thread::sleep(Duration::from_secs(interval_secs.max(3600)));
+                // 已经发现一个待更新版本时更频繁地复查，避免第二个版本发布后
+                // 要等满 12 小时才被探测到。
+                let next_delay = if matches!(
+                    latest_ui_state(),
+                    UpdateUiState::Available(_)
+                ) {
+                    Duration::from_secs(interval_secs.min(15 * 60).max(60))
+                } else {
+                    Duration::from_secs(interval_secs.max(3600))
+                };
+                std::thread::sleep(next_delay);
             }
         })
         .ok();

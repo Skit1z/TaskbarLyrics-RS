@@ -11,6 +11,7 @@ const PLAY: &str = r##"<svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 
 const PAUSE: &str = r##"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M8 5.5v13m8-13v13"/></svg>"##;
 const NOTE: &str = r##"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l11-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="17" cy="16" r="3"/></svg>"##;
 const COVER_PANEL: &str = r##"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M7 9h10M7 15h4"/><circle cx="16" cy="15" r="1.4"/></svg>"##;
+const CHEVRON_DOWN: &str = r##"<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 6 8 10.5 12.5 6"/></svg>"##;
 
 /// 播放器图标（取自原版 TaskbarLyrics 的 PlayerIcons 资源，随程序一起嵌入）。
 const PLAYER_NETEASE: &[u8] = include_bytes!("../assets/player-icons/netease.png");
@@ -38,6 +39,7 @@ impl PanelAssets {
         map.insert("pause.svg", PAUSE);
         map.insert("note.svg", NOTE);
         map.insert("cover-panel.svg", COVER_PANEL);
+        map.insert("chevron-down.svg", CHEVRON_DOWN);
         let mut binary = HashMap::new();
         binary.insert("player-netease.png", PLAYER_NETEASE);
         binary.insert("player-qq.png", PLAYER_QQ);

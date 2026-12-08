@@ -65,6 +65,24 @@ fn primary_button(
         .on_click(cx.listener(move |state, _, _, cx| action(state, cx))).into_any_element()
 }
 
+/// 始终保留的「检查更新」按钮：有下载操作时用描边样式，单独出现时用主按钮样式。
+fn check_update_button(
+    primary: bool,
+    enabled: bool,
+    cx: &mut Context<SettingsWindow>,
+) -> gpui::AnyElement {
+    let button = Button::new("about-check-update")
+        .label(crate::i18n::text("检查更新"))
+        .disabled(!enabled);
+    let button = if primary { button.primary() } else { button.outline() };
+    button
+        .on_click(cx.listener(|_, _, _, cx| {
+            crate::updater::trigger_check_async();
+            cx.notify();
+        }))
+        .into_any_element()
+}
+
 /// 圆形播放器图标：内嵌原版 PlayerIcons 资源，而不是文字首字母。
 fn player_icon(key: &str, size: f32) -> gpui::AnyElement {
     gpui::img(crate::icons::player_icon_asset(key))
@@ -588,6 +606,23 @@ pub(crate) fn about_page(narrow: bool, window: &mut gpui::Window, cx: &mut Conte
             ),
         };
     let release_url_for_log = release_url.clone();
+    let ignored = matches!(
+        &update_state,
+        crate::updater::UpdateUiState::Available(info)
+            if crate::updater::is_version_ignored(&info.version)
+    );
+    let status_dot = if ignored { c.text_sub } else { status_dot };
+    let status_text = if ignored {
+        match &update_state {
+            crate::updater::UpdateUiState::Available(info) => format!(
+                "{} 的版本提醒已关闭（当前 v{}），仍可检查后续版本",
+                info.tag, info.current_version
+            ),
+            _ => status_text,
+        }
+    } else {
+        status_text
+    };
     let mut update_row = gpui::div()
         .flex()
         .flex_row()
@@ -615,35 +650,29 @@ pub(crate) fn about_page(narrow: bool, window: &mut gpui::Window, cx: &mut Conte
         .child(ghost_button("查看更新日志", cx, move |_, cx| {
             cx.open_url(&release_url_for_log);
         }));
-    if can_install {
-        let ready = matches!(update_state, crate::updater::UpdateUiState::Ready { .. });
-        let available_ver = match &update_state {
-            crate::updater::UpdateUiState::Available(info) => Some(info.version.clone()),
-            _ => None,
-        };
-        update_row = update_row.child(primary_button(
-            if ready { "重启并更新" } else if is_retry { "重试下载" } else { "下载更新" },
-            cx,
-            |_, cx| {
-                crate::updater::trigger_update_async();
-                cx.notify();
-            },
-        ));
-        if let Some(ver) = available_ver {
-            let ignored = crate::updater::is_version_ignored(&ver);
+    let ready = matches!(update_state, crate::updater::UpdateUiState::Ready { .. });
+    let checking = matches!(update_state, crate::updater::UpdateUiState::Checking);
+    let download_label = if ready { "重启并更新" } else if is_retry { "重试下载" } else { "下载更新" };
+
+    if can_install && !ignored {
+        // 只在未关闭提醒时提供「关闭此版本提醒」；关闭后不再出现恢复按钮。
+        if let crate::updater::UpdateUiState::Available(info) = &update_state {
+            let ver = info.version.clone();
             update_row = update_row.child(ghost_button(
-                if ignored { "恢复此版本提醒" } else { "忽略此版本" },
+                "关闭此版本提醒",
                 cx,
                 move |_, cx| {
-                    if ignored {
-                        crate::updater::clear_ignored_version();
-                    } else {
-                        crate::updater::ignore_version(&ver);
-                    }
+                    crate::updater::ignore_version(&ver);
                     cx.notify();
                 },
             ));
         }
+        update_row = update_row.child(primary_button(download_label, cx, |_, cx| {
+            crate::updater::trigger_update_async();
+            cx.notify();
+        }));
+        // 下载按钮从「检查更新」左侧引出，检查按钮始终保留在最右侧。
+        update_row = update_row.child(check_update_button(false, !ready, cx));
     } else if is_busy {
         let busy_label = match &update_state {
             crate::updater::UpdateUiState::Checking => "检查中…",
@@ -653,11 +682,12 @@ pub(crate) fn about_page(narrow: bool, window: &mut gpui::Window, cx: &mut Conte
             _ => "处理中…",
         };
         update_row = update_row.child(primary_button(busy_label, cx, |_, _| {}));
+        if !checking {
+            update_row = update_row.child(check_update_button(false, false, cx));
+        }
     } else {
-        update_row = update_row.child(primary_button("检查更新", cx, |_, cx| {
-            crate::updater::trigger_check_async();
-            cx.notify();
-        }));
+        // 没有可下载版本时，检查按钮保持主按钮样式；已关闭提醒的版本也走这里。
+        update_row = update_row.child(check_update_button(true, true, cx));
     }
 
     let mut update_section = gpui::div()
