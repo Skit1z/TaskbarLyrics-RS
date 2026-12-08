@@ -1036,11 +1036,17 @@ impl Render for SettingsWindow {
         );
 
         sidebar = sidebar.child(Button::new("sidebar-collapse")
-            .ghost()
+            .outline()
             .label(if compact { "›" } else { "‹" })
             .w(px(32.0))
             .h(px(32.0))
             .rounded(px(7.0))
+            .bg(rgba(colors().sidebar_item_hover))
+            .border_1()
+            .border_color(rgba(colors().card_border << 8 | 0xFF))
+            .text_color(rgb(colors().text_main))
+            .tooltip(crate::i18n::text(if compact { "展开侧栏" } else { "收起侧栏" }))
+            .accessibility_label(crate::i18n::text(if compact { "展开侧栏" } else { "收起侧栏" }))
             .disabled(auto_compact)
             .on_click(cx.listener(|this, _, _, cx| {
                 this.sidebar_collapsed = !this.sidebar_collapsed;

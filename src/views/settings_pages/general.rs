@@ -748,7 +748,7 @@ pub(crate) fn offset_page(
             actions = actions.child(button(
                 "−",
                 SharedString::new(format!("entry-minus-{key}")),
-                ButtonStyle::Ghost,
+                ButtonStyle::Secondary,
                 cx,
                 {
                     let (t, a, s, l) = (
@@ -773,7 +773,7 @@ pub(crate) fn offset_page(
             actions = actions.child(button(
                 "+",
                 SharedString::new(format!("entry-plus-{key}")),
-                ButtonStyle::Ghost,
+                ButtonStyle::Secondary,
                 cx,
                 {
                     let (t, a, s, l) = (
@@ -890,7 +890,7 @@ pub(crate) fn offset_page(
                     .child(button(
                         "上一页",
                         "offset-prev-page",
-                        ButtonStyle::Ghost,
+                        ButtonStyle::Secondary,
                         cx,
                         |this, _, _, cx| {
                             this.previous_offset_page();
@@ -906,7 +906,7 @@ pub(crate) fn offset_page(
                     .child(button(
                         "下一页",
                         "offset-next-page",
-                        ButtonStyle::Ghost,
+                        ButtonStyle::Secondary,
                         cx,
                         move |this, _, _, cx| {
                             this.next_offset_page(page_count);

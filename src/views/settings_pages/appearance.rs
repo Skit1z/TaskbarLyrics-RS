@@ -3,7 +3,7 @@
 //! 外观选项写回持久配置并推进 revision；仅折叠、下拉与演示状态保留在会话内。
 
 use gpui_kit::StatefulInteractiveElement;
-use gpui_kit::component::{button::{Button, ButtonVariants}, switch::Switch};
+use gpui_kit::component::{button::{Button, ButtonVariants}, switch::Switch, Sizable};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui_kit::AppContext;
@@ -143,11 +143,70 @@ fn build_appearance_controls(cx: &mut Context<SettingsWindow>) -> settings::Page
 
 use super::{card_base, section_head, setting_row};
 
+/// 双栏布局下左侧设置列的固定宽度；窗口宽度变化只作用于右侧演示卡片。
+const DISPLAY_SETTINGS_WIDTH: f32 = 520.0;
+
 #[track_caller]
 fn ghost_button(label: &'static str, cx: &mut Context<SettingsWindow>, on_click: Arc<dyn Fn() + Send + Sync>) -> gpui_kit::AnyElement {
     let location = std::panic::Location::caller();
     Button::new(gpui_kit::SharedString::new(format!("appearance-{}-{label}", location.line()))).label(crate::i18n::text(label)).ghost()
         .on_click(cx.listener(move |_, _, _, cx| {on_click(); cx.notify();})).into_any_element()
+}
+
+/// 单字符按钮：固定方形、描边和底色，避免看起来像普通文字。
+#[track_caller]
+fn icon_button(
+    label: &'static str,
+    tooltip: &'static str,
+    cx: &mut Context<SettingsWindow>,
+    on_click: Arc<dyn Fn() + Send + Sync>,
+) -> gpui_kit::AnyElement {
+    let c = settings::colors();
+    let location = std::panic::Location::caller();
+    Button::new(gpui_kit::SharedString::new(format!(
+        "appearance-icon-{}-{label}",
+        location.line()
+    )))
+    .label(crate::i18n::text(label))
+    .accessibility_label(crate::i18n::text(tooltip))
+    .w(px(28.0))
+    .h(px(28.0))
+    .rounded(px(6.0))
+    .bg(rgba(c.sidebar_item_hover))
+    .border_1()
+    .border_color(rgba(c.card_border << 8 | 0xFF))
+    .text_color(rgb(c.text_main))
+    .tooltip(crate::i18n::text(tooltip))
+    .on_click(cx.listener(move |_, _, _, cx| {
+        on_click();
+        cx.notify();
+    }))
+    .into_any_element()
+}
+
+/// 尺寸读数的一小段：标签 + 高亮数值，换行时作为整体移动。
+fn metric(label: &'static str, value: String) -> gpui_kit::AnyElement {
+    let c = settings::colors();
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .whitespace_nowrap()
+        .child(
+            div()
+                .text_size(px(10.5))
+                .text_color(rgb(c.text_sub))
+                .child(crate::i18n::text(label)),
+        )
+        .child(
+            div()
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(c.text_main))
+                .child(value),
+        )
+        .into_any_element()
 }
 
 fn switch_row(label: &'static str, desc: &'static str, on: bool, cx: &mut Context<SettingsWindow>, on_toggle: Arc<dyn Fn() + Send + Sync>) -> gpui_kit::AnyElement {
@@ -525,8 +584,11 @@ pub(crate) fn appearance_page(
             )
     };
 
+    // 左侧设置列固定宽度：窗口横向缩放时只让右侧「模式演示」吸收宽度变化，
+    // 避免滑杆行、说明文字在缩放过程中换行。
     let mut left_col = div().flex().flex_col().gap_3().min_w_0()
-        .when(display_narrow, |d| d.w_full()).when(!display_narrow, |d| d.flex_1());
+        .when(display_narrow, |d| d.w_full())
+        .when(!display_narrow, |d| d.w(px(DISPLAY_SETTINGS_WIDTH)).flex_none());
 
     col = col.child(
         card_base().flex().flex_col().gap_3().child(
@@ -633,7 +695,7 @@ pub(crate) fn appearance_page(
                 .child(
                     div()
                         .flex_none()
-                        .w(px(110.0))
+                        .w(px(150.0))
                         .flex()
                         .flex_col()
                         .gap_0p5()
@@ -678,12 +740,12 @@ pub(crate) fn appearance_page(
         div()
             .flex()
             .flex_row()
-            .items_center()
+            .items_start()
             .gap_3()
             .child(
                 div()
                     .flex_none()
-                    .w(px(110.0))
+                    .w(px(150.0))
                     .flex()
                     .flex_col()
                     .gap_0p5()
@@ -692,40 +754,77 @@ pub(crate) fn appearance_page(
                         div()
                             .text_size(px(10.5))
                             .text_color(rgb(c.text_sub))
-                            .child(crate::i18n::text(format!(
-                                "字号 {:.0} · 封面 {:.0} · 间距 {:.0}",
-                                cfg.font_size * scale_f,
-                                cfg.cover_size * scale_f,
-                                cfg.cover_gap * scale_f
-                            ))),
+                            .child(crate::i18n::text("字号、封面与间距同步缩放")),
                     ),
             )
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
                     .child(
-                        this.overlay_scale_control()
-                            .bg(rgb(0x52525B))
-                            .text_color(rgb(0xFFFFFF)),
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        this.overlay_scale_control()
+                                            .bg(rgb(0x52525B))
+                                            .text_color(rgb(0xFFFFFF)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .w(px(58.0))
+                                    .text_align(TextAlign::Right)
+                                    .text_size(px(12.0))
+                                    .child(format!("{layout_scale}%")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(metric("字号", format!("{:.0} px", cfg.font_size * scale_f)))
+                                    .child(metric("封面", format!("{:.0} px", cfg.cover_size * scale_f)))
+                                    .child(metric("间距", format!("{:.0} px", cfg.cover_gap * scale_f))),
+                            )
+                            .child(
+                                Button::new("appearance-reset-layout-scale")
+                                    .label(crate::i18n::text("重置100"))
+                                    .small()
+                                    .rounded(px(6.0))
+                                    .bg(rgba(c.sidebar_item_hover))
+                                    .border_1()
+                                    .border_color(rgba(c.card_border << 8 | 0xFF))
+                                    .text_color(rgb(c.text_main))
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        crate::playback_state::SCALE_PERCENT.store(100, std::sync::atomic::Ordering::SeqCst);
+                                        crate::config::with(true, |cfg| cfg.set_layout_scale_percent(100));
+                                        cx.notify();
+                                    })),
+                            ),
                     ),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(58.0))
-                    .text_align(TextAlign::Right)
-                    .text_size(px(12.0))
-                    .child(format!("{layout_scale}%")),
-            )
-            .child(ghost_button(
-                "重置100",
-                cx,
-                Arc::new(|| {
-                    crate::playback_state::SCALE_PERCENT.store(100, std::sync::atomic::Ordering::SeqCst);
-                    crate::config::with(true, |cfg| cfg.set_layout_scale_percent(100));
-                }),
-            )),
+            ),
     );
     size_card = size_card.child(
         div()
@@ -802,8 +901,9 @@ pub(crate) fn appearance_page(
                             .flex_row()
                             .items_center()
                             .gap_2()
-                            .child(ghost_button(
+                            .child(icon_button(
                                 "−",
+                                "减小封面圆角",
                                 cx,
                                 Arc::new(|| {
                                     crate::config::with(false, |cfg| {
@@ -817,8 +917,9 @@ pub(crate) fn appearance_page(
                                     .text_align(TextAlign::Center)
                                     .child(format!("{:.0} px", cfg.cover_radius)),
                             )
-                            .child(ghost_button(
+                            .child(icon_button(
                                 "+",
+                                "增大封面圆角",
                                 cx,
                                 Arc::new(|| {
                                     crate::config::with(false, |cfg| {
@@ -1048,9 +1149,7 @@ pub(crate) fn appearance_page(
     // 原版 .display-preview-stage 固定 8:5，视频以 contain 方式内嵌。
     let aspect = 8.0 / 5.0;
     let preview = card_base().flex().flex_col().gap_3()
-        .when(!display_narrow, |d| d.w(px(330.0)))
-        .when(display_narrow, |d| d.w_full())
-        .flex_none()
+        .w_full()
         .child(div().text_size(px(13.0)).child(crate::i18n::text("模式演示")))
         .child(div().w_full().aspect_ratio(aspect).rounded(px(7.0)).overflow_hidden()
             .bg(rgb(0x101013)).child(demo))
@@ -1064,7 +1163,11 @@ pub(crate) fn appearance_page(
     let section = std::rc::Rc::new(std::cell::Cell::new(None));
     let measure = section.clone();
     let preview = if display_narrow { preview.into_any_element() } else {
-        crate::sticky::Sticky { child: preview.into_any_element(), scroll: this.scroll().clone(), section }.into_any_element()
+        // 右侧演示卡片吸收窗口宽度变化，左侧设置列保持固定宽度。
+        div().flex_1().min_w_0().child(
+            crate::sticky::Sticky { child: preview.into_any_element(), scroll: this.scroll().clone(), section }
+                .into_any_element(),
+        ).into_any_element()
     };
     let mut layout_row = div().relative().flex()
         .when(display_narrow, |d| d.flex_col()).when(!display_narrow, |d| d.flex_row())
