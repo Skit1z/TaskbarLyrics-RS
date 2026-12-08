@@ -208,6 +208,9 @@ pub struct Config {
     pub ui_language: String,
     #[serde(default)]
     pub ignored_update_version: String,
+    /// 打开应用时自动检查更新（可在「常规 → 启动与后台」关闭）。
+    #[serde(default = "default_true")]
+    pub check_updates_on_start: bool,
     #[serde(default = "default_true")]
     pub enable_local_lyrics: bool,
     #[serde(default)]
@@ -568,6 +571,7 @@ impl Default for Config {
         Self {
             ui_language: String::new(),
             ignored_update_version: String::new(),
+            check_updates_on_start: true,
             enable_local_lyrics: true,
             player_settings: BTreeMap::new(),
             player_icons: BTreeMap::new(),

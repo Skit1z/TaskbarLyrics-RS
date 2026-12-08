@@ -107,6 +107,20 @@ pub(crate) fn general_page(window: &mut gpui_kit::Window, cx: &mut Context<Setti
             cx.notify();
         }),
     ));
+    let check_updates = crate::config::peek(|c| c.check_updates_on_start);
+    startup_card = startup_card.child(row(
+        "启动时检查更新",
+        "打开应用时自动检查 GitHub 上的新版本，发现后提示更新。",
+        toggle(check_updates, "general-check-updates", cx, |_, checked, _, cx| {
+            let enabled = *checked;
+            crate::config::with(false, |c| c.check_updates_on_start = enabled);
+            if enabled {
+                // 重新打开时立即检查一次，不必等下一个周期。
+                crate::updater::trigger_check_async();
+            }
+            cx.notify();
+        }),
+    ));
     col = col.child(startup_card);
 
     // 应用界面

@@ -200,8 +200,11 @@ fn main() {
         settings::sync_component_theme(cx);
         // 频谱采集线程（渲染按 SPECTRUM_MODE 门控；空条值自然隐藏）
         spectrum::start();
-        // 后台定时自动检查更新（启动 30 秒后首次检查，之后每 12 小时检查一次）
-        updater::start_auto_check_scheduler(30, 12 * 3600);
+        // 打开应用时检查更新：启动 2 秒后首次检查（等窗口就绪），之后每 12 小时复查。
+        // 「常规 → 启动与后台」可关闭启动检查；手动「检查更新」不受影响。
+        if config::peek(|c| c.check_updates_on_start) {
+            updater::start_auto_check_scheduler(2, 12 * 3600);
+        }
         if std::env::args().any(|arg| arg == "--preview-tray-menu") {
             use windows::Win32::Foundation::POINT;
             use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;

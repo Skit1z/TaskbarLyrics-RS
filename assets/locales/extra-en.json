@@ -299,5 +299,7 @@
   "最新": "Latest",
   "按版本查看最近的变化。": "Recent changes, newest first.",
   "在 GitHub 查看完整记录 ↗": "View the full history on GitHub ↗",
-  "{count} 项": "{count} items"
+  "{count} 项": "{count} items",
+  "启动时检查更新": "Check for updates on startup",
+  "打开应用时自动检查 GitHub 上的新版本，发现后提示更新。": "Automatically check GitHub for a new version when the app opens and notify you when one is found."
 }

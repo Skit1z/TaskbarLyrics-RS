@@ -343,6 +343,11 @@ pub fn start_auto_check_scheduler(initial_delay_secs: u64, interval_secs: u64) {
             let mut last_notified_tag = String::new();
             std::thread::sleep(Duration::from_secs(initial_delay_secs));
             loop {
+                // 用户关闭「启动时检查更新」后，自动检查随即停止；手动检查不受影响。
+                if !crate::config::peek(|c| c.check_updates_on_start) {
+                    std::thread::sleep(Duration::from_secs(interval_secs.clamp(60, 600)));
+                    continue;
+                }
                 let expected_version = ui_state_version();
                 match check_latest() {
                     Ok(Some(info)) if info.has_update => {
