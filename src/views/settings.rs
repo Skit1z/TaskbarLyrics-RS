@@ -753,6 +753,9 @@ const NAV_ICONS: [&str; 11] = [
     r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg>"##,
 ];
 
+/// 侧栏底部「恢复默认」的 Lucide 风格重置图标（收窄/展开共用，避免文本字符大小不一）。
+const RESET_ICON: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>"##;
+
 fn nav_icon(index: usize, color: u32) -> gpui::AnyElement {
     let icon_idx = if index == 15 { 10 } else { index };
     gpui::svg()
@@ -893,7 +896,9 @@ impl Render for SettingsWindow {
             .border_color(rgba(colors().card_border << 8 | 0xFF))
             .pt(px(12.0))
             .px(px(12.0))
-            .pb(px(12.0));
+            .pb(px(12.0))
+            // 收窄时图标按钮改成固定方块，统一水平居中；展开时保持整行铺满。
+            .when(compact, |this| this.items_center());
 
         // 原版品牌区：42px 高，30×30 中性色 TL 标记 + 13px 粗体名称 + 11px 副标题。
         sidebar = sidebar.child(
@@ -906,6 +911,7 @@ impl Render for SettingsWindow {
                 .px(px(8.0))
                 .h(px(42.0))
                 .mb(px(18.0))
+                .when(compact, |this| this.w_full().justify_center().px(px(0.0)))
                 .child(
                     gpui::div()
                         .flex_none()
@@ -953,15 +959,13 @@ impl Render for SettingsWindow {
                 Button::new(SharedString::new(format!("nav-{i}")))
                     .accessibility_label(crate::i18n::text(label))
                     .ghost()
-                    .w_full()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .justify_start()
                     .gap(px(10.0))
-                    .h(px(40.0))
-                    .px(px(11.0))
                     .mb(px(3.0))
+                    .when(compact, |this| this.w(px(36.0)).h(px(36.0)).px(px(0.0)).justify_center())
+                    .when(!compact, |this| this.w_full().h(px(40.0)).px(px(11.0)).justify_start())
                     .rounded(px(8.0))
                     .border_1()
                     .border_color(rgba(0x00000000))
@@ -972,7 +976,8 @@ impl Render for SettingsWindow {
                     })
                     .on_click(cx.listener(move |this, _, window, cx| this.navigate(i, window, cx)))
                     .child(gpui::div().flex().flex_row().items_center().w_full().gap(px(10.0))
-                        .pl(px(4.0 * compact_progress))
+                        .when(!compact, |this| this.pl(px(4.0 * compact_progress)))
+                        .when(compact, |this| this.justify_center())
                         .whitespace_nowrap()
                         .child(nav_icon(i, if active {
                         colors().text_main
@@ -997,7 +1002,6 @@ impl Render for SettingsWindow {
         sidebar = sidebar.child(
             gpui::div()
                 .mb_2()
-                .h(px(34.0))
                 .rounded(px(7.0))
                 .border_1()
                 .border_color(rgba(colors().card_border << 8 | 0xFF))
@@ -1005,7 +1009,8 @@ impl Render for SettingsWindow {
                 .flex()
                 .items_center()
                 .gap(px(7.0))
-                .pl(px(11.0 + 2.0 * compact_progress))
+                .when(compact, |this| this.w(px(36.0)).h(px(36.0)).justify_center().pl(px(0.0)))
+                .when(!compact, |this| this.h(px(34.0)).pl(px(11.0 + 2.0 * compact_progress)))
                 .whitespace_nowrap()
                 .overflow_hidden()
                 .text_size(px(12.0))
@@ -1021,7 +1026,14 @@ impl Render for SettingsWindow {
                         .button_props(gpui::component::dialog::DialogButtonProps::default().ok_text(crate::i18n::text("恢复默认")).cancel_text(crate::i18n::text("取消")))
                         .on_ok({let weak = weak.clone(); move |_, window, cx| {let _ = weak.update(cx, |state, cx| state.restore_defaults(window, cx)); true}}));
                 }))
-                .child("⟳")
+                .child(
+                    gpui::svg()
+                        .data(RESET_ICON.as_bytes())
+                        .w(px(16.0))
+                        .h(px(16.0))
+                        .flex_none()
+                        .text_color(rgb(colors().text_main)),
+                )
                 .when(show_labels, |row| row.child(
                     gpui::div().opacity(label_opacity).child(crate::i18n::text("恢复默认"))
                 )),
@@ -1030,8 +1042,8 @@ impl Render for SettingsWindow {
         sidebar = sidebar.child(Button::new("sidebar-collapse")
             .outline()
             .label(if compact { "›" } else { "‹" })
-            .w(px(32.0))
-            .h(px(32.0))
+            .when(compact, |this| this.w(px(36.0)).h(px(36.0)))
+            .when(!compact, |this| this.w(px(32.0)).h(px(32.0)))
             .rounded(px(7.0))
             .bg(rgba(colors().sidebar_item_hover))
             .border_1()
