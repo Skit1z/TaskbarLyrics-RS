@@ -15,7 +15,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState, SliderValue};
 use gpui_kit::StatefulInteractiveElement;
 use gpui_kit::base::{Disableable, ElementExt};
-use gpui_kit::component::{button::{Button, ButtonVariants}, WindowExt};
+use gpui_kit::component::{button::{Button, ButtonVariants}, TitleBar, WindowExt};
 use crate::config::{SpectrumParam, TrackOffsetSort};
 use crate::motion::{ease_out_cubic, Easing, Motion};
 use crate::playback_state::{OVERLAY_WIDTH, SCALE_PERCENT};
@@ -300,23 +300,20 @@ pub fn open_window_at(cx: &mut gpui::App, render_page: PageRenderer, page: usize
     if let Some(handle) = SETTINGS_HANDLE.with(|cell| cell.borrow_mut().take()) {
         if handle.update(cx, |_, window, _| window.remove_window()).is_ok() { return; }
     }
+    // 与原版一致的顶栏：无系统标题条，由 TitleBar 自己负责拖拽 / 双击最大化，
+    // Windows 的 ─ □ ✕ 按钮走系统 caption 命中测试（含 Win11 贴靠布局）。
     let opts = gpui::WindowOptions {
         window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds::centered(
             None,
             size(px(std::env::var("TL_PREVIEW_SETTINGS_WIDTH").ok().and_then(|v| v.parse().ok()).unwrap_or(1180.0)), px(760.0)),
             cx,
         ))),
-        titlebar: Some(gpui::TitlebarOptions {
-            title: Some("TaskbarLyrics 设置".into()),
-            ..Default::default()
-        }),
         kind: gpui::WindowKind::Normal,
         is_resizable: true,
         window_min_size: Some(size(px(600.0), px(480.0))),
-        ..Default::default()
+        ..TitleBar::window_options()
     };
     sync_component_theme(cx);
-    eprintln!("[settings] opts.show={:?} focus={:?} kind={:?}", opts.show, opts.focus, opts.kind);
     let opened = gpui_kit::open_window(opts, cx, |window, cx| {
         cx.new(|cx| {
             let mut settings = SettingsWindow::new(window, cx, render_page);
@@ -324,14 +321,9 @@ pub fn open_window_at(cx: &mut gpui::App, render_page: PageRenderer, page: usize
             settings
         })
     });
-    match &opened {
-        Ok((handle, _entity)) => {
-            eprintln!("[settings] opened ok");
-            SETTINGS_HANDLE.with(|cell| *cell.borrow_mut() = Some(*handle));
-        }
-        Err(e) => eprintln!("[settings] open failed: {e}"),
+    if let Ok((handle, _entity)) = opened {
+        SETTINGS_HANDLE.with(|cell| *cell.borrow_mut() = Some(handle));
     }
-    let _ = opened;
 }
 
 impl SettingsWindow {
@@ -882,7 +874,7 @@ impl Render for SettingsWindow {
 
         let mut root = gpui::div()
             .flex()
-            .flex_row()
+            .flex_col()
             .size_full()
             .bg(rgb(colors().bg))
             .text_color(rgb(colors().text_main))
@@ -899,7 +891,7 @@ impl Render for SettingsWindow {
             .bg(rgb(colors().sidebar_bg))
             .border_r_1()
             .border_color(rgba(colors().card_border << 8 | 0xFF))
-            .pt(px(18.0))
+            .pt(px(12.0))
             .px(px(12.0))
             .pb(px(12.0));
 
@@ -1184,9 +1176,20 @@ impl Render for SettingsWindow {
             .child(topbar)
             .child(body);
 
-        root = root
+        // 顶栏横跨整个窗口（与原版一致）：侧栏和内容都从它下面开始。
+        let title_bar = TitleBar::new()
+            .bg(rgb(colors().bg))
+            .border_color(rgba(colors().card_border << 8 | 0xFF));
+
+        let row = gpui::div()
+            .flex()
+            .flex_row()
+            .flex_1()
+            .min_h_0()
             .child(sidebar)
             .child(workspace);
+
+        root = root.child(title_bar).child(row);
         root
     }
 }

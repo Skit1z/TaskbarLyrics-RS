@@ -650,7 +650,7 @@ pub(crate) fn about_page(narrow: bool, window: &mut gpui::Window, cx: &mut Conte
         .child(
             Button::new("about-changelog")
                 .label(crate::i18n::text("查看更新日志"))
-                .ghost()
+                .outline()
                 .on_click(cx.listener(move |_, _, window, cx| {
                     super::changelog::open(window, cx, changelog_url.clone(), c);
                 })),

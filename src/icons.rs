@@ -341,10 +341,16 @@ impl AssetSource for PanelAssets {
         if let Some(data) = self.binary.get(path) {
             return Ok(Some(std::borrow::Cow::Borrowed(*data)));
         }
-        Ok(self
-            .map
-            .get(path)
-            .map(|svg| std::borrow::Cow::Owned(svg.as_bytes().to_vec())))
+        if let Some(svg) = self.map.get(path) {
+            return Ok(Some(std::borrow::Cow::Owned(svg.as_bytes().to_vec())));
+        }
+        // gpui-component 的窗口按钮、对话框关闭等内置图标来自 gpui-kit 默认资源；
+        // 本项目自带 AssetSource 覆盖了全部路径，必须显式回退，否则这些图标会
+        // 静默加载失败（按钮可见但图标空白）。
+        match gpui_kit::assets::Assets::new("").load(path) {
+            Ok(Some(data)) => Ok(Some(data)),
+            _ => Ok(None),
+        }
     }
 
     fn list(&self, _path: &str) -> anyhow::Result<Vec<SharedString>> {

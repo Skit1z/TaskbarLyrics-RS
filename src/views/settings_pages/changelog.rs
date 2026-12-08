@@ -7,11 +7,11 @@ use std::rc::Rc;
 use gpui_kit::component::WindowExt;
 use gpui_kit::component::dialog::DialogButtonProps;
 use gpui_kit::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled,
+    AnyElement, App, FontWeight, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled,
     Window, div, px, rgb, rgba,
 };
 
-use crate::settings::{SettingsWindow, ToolColors};
+use crate::settings::ToolColors;
 
 #[derive(Clone, Debug, Default)]
 struct Release {
@@ -226,7 +226,7 @@ fn release_card(release: &Release, latest: bool, c: ToolColors) -> AnyElement {
 /// About page. `github_url` is used for the "open the full record" link.
 pub(super) fn open(
     window: &mut Window,
-    cx: &mut Context<SettingsWindow>,
+    cx: &mut App,
     github_url: String,
     c: ToolColors,
 ) {
@@ -278,13 +278,44 @@ pub(super) fn open(
                 c,
             ));
         }
+        // 组件自带的关闭按钮在浅色主题悬停时用 accent_foreground（白色），
+        // 落在浅底上会「消失」；改成自绘的 X，颜色跟随页面配色。
+        let close = div()
+            .id("changelog-close")
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_center()
+            .w(px(26.0))
+            .h(px(26.0))
+            .rounded(px(6.0))
+            .text_color(rgb(c.text_sub))
+            .hover(|style| style.bg(rgba(c.sidebar_item_hover)).text_color(rgb(c.text_main)))
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .line_height(px(13.0))
+                    .child("✕"),
+            )
+            .on_click(|_, window, cx| window.close_dialog(cx));
         dialog
+            .close_button(false)
             .title(
                 div()
-                    .text_size(px(16.0))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(c.text_main))
-                    .child(crate::i18n::text("更新日志")),
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .w_full()
+                    .child(
+                        div()
+                            .text_size(px(16.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(c.text_main))
+                            .child(crate::i18n::text("更新日志")),
+                    )
+                    .child(close),
             )
             .w(px(620.0))
             .max_w(px(720.0))
