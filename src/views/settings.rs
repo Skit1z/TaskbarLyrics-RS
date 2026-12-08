@@ -1173,8 +1173,17 @@ impl Render for SettingsWindow {
         // 窗口按钮嵌在页头右上角，不再单独占一条标题栏：
         // 命中测试交给系统（Min/Max/Close），拖动与双击最大化由页头的 Drag 区负责。
         let icon_color = rgb(colors().text_main);
-        let hover_bg = rgba(colors().sidebar_item_hover);
-        let control = |id: &'static str, area: WindowControlArea, glyph: gpui::AnyElement| {
+        let t = colors();
+        let (hover_neutral_bg, hover_neutral_fg) = (rgba(t.sidebar_item_hover), icon_color);
+        let (hover_close_bg, hover_close_fg) = (rgba(0xC42B1CFF), rgba(0xFFFFFFFF));
+        let (active_neutral_bg, active_close_bg) =
+            (rgba(t.sidebar_item_active), rgba(0xB01D16FF));
+        let control = |id: &'static str, area: WindowControlArea, close: bool, glyph: gpui::AnyElement| {
+            let (hover_bg, hover_fg, active_bg) = if close {
+                (hover_close_bg, hover_close_fg, active_close_bg)
+            } else {
+                (hover_neutral_bg, hover_neutral_fg, active_neutral_bg)
+            };
             gpui::div()
                 .id(id)
                 .flex()
@@ -1184,7 +1193,8 @@ impl Render for SettingsWindow {
                 .h(px(34.0))
                 .flex_none()
                 .text_color(icon_color)
-                .hover(move |style| style.bg(hover_bg))
+                .hover(move |style| style.bg(hover_bg).text_color(hover_fg))
+                .active(move |style| style.bg(active_bg).text_color(hover_fg))
                 .window_control_area(area)
                 .child(glyph)
         };
@@ -1196,30 +1206,26 @@ impl Render for SettingsWindow {
             .child(control(
                 "settings-win-min",
                 WindowControlArea::Min,
-                Icon::new(IconName::WindowMinimize)
-                    .with_size(px(11.0))
-                    .text_color(icon_color)
-                    .into_any_element(),
+                false,
+                Icon::new(IconName::WindowMinimize).with_size(px(11.0)).into_any_element(),
             ))
             .child(control(
                 "settings-win-max",
                 WindowControlArea::Max,
+                false,
                 Icon::new(if window.is_maximized() {
                     IconName::WindowRestore
                 } else {
                     IconName::WindowMaximize
                 })
                 .with_size(px(11.0))
-                .text_color(icon_color)
                 .into_any_element(),
             ))
             .child(control(
                 "settings-win-close",
                 WindowControlArea::Close,
-                Icon::new(IconName::WindowClose)
-                    .with_size(px(11.0))
-                    .text_color(icon_color)
-                    .into_any_element(),
+                true,
+                Icon::new(IconName::WindowClose).with_size(px(11.0)).into_any_element(),
             ));
 
         let workspace = gpui::div()
