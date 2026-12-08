@@ -1,6 +1,14 @@
 //! GPUI rendering for the lyric overlay.
 use super::*;
 
+/// 原版频谱场景的门控：`Always` 模式忽略检索状态；纯音乐/无歌词模式只在非检索时显示。
+fn next_scene_spectrum(custom_policy: bool, mode: u8, spectrum_on: bool, searching: bool) -> bool {
+    if custom_policy {
+        return spectrum_on && !searching;
+    }
+    mode == 3 || (spectrum_on && !searching)
+}
+
 impl Render for LyricOverlay {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::performance::record_frame();
@@ -260,10 +268,10 @@ impl Render for LyricOverlay {
             }
             _ => false,
         }};
-        let next_scene = if self.fetching || hold_searching {
-            1
-        } else if spectrum_on && (lyrics.is_none() || self.pure_music || fallback == 1) {
+        let next_scene = if next_scene_spectrum(policy.is_some(), mode, spectrum_on, self.fetching || hold_searching) {
             2
+        } else if self.fetching || hold_searching {
+            1
         } else if lyrics.is_some() {
             0
         } else {
@@ -316,7 +324,11 @@ impl Render for LyricOverlay {
             if let Some(interval) = cadence { self.schedule_frame(interval, cx); }
         }
         if spectrum_on {
-            let bars = crate::spectrum::bars();
+            let mut bars = crate::spectrum::bars();
+            // 原版在纯音乐/无歌词场景先推送等长的静音条，避免频谱区域短暂空白。
+            if bars.is_empty() && next_scene == 2 {
+                bars = vec![0.0; crate::config::spectrum_params().bar_count.clamp(8, 32) as usize];
+            }
             if !bars.is_empty() {
                 let (min_h, range, opacity) = crate::spectrum::bar_style();
                 let alpha = (opacity.clamp(0.0, 1.0) * 255.0).round() as u32;
@@ -346,9 +358,12 @@ impl Render for LyricOverlay {
             }
         }
 
-        lyrics_col = lyrics_col.child(self.presentation.element(Colors {
-            base: pal.unsung, sung: pal.sung, secondary: pal.dim,
-        }.with_font_weight(weight), scale, now));
+        // 原版 spectrum-mode 会整体隐藏歌词层，只保留频谱条；纯音乐模式不再叠加“纯音乐”文字。
+        if next_scene != 2 {
+            lyrics_col = lyrics_col.child(self.presentation.element(Colors {
+                base: pal.unsung, sung: pal.sung, secondary: pal.dim,
+            }.with_font_weight(weight), scale, now));
+        }
 
         if !floating && config::peek(|c| c.control_panel_trigger_lyrics) {
             lyrics_col = lyrics_col
@@ -406,6 +421,28 @@ impl Render for LyricOverlay {
                 card.rounded(px(12.0)).bg(rgba((base << 8) | (255.0 * alpha * material_opacity).round() as u32))
             });
         card.child(row).into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::next_scene_spectrum;
+
+    #[test]
+    fn spectrum_scene_matches_original_gating() {
+        // 关闭：永远不进入频谱场景。
+        assert!(!next_scene_spectrum(false, 0, false, false));
+        // 仅纯音乐：纯音乐且不在检索时。
+        assert!(next_scene_spectrum(false, 1, true, false));
+        assert!(!next_scene_spectrum(false, 1, true, true));
+        // 纯音乐或没有找到歌词：非检索时。
+        assert!(next_scene_spectrum(false, 2, true, false));
+        assert!(!next_scene_spectrum(false, 2, true, true));
+        // 始终：即使有歌词或正在检索也显示频谱。
+        assert!(next_scene_spectrum(false, 3, true, false));
+        assert!(next_scene_spectrum(false, 3, true, true));
+        // 新版歌词回退规则仍让检索态优先。
+        assert!(!next_scene_spectrum(true, 3, true, true));
     }
 }
 

@@ -1118,10 +1118,20 @@ impl LyricOverlay {
             }
             self.notify_visible(cx);
         }
-        if self.tick.is_multiple_of(40) {
-            self.light_ui = system_uses_light_theme();
+        if self.tick.is_multiple_of(20) {
+            let light = system_uses_light_theme();
+            let changed = light != self.light_ui;
+            self.light_ui = light;
             if let Ok(mut shared) = self.panel_state.lock() {
-                shared.light_ui = self.light_ui;
+                if shared.light_ui != light {
+                    shared.light_ui = light;
+                }
+            }
+            if changed {
+                // 开机时主题注册表可能晚于窗口创建才就绪；立即重绘占位文本，
+                // 避免浅色任务栏上停留一整块白字。
+                crate::log_info!("系统界面主题切换为{}，重绘歌词覆盖层", if light { "浅色" } else { "深色" });
+                cx.notify();
             }
             crate::performance::trace_frames(self.track.as_ref().is_some_and(|t| t.playing), self.panel_open, self.fetching);
         }

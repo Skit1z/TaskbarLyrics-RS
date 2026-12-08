@@ -3,7 +3,7 @@
 //! （主菜单 + 频谱子菜单），命令直接走托盘命令码，行为与原生托盘菜单一致。
 use std::cell::RefCell;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit as gpui;
 use gpui::prelude::FluentBuilder;
@@ -90,6 +90,8 @@ struct TrayContextMenu {
     scale: f32,
     alive: bool,
     rect: (i32, i32, i32, i32),
+    /// 鼠标离开「显示频谱」行和子菜单后开始计时，超过 140ms 自动收起子菜单。
+    spectrum_outside: Option<Instant>,
 }
 
 struct SpectrumPopup {
@@ -103,6 +105,31 @@ thread_local! {
 
 /// 子菜单的物理矩形，供主菜单判断“点击是否落在子菜单内”。
 static POPUP_RECT: std::sync::Mutex<Option<(i32, i32, i32, i32)>> = std::sync::Mutex::new(None);
+
+/// 「显示频谱」行在主菜单内的相对位置：48 模式栏 + 1 分隔 + 两行 + 1 分隔 + 三行 = 210。
+const SPECTRUM_ROW_TOP: f32 = 210.0;
+const SPECTRUM_ROW_HEIGHT: f32 = 32.0;
+const SPECTRUM_CLOSE_DELAY: Duration = Duration::from_millis(140);
+
+fn point_inside(rect: (i32, i32, i32, i32)) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    let mut cursor = POINT::default();
+    unsafe { GetCursorPos(&mut cursor) }.is_ok()
+        && cursor.x >= rect.0
+        && cursor.x < rect.0 + rect.2
+        && cursor.y >= rect.1
+        && cursor.y < rect.1 + rect.3
+}
+
+fn spectrum_row_rect(menu: (i32, i32, i32, i32), scale: f32) -> (i32, i32, i32, i32) {
+    let (x, y, width, _) = menu;
+    (
+        x,
+        y + (SPECTRUM_ROW_TOP * scale).round() as i32,
+        width,
+        (SPECTRUM_ROW_HEIGHT * scale).round() as i32,
+    )
+}
 
 /// 关闭菜单与频谱子菜单（可从菜单、子菜单的点击事件调用）。
 pub(crate) fn close_windows<A: AppContext>(cx: &mut A) {
@@ -367,6 +394,25 @@ impl TrayContextMenu {
                         menu.close(cx);
                         return true;
                     }
+                    // 频谱子菜单：鼠标离开「显示频谱」行和子菜单 140ms 后自动收起。
+                    if POPUP_HANDLE.with(|cell| cell.borrow().is_some()) {
+                        let menu_rect = overlay::window_rect(MENU_TITLE).unwrap_or(menu.rect);
+                        let inside = point_inside(spectrum_row_rect(menu_rect, menu.scale))
+                            || POPUP_RECT.lock().unwrap().is_some_and(point_inside);
+                        if inside {
+                            menu.spectrum_outside = None;
+                        } else if menu
+                            .spectrum_outside
+                            .get_or_insert_with(Instant::now)
+                            .elapsed()
+                            >= SPECTRUM_CLOSE_DELAY
+                        {
+                            menu.spectrum_outside = None;
+                            Self::close_popup(cx);
+                        }
+                    } else {
+                        menu.spectrum_outside = None;
+                    }
                     false
                 });
                 if matches!(should_close, Ok(true)) {
@@ -380,7 +426,7 @@ impl TrayContextMenu {
             }
         })
         .detach();
-        Self { light, scale, alive: true, rect }
+        Self { light, scale, alive: true, rect, spectrum_outside: None }
     }
 
     fn close(&mut self, cx: &mut Context<Self>) {
@@ -473,6 +519,8 @@ impl TrayContextMenu {
         hotkey: Option<String>,
         tail: Option<String>,
         action: Action,
+        first: bool,
+        last: bool,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let p = palette(self.light);
@@ -493,6 +541,8 @@ impl TrayContextMenu {
             .flex()
             .items_center()
             .px(px(16.0))
+            .when(first, |d| d.rounded_t(px(8.0)))
+            .when(last, |d| d.rounded_b(px(8.0)))
             .text_size(px(12.5))
             .text_color(rgb(p.text))
             .hover(move |s| s.bg(rgba(solid(p.hover))))
@@ -610,17 +660,17 @@ impl Render for TrayContextMenu {
                         gpui::div()
                             .flex()
                             .flex_col()
-                            .child(self.row(crate::i18n::text("SMTC 监视器"), None, None, Action::Smtc, cx))
-                            .child(self.row(crate::i18n::text("频谱调试"), None, None, Action::SpectrumDebug, cx))
+                            .child(self.row(crate::i18n::text("SMTC 监视器"), None, None, Action::Smtc, false, false, cx))
+                            .child(self.row(crate::i18n::text("频谱调试"), None, None, Action::SpectrumDebug, false, false, cx))
                             .child(self.separator())
-                            .child(self.row(crate::i18n::text("显示/隐藏歌词"), Some(hotkey(4)), None, Action::ToggleLyrics, cx))
-                            .child(self.row(crate::i18n::text("开启/关闭翻译"), Some(hotkey(5)), None, Action::ToggleTranslation, cx))
-                            .child(self.row(crate::i18n::text("开启/关闭逐字扫描"), Some(hotkey(6)), None, Action::ToggleWordScan, cx))
-                            .child(self.row(crate::i18n::text("显示频谱"), None, Some("›".into()), Action::Spectrum, cx))
-                            .child(self.row(crate::i18n::text("调整当前歌曲偏移"), None, None, Action::Offset, cx))
-                            .child(self.row(crate::i18n::text("设置"), None, None, Action::Settings, cx))
+                            .child(self.row(crate::i18n::text("显示/隐藏歌词"), Some(hotkey(4)), None, Action::ToggleLyrics, false, false, cx))
+                            .child(self.row(crate::i18n::text("开启/关闭翻译"), Some(hotkey(5)), None, Action::ToggleTranslation, false, false, cx))
+                            .child(self.row(crate::i18n::text("开启/关闭逐字扫描"), Some(hotkey(6)), None, Action::ToggleWordScan, false, false, cx))
+                            .child(self.row(crate::i18n::text("显示频谱"), None, Some("›".into()), Action::Spectrum, false, false, cx))
+                            .child(self.row(crate::i18n::text("调整当前歌曲偏移"), None, None, Action::Offset, false, false, cx))
+                            .child(self.row(crate::i18n::text("设置"), None, None, Action::Settings, false, false, cx))
                             .child(self.separator())
-                            .child(self.row(crate::i18n::text("退出"), None, None, Action::Exit, cx)),
+                            .child(self.row(crate::i18n::text("退出"), None, None, Action::Exit, false, true, cx)),
                     ),
             )
     }
@@ -654,6 +704,8 @@ impl SpectrumPopup {
             .items_center()
             .justify_between()
             .px(px(16.0))
+            .when(mode == 0, |d| d.rounded_t(px(8.0)))
+            .when(mode == 3, |d| d.rounded_b(px(8.0)))
             .text_size(px(12.5))
             .text_color(rgb(p.text))
             .hover(move |s| s.bg(rgba(solid(p.hover))))
