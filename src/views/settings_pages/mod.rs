@@ -8,6 +8,7 @@ pub mod performance;
 pub mod spectrum;
 
 mod choice;
+mod changelog;
 use choice::choice;
 
 pub(super) fn card_base() -> gpui_kit::Div {

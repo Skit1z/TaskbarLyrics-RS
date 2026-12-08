@@ -605,7 +605,7 @@ pub(crate) fn about_page(narrow: bool, window: &mut gpui::Window, cx: &mut Conte
                 available.is_some(),
             ),
         };
-    let release_url_for_log = release_url.clone();
+    let changelog_url = release_url.clone();
     let ignored = matches!(
         &update_state,
         crate::updater::UpdateUiState::Available(info)
@@ -647,9 +647,14 @@ pub(crate) fn about_page(narrow: bool, window: &mut gpui::Window, cx: &mut Conte
                 .text_color(rgb(c.text_main))
                 .child(status_text),
         )
-        .child(ghost_button("查看更新日志", cx, move |_, cx| {
-            cx.open_url(&release_url_for_log);
-        }));
+        .child(
+            Button::new("about-changelog")
+                .label(crate::i18n::text("查看更新日志"))
+                .ghost()
+                .on_click(cx.listener(move |_, _, window, cx| {
+                    super::changelog::open(window, cx, changelog_url.clone(), c);
+                })),
+        );
     let ready = matches!(update_state, crate::updater::UpdateUiState::Ready { .. });
     let checking = matches!(update_state, crate::updater::UpdateUiState::Checking);
     let download_label = if ready { "重启并更新" } else if is_retry { "重试下载" } else { "下载更新" };

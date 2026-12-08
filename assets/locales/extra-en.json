@@ -291,5 +291,13 @@
   "纯音乐或没有找到歌词时": "Instrumental or no lyrics found",
   "仅纯音乐时": "Instrumental only",
   "发现新版本": "Update available",
-  "设置尚未保存，未退出": "Settings could not be saved. The app is still running."
+  "设置尚未保存，未退出": "Settings could not be saved. The app is still running.",
+  "新增": "Added",
+  "修复": "Fixed",
+  "优化": "Improved",
+  "更新日志": "Release notes",
+  "最新": "Latest",
+  "按版本查看最近的变化。": "Recent changes, newest first.",
+  "在 GitHub 查看完整记录 ↗": "View the full history on GitHub ↗",
+  "{count} 项": "{count} items"
 }
