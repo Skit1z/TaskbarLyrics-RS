@@ -45,7 +45,8 @@ impl Default for LocalAppearance {
             alignment: "Left",
             cover_position: "Left",
             text_shadow: true,
-            advanced_open: false,
+            // 预览模式可用 TL_PREVIEW_ADVANCED_OPEN=1 直接展开「高级尺寸微调」，便于截图核对。
+            advanced_open: std::env::var_os("TL_PREVIEW_ADVANCED_OPEN").is_some(),
             background_open: false,
         }
     }
@@ -151,37 +152,6 @@ fn ghost_button(label: &'static str, cx: &mut Context<SettingsWindow>, on_click:
     let location = std::panic::Location::caller();
     Button::new(gpui_kit::SharedString::new(format!("appearance-{}-{label}", location.line()))).label(crate::i18n::text(label)).ghost()
         .on_click(cx.listener(move |_, _, _, cx| {on_click(); cx.notify();})).into_any_element()
-}
-
-/// 单字符按钮：固定方形、描边和底色，避免看起来像普通文字。
-#[track_caller]
-fn icon_button(
-    label: &'static str,
-    tooltip: &'static str,
-    cx: &mut Context<SettingsWindow>,
-    on_click: Arc<dyn Fn() + Send + Sync>,
-) -> gpui_kit::AnyElement {
-    let c = settings::colors();
-    let location = std::panic::Location::caller();
-    Button::new(gpui_kit::SharedString::new(format!(
-        "appearance-icon-{}-{label}",
-        location.line()
-    )))
-    .label(crate::i18n::text(label))
-    .accessibility_label(crate::i18n::text(tooltip))
-    .w(px(28.0))
-    .h(px(28.0))
-    .rounded(px(6.0))
-    .bg(rgba(c.sidebar_item_hover))
-    .border_1()
-    .border_color(rgba(c.card_border << 8 | 0xFF))
-    .text_color(rgb(c.text_main))
-    .tooltip(crate::i18n::text(tooltip))
-    .on_click(cx.listener(move |_, _, _, cx| {
-        on_click();
-        cx.notify();
-    }))
-    .into_any_element()
 }
 
 /// 尺寸读数的一小段：标签 + 高亮数值，换行时作为整体移动。
@@ -870,65 +840,50 @@ pub(crate) fn appearance_page(
                 |cfg| cfg.cover_size = (cfg.cover_size - 1.0).max(12.0),
                 |cfg| cfg.cover_size = (cfg.cover_size + 1.0).min(200.0),
             ))
-            .child(slider_row(
-                "基础封面间距",
-                "缩放前封面与歌词的距离",
-                format!("{:.0} px", cfg.cover_gap),
-                &sliders.cover_gap,
-            ))
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .justify_between()
+                    .gap_3()
                     .child(
                         div()
+                            .flex_none()
+                            .w(px(150.0))
                             .flex()
                             .flex_col()
                             .gap_0p5()
-                            .child(div().text_size(px(12.0)).child(crate::i18n::text("基础封面圆角")))
+                            .child(div().text_size(px(12.0)).child(crate::i18n::text("基础封面间距")))
                             .child(
                                 div()
                                     .text_size(px(10.5))
                                     .text_color(rgb(c.text_sub))
-                                    .child(crate::i18n::text("不超过封面大小的一半")),
+                                    .child(crate::i18n::text("缩放前封面与歌词的距离")),
                             ),
                     )
                     .child(
+                        div().flex_1().min_w_0().child(
+                            Slider::new(&sliders.cover_gap)
+                                .bg(rgb(0x52525B))
+                                .text_color(rgb(0xFFFFFF)),
+                        ),
+                    )
+                    .child(
                         div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .child(icon_button(
-                                "−",
-                                "减小封面圆角",
-                                cx,
-                                Arc::new(|| {
-                                    crate::config::with(false, |cfg| {
-                                        cfg.cover_radius = (cfg.cover_radius - 1.0).max(0.0)
-                                    })
-                                }),
-                            ))
-                            .child(
-                                div()
-                                    .w(px(58.0))
-                                    .text_align(TextAlign::Center)
-                                    .child(format!("{:.0} px", cfg.cover_radius)),
-                            )
-                            .child(icon_button(
-                                "+",
-                                "增大封面圆角",
-                                cx,
-                                Arc::new(|| {
-                                    crate::config::with(false, |cfg| {
-                                        cfg.cover_radius = (cfg.cover_radius + 1.0).min(100.0)
-                                    })
-                                }),
-                            )),
+                            .flex_none()
+                            .w(px(58.0))
+                            .text_align(TextAlign::Right)
+                            .text_size(px(12.0))
+                            .child(format!("{:.0} px", cfg.cover_gap)),
                     ),
-            );
+            )
+            .child(settings::stepper_row(
+                "基础封面圆角",
+                "不超过封面大小的一半",
+                format!("{:.0} px", cfg.cover_radius),
+                |cfg| cfg.cover_radius = (cfg.cover_radius - 1.0).max(0.0),
+                |cfg| cfg.cover_radius = (cfg.cover_radius + 1.0).min(100.0),
+            ));
     }
     left_col = left_col.child(size_card);
 
