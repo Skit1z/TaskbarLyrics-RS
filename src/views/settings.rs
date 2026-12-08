@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use gpui_kit as gpui;
 use gpui_kit::{
     px, rgba, rgb, size, AppContext, Context, Entity, IntoElement, InteractiveElement,
-    ParentElement, Render, SharedString, Styled, Window,
+    ParentElement, Render, SharedString, Styled, Window, WindowControlArea,
 };
 use gpui::prelude::FluentBuilder;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -1063,6 +1063,7 @@ impl Render for SettingsWindow {
             .px(px(28.0))
             .pt(px(18.0))
             .pb(px(14.0))
+            .pr(px(148.0))
             .border_b_1()
             .border_color(rgba(colors().card_border << 8 | 0xFF))
             .child(
@@ -1071,6 +1072,8 @@ impl Render for SettingsWindow {
                     .flex_col()
                     .gap_1()
                     .opacity(title_opacity)
+                    // 页头即标题栏：拖动标题文字区可移动窗口，双击可最大化（原生非客户区行为）。
+                    .window_control_area(WindowControlArea::Drag)
                     .child(
                         gpui::div()
                             .text_size(px(24.0))
@@ -1167,19 +1170,66 @@ impl Render for SettingsWindow {
                     .absolute().left(px(offset)).top_0().size_full().opacity(opacity))
             });
 
+        // 窗口按钮嵌在页头右上角，不再单独占一条标题栏：
+        // 命中测试交给系统（Min/Max/Close），拖动与双击最大化由页头的 Drag 区负责。
+        let icon_color = rgb(colors().text_main);
+        let hover_bg = rgba(colors().sidebar_item_hover);
+        let control = |id: &'static str, area: WindowControlArea, glyph: gpui::AnyElement| {
+            gpui::div()
+                .id(id)
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(46.0))
+                .h(px(34.0))
+                .flex_none()
+                .text_color(icon_color)
+                .hover(move |style| style.bg(hover_bg))
+                .window_control_area(area)
+                .child(glyph)
+        };
+        let window_controls = gpui::div()
+            .flex()
+            .flex_row()
+            .items_start()
+            .flex_none()
+            .child(control(
+                "settings-win-min",
+                WindowControlArea::Min,
+                gpui::div().w(px(10.0)).h(px(1.0)).bg(icon_color).into_any_element(),
+            ))
+            .child(control(
+                "settings-win-max",
+                WindowControlArea::Max,
+                gpui::div()
+                    .w(px(9.0))
+                    .h(px(9.0))
+                    .border_1()
+                    .border_color(icon_color)
+                    .rounded(px(1.0))
+                    .into_any_element(),
+            ))
+            .child(control(
+                "settings-win-close",
+                WindowControlArea::Close,
+                gpui::div()
+                    .text_size(px(12.0))
+                    .line_height(px(12.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child("✕")
+                    .into_any_element(),
+            ));
+
         let workspace = gpui::div()
+            .relative()
             .flex()
             .flex_col()
             .flex_1()
             .min_w_0()
             .h_full()
             .child(topbar)
-            .child(body);
-
-        // 顶栏横跨整个窗口（与原版一致）：侧栏和内容都从它下面开始。
-        let title_bar = TitleBar::new()
-            .bg(rgb(colors().bg))
-            .border_color(rgba(colors().card_border << 8 | 0xFF));
+            .child(body)
+            .child(window_controls.absolute().top(px(0.0)).right(px(0.0)));
 
         let row = gpui::div()
             .flex()
@@ -1189,7 +1239,7 @@ impl Render for SettingsWindow {
             .child(sidebar)
             .child(workspace);
 
-        root = root.child(title_bar).child(row);
+        root = root.child(row);
         root
     }
 }
