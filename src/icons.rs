@@ -24,6 +24,8 @@ const PLAYER_FOOBAR: &[u8] = include_bytes!("../assets/player-icons/foobar.png")
 const PLAYER_BROWSER: &[u8] = include_bytes!("../assets/player-icons/browser.png");
 const PLAYER_OTHER: &[u8] = include_bytes!("../assets/player-icons/other.svg");
 const APP_ICON: &[u8] = include_bytes!("../assets/player-icons/app-icon.ico");
+const TRAY_BLACK: &[u8] = include_bytes!("../assets/player-icons/tray-black.ico");
+const TRAY_WHITE: &[u8] = include_bytes!("../assets/player-icons/tray-white.ico");
 
 pub struct PanelAssets {
     map: HashMap<&'static str, &'static str>,
@@ -90,9 +92,8 @@ pub fn player_icon_source(key: &str) -> SharedString {
     SharedString::from("player-other.svg")
 }
 
-/// 将内嵌的应用图标（TL logo）解码为指定尺寸的 RGBA，供托盘图标使用。
-pub fn app_icon_rgba(size: u32) -> Option<Vec<u8>> {
-    let icon = image::load_from_memory_with_format(APP_ICON, image::ImageFormat::Ico).ok()?;
+fn decode_ico_rgba(bytes: &[u8], size: u32) -> Option<Vec<u8>> {
+    let icon = image::load_from_memory_with_format(bytes, image::ImageFormat::Ico).ok()?;
     let rgba = icon.to_rgba8();
     let rgba = if rgba.width() == size && rgba.height() == size {
         rgba
@@ -100,6 +101,16 @@ pub fn app_icon_rgba(size: u32) -> Option<Vec<u8>> {
         image::imageops::resize(&rgba, size, size, image::imageops::FilterType::Lanczos3)
     };
     Some(rgba.into_raw())
+}
+
+/// 将内嵌的应用图标解码为指定尺寸的 RGBA，供托盘图标使用。
+pub fn app_icon_rgba(size: u32) -> Option<Vec<u8>> {
+    decode_ico_rgba(APP_ICON, size)
+}
+
+/// 托盘线条图标：深色任务栏用白色变体，浅色任务栏用黑色变体。
+pub fn tray_icon_rgba(on_dark_taskbar: bool, size: u32) -> Option<Vec<u8>> {
+    decode_ico_rgba(if on_dark_taskbar { TRAY_WHITE } else { TRAY_BLACK }, size)
 }
 
 #[derive(Clone)]

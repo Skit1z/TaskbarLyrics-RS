@@ -336,12 +336,15 @@ fn icon_rgba() -> Vec<u8> {
 pub fn init() -> anyhow::Result<TrayIcon> {
     use crate::playback_state as ui;
 
-    // 托盘图标使用应用 logo（TL），与窗口/可执行文件图标保持一致。
+    // 托盘图标使用 logo 的线条变体，按任务栏深浅色选择黑/白版本；解码失败时回退完整应用图标。
+    let on_dark_taskbar = !crate::ui::system_uses_light_theme();
     let icon = tray_icon::Icon::from_rgba(
-        crate::icons::app_icon_rgba(32).unwrap_or_else(|| {
-            crate::log_warn!("应用图标解码失败，托盘回退到内置占位图标");
-            icon_rgba()
-        }),
+        crate::icons::tray_icon_rgba(on_dark_taskbar, 32)
+            .or_else(|| crate::icons::app_icon_rgba(32))
+            .unwrap_or_else(|| {
+                crate::log_warn!("应用图标解码失败，托盘回退到内置占位图标");
+                icon_rgba()
+            }),
         32,
         32,
     )?;
@@ -535,9 +538,16 @@ mod tests {
         let rgba = crate::icons::app_icon_rgba(32).expect("embedded app icon should decode");
         assert_eq!(rgba.len(), 32 * 32 * 4);
         let opaque = rgba.as_chunks::<4>().0.iter().filter(|p| p[3] > 200).count();
-        let white = rgba.as_chunks::<4>().0.iter().filter(|p| p[3] > 200 && p[0] > 200).count();
+        // 新 logo 笔画为青/白/灰色，以绿色分量识别亮笔画。
+        let bright = rgba.as_chunks::<4>().0.iter().filter(|p| p[3] > 200 && p[1] > 180).count();
         assert!(opaque > 500, "图标几乎全透明: {opaque}");
-        assert!(white > 50, "logo 白色笔画缺失: {white}");
+        assert!(bright > 20, "logo 亮色笔画缺失: {bright}");
+        for on_dark_taskbar in [false, true] {
+            let tray = crate::icons::tray_icon_rgba(on_dark_taskbar, 32).expect("tray icon variant should decode");
+            assert_eq!(tray.len(), 32 * 32 * 4);
+            let strokes = tray.as_chunks::<4>().0.iter().filter(|p| p[3] > 200).count();
+            assert!(strokes > 80, "托盘线条变体几乎全透明: {strokes} (on_dark_taskbar={on_dark_taskbar})");
+        }
     }
 
     #[test]

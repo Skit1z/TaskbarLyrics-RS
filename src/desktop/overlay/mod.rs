@@ -366,6 +366,59 @@ pub(crate) fn request_overlay_frame(title: &str) {
     }
 }
 
+/// 进程完整性 RID（0x3000=Medium、0x4000=High）。跨完整性嵌入（高完整性子窗口进入中完整性
+/// Explorer 任务栏）时 SetParent 与显隐均成功，但 DWM 不合成该子窗口表面，画面全空。
+fn integrity_rid_of_token(token: windows::Win32::Foundation::HANDLE) -> Option<u32> {
+    use windows::Win32::Security::{GetTokenInformation, TokenIntegrityLevel, TOKEN_MANDATORY_LABEL};
+    let mut size = 0u32;
+    // SAFETY: size queries write only to the stack-local out parameter; the null buffer with zero length is the documented size-probe form.
+    unsafe { GetTokenInformation(token, TokenIntegrityLevel, None, 0, &mut size) }.ok()?;
+    let mut buf = vec![0u8; size as usize];
+    // SAFETY: buf is sized from the probe above and outlives the synchronous call writing into it.
+    unsafe { GetTokenInformation(token, TokenIntegrityLevel, Some(buf.as_mut_ptr().cast()), size, &mut size) }.ok()?;
+    // SAFETY: GetTokenInformation returned a valid TOKEN_MANDATORY_LABEL in buf whose Sid points inside buf and stays valid while buf lives.
+    let label = unsafe { &*(buf.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()) };
+    // SAFETY: label.Sid was set by the API call above to a SID inside buf; reading its first sub-authority while buf lives is in bounds.
+    Some(unsafe { (*label.Label.Sid.0.cast::<windows::Win32::Security::SID>()).SubAuthority[0] })
+}
+
+fn process_integrity_rid(pid: u32) -> Option<u32> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::Security::TOKEN_QUERY;
+    use windows::Win32::System::Threading::{OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
+    // SAFETY: OpenProcess/query calls take handles and integers by value; the returned handles are closed below on every path that opened them.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let mut token = windows::Win32::Foundation::HANDLE::default();
+    let opened = unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) }.is_ok();
+    let rid = if opened { integrity_rid_of_token(token) } else { None };
+    if opened {
+        // SAFETY: token was successfully opened above and is closed exactly once here.
+        let _ = unsafe { CloseHandle(token) };
+    }
+    // SAFETY: process was successfully opened above and is closed exactly once here.
+    let _ = unsafe { CloseHandle(process) };
+    rid
+}
+
+fn own_integrity_rid() -> Option<u32> {
+    static OWN: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *OWN.get_or_init(|| process_integrity_rid(std::process::id()))
+}
+
+/// 本进程与目标任务栏宿主的完整性是否不一致（任一探测失败时不拦截嵌入）。
+fn integrity_mismatch(bar: HWND) -> bool {
+    let mut pid = 0u32;
+    // SAFETY: pid is a stack-local u32 that outlives the synchronous query writing into it.
+    unsafe { GetWindowThreadProcessId(bar, Some(&mut pid)) };
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+    match (own_integrity_rid(), process_integrity_rid(pid)) {
+        (Some(own), Some(bar_rid)) => own != bar_rid,
+        _ => false,
+    }
+}
+
 /// Embed the real HWND in Explorer; floating mode uses a fresh top-level window.
 /// Returns `NeedsRecreation` when leaving an established cross-process embedding
 /// (to floating mode or to a different taskbar HWND), because Windows permanently
@@ -470,6 +523,23 @@ pub fn place_lyrics(
         }
     }
 
+    // 跨完整性嵌入时 DWM 不合成子窗口表面（画面全空），与本进程同完整性的宿主才可嵌入；
+    // 不一致时走贴边兜底窗口显示。定位失败原因只记录一次。
+    if !floating {
+        if let Some(bar) = target_bar {
+            if integrity_mismatch(bar) {
+                static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !LOGGED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    crate::log_warn!("本程序与 Explorer 完整性级别不一致，任务栏歌词改用贴边窗口显示");
+                }
+                return if place_top_level_lyrics(hwnd, point, final_w, final_h, comp) {
+                    PlaceResult::TaskbarFallback
+                } else {
+                    PlaceResult::Failed
+                };
+            }
+        }
+    }
     if floating || (taskbar_fallback && !is_child) {
         let placed = place_top_level_lyrics(hwnd, point, final_w, final_h, comp);
         return match (placed, floating) {

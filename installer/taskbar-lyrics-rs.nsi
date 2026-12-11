@@ -296,6 +296,10 @@ Function ResizeParentWindow
   IntOp $5 $5 - $7
   IntOp $5 $5 / 2
   System::Call 'user32::SetWindowPos(p $HWNDPARENT, p 0, i r4, i r5, i r6, i r7, i 0x0004)'
+  ; Fixed-size installer window: no maximize affordance.
+  System::Call 'user32::GetWindowLongW(p $HWNDPARENT, i -16) i.r0'
+  IntOp $0 $0 & 4294901759 ; ~WS_MAXIMIZEBOX (0x00010000)
+  System::Call 'user32::SetWindowLongW(p $HWNDPARENT, i -16, i r0)'
 FunctionEnd
 
 Function HideLegacyChrome
@@ -379,6 +383,7 @@ FunctionEnd
 Function .onGUIInit
 Call ResizeParentWindow
 Call ApplyDarkTitleBar
+  ModernControls::Captionless /NOUNLOAD $HWNDPARENT $Dpi
 Call HideLegacyChrome
   ModernControls::Font /NOUNLOAD $Dpi 30 600
   Pop $hFontHero
@@ -449,6 +454,7 @@ ${If} $PassiveMode == 1
     ${EndIf}
     ${NSD_OnClick} $hBtnChange OnChangeDirClick
   ${EndIf}
+  ModernControls::CaptionButtons /NOUNLOAD $Dialog $HWNDPARENT $Dpi $IsDark $hFontSmall
   nsDialogs::Show
 FunctionEnd
 
@@ -494,7 +500,7 @@ StrCpy $PageName "progress"
   Push 0
   Push $Dialog
   Call PaintControl
-  ModernControls::ProgressPage /NOUNLOAD $Dialog $HWNDPARENT $Dpi $IsDark $hFontTitle $hFontSmall "$PageTitle" "$PLUGINSDIR\app.ico"
+  ModernControls::ProgressPage /NOUNLOAD $Dialog $HWNDPARENT $Dpi $IsDark $hFontTitle $hFontSmall "$PageTitle" "$PLUGINSDIR\app.ico" "正在准备…"
 FunctionEnd
 
 Function FinishPageCreate
@@ -523,6 +529,7 @@ ${If} $PassiveMode == 1
   !insertmacro Link 280 "关闭" CloseOnly
   GetFunctionAddress $0 EnableFinishClose
   nsDialogs::CreateTimer $0 50
+  ModernControls::CaptionButtons /NOUNLOAD $Dialog $HWNDPARENT $Dpi $IsDark $hFontSmall
   nsDialogs::Show
 FunctionEnd
 
@@ -538,13 +545,13 @@ FunctionEnd
 Function RunApp
   ClearErrors
   SetOutPath "$INSTDIR"
-  ; 更新完成后优先以管理员身份启动：任务栏由管理员权限运行时，普通权限进程
-  ; 会被 UIPI 拒绝 SetParent/托盘注册，导致歌词无法嵌入。
-  ExecShell "runas" "$INSTDIR\${APP_EXE}" "" SW_SHOWNORMAL
+  ; 优先普通启动：提权实例嵌入中完整性 Explorer 任务栏时窗口可见却不合成画面（歌词全空）。
+  ; 若 Explorer 本身以管理员运行，普通进程嵌入会被拒，应用侧自动回退贴边窗口显示。
+  ExecShell "open" "$INSTDIR\${APP_EXE}" "" SW_SHOWNORMAL
   ${If} ${Errors}
-    ; 用户取消 UAC 或系统不支持提权时退回普通启动，保证程序仍能打开。
+    ; 普通启动失败时退回管理员启动，保证程序仍能打开。
     ClearErrors
-    ExecShell "open" "$INSTDIR\${APP_EXE}" "" SW_SHOWNORMAL
+    ExecShell "runas" "$INSTDIR\${APP_EXE}" "" SW_SHOWNORMAL
     ${If} ${Errors}
       MessageBox MB_OK|MB_ICONEXCLAMATION "无法启动 ${APP_NAME}，请检查安装目录中的程序文件。"
       Abort
@@ -601,6 +608,7 @@ Function .onUserAbort
 FunctionEnd
 
 Section "Main"
+  DetailPrint "正在关闭正在运行的 ${APP_NAME}…"
   stop_retry:
   ModernControls::StopApplication /NOUNLOAD "$INSTDIR\${APP_EXE}"
   Pop $0
@@ -610,6 +618,7 @@ Section "Main"
     Quit
   ${EndIf}
 
+  DetailPrint "正在写入程序文件…"
   SetOutPath "$INSTDIR"
   copy_retry:
   ClearErrors
@@ -633,6 +642,7 @@ Section "Main"
   SetOutPath "$INSTDIR"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 
+  DetailPrint "正在创建快捷方式…"
   ; Start Menu shortcut
   CreateDirectory "$SMPROGRAMS\${APP_NAME}"
   CreateShortcut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}"
@@ -664,6 +674,7 @@ Section "Main"
 SectionEnd
 
 Section "Uninstall"
+  DetailPrint "正在关闭正在运行的 ${APP_NAME}…"
   stop_retry:
   ModernControls::StopApplication /NOUNLOAD "$INSTDIR\${APP_EXE}"
   Pop $0
@@ -673,6 +684,7 @@ Section "Uninstall"
     Quit
   ${EndIf}
 
+  DetailPrint "正在移除程序文件…"
   ClearErrors
   Delete "$INSTDIR\${APP_EXE}"
   ${If} ${Errors}
@@ -688,6 +700,7 @@ Section "Uninstall"
   SetOutPath "$TEMP"
   RMDir "$INSTDIR"
 
+  DetailPrint "正在删除快捷方式…"
   Delete "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk"
   RMDir "$SMPROGRAMS\${APP_NAME}"
   Delete "$DESKTOP\${APP_NAME}.lnk"
@@ -803,6 +816,10 @@ Function un.ResizeParentWindow
   IntOp $5 $5 - $7
   IntOp $5 $5 / 2
   System::Call 'user32::SetWindowPos(p $HWNDPARENT, p 0, i r4, i r5, i r6, i r7, i 0x0004)'
+  ; Fixed-size installer window: no maximize affordance.
+  System::Call 'user32::GetWindowLongW(p $HWNDPARENT, i -16) i.r0'
+  IntOp $0 $0 & 4294901759 ; ~WS_MAXIMIZEBOX (0x00010000)
+  System::Call 'user32::SetWindowLongW(p $HWNDPARENT, i -16, i r0)'
 FunctionEnd
 
 Function un.HideLegacyChrome
@@ -841,6 +858,7 @@ FunctionEnd
 Function un.onGUIInit
 Call un.ResizeParentWindow
 Call un.ApplyDarkTitleBar
+  ModernControls::Captionless /NOUNLOAD $HWNDPARENT $Dpi
 Call un.HideLegacyChrome
   ModernControls::Font /NOUNLOAD $Dpi 30 600
   Pop $hFontHero
@@ -875,6 +893,7 @@ StrCpy $PageName "uninstall-confirm"
   !insertmacro Check 185 "同时删除设置、歌词缓存与日志" 0 un.ToggleCheck
   !insertmacro Primary 228 "卸载" un.OnConfirmClick
   !insertmacro Link 280 "取消" un.Cancel
+  ModernControls::CaptionButtons /NOUNLOAD $Dialog $HWNDPARENT $Dpi $IsDark $hFontSmall
   nsDialogs::Show
 FunctionEnd
 
@@ -892,7 +911,7 @@ StrCpy $PageName "uninstall-progress"
   Push 0
   Push $Dialog
   Call un.PaintControl
-  ModernControls::ProgressPage /NOUNLOAD $Dialog $HWNDPARENT $Dpi $IsDark $hFontTitle $hFontSmall "正在卸载 ${APP_NAME}…" "$PLUGINSDIR\app.ico"
+  ModernControls::ProgressPage /NOUNLOAD $Dialog $HWNDPARENT $Dpi $IsDark $hFontTitle $hFontSmall "正在卸载 ${APP_NAME}…" "$PLUGINSDIR\app.ico" "正在准备…"
 FunctionEnd
 
 Function un.DonePageCreate
@@ -918,6 +937,7 @@ StrCpy $InstallFinished 1
   !insertmacro Primary 228 "关闭" un.OnDoneClick
   GetFunctionAddress $0 un.EnableDoneClose
   nsDialogs::CreateTimer $0 50
+  ModernControls::CaptionButtons /NOUNLOAD $Dialog $HWNDPARENT $Dpi $IsDark $hFontSmall
   nsDialogs::Show
 FunctionEnd
 
