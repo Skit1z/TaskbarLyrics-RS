@@ -295,7 +295,25 @@ static LRESULT CALLBACK page_hide_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
     }
     return DefSubclassProc(hwnd, msg, wp, lp);
 }
-typedef struct { int dpi; } DragInfo;
+typedef struct { int dpi; HWND host; COLORREF border; } DragInfo;
+typedef struct { int dpi; } HostDrag;
+static LRESULT CALLBACK host_drag_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR data) {
+    HostDrag *drag = (HostDrag *)data;
+    if (msg == WM_NCDESTROY) {
+        RemoveWindowSubclass(hwnd, host_drag_proc, id);
+        HeapFree(GetProcessHeap(), 0, drag);
+        return DefSubclassProc(hwnd, msg, wp, lp);
+    }
+    if (msg == WM_NCHITTEST) {
+        POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
+        RECT rc;
+        ScreenToClient(hwnd, &pt);
+        GetClientRect(hwnd, &rc);
+        /* Drag strip: top band minus the embedded caption buttons (right 138 design px). */
+        if (pt.y >= 0 && pt.y < MulDiv(36, drag->dpi, 96) && pt.x < rc.right - MulDiv(138, drag->dpi, 96)) return HTCAPTION;
+    }
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
 static LRESULT CALLBACK page_drag_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR data) {
     DragInfo *drag = (DragInfo *)data;
     if (msg == WM_NCDESTROY) {
@@ -303,10 +321,35 @@ static LRESULT CALLBACK page_drag_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         HeapFree(GetProcessHeap(), 0, drag);
         return DefSubclassProc(hwnd, msg, wp, lp);
     }
+    if (msg == WM_ERASEBKGND) {
+        LRESULT result = DefSubclassProc(hwnd, msg, wp, lp);
+        RECT rc; HDC dc = (HDC)wp; HPEN pen, oldpen; HGDIOBJ oldbrush;
+        GetClientRect(hwnd, &rc);
+        pen = CreatePen(PS_SOLID, 1, drag->border);
+        if (pen) {
+            oldpen = SelectObject(dc, pen);
+            oldbrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+            RoundRect(dc, rc.left, rc.top, rc.right, rc.bottom, MulDiv(24, drag->dpi, 96), MulDiv(24, drag->dpi, 96));
+            SelectObject(dc, oldbrush);
+            SelectObject(dc, oldpen);
+            DeleteObject(pen);
+        }
+        return result;
+    }
+    if (msg == WM_NCLBUTTONDOWN && wp == HTCAPTION && drag->host && drag->host != hwnd) {
+        /* Fallback: forward a caption click that lands on the child page to the host. */
+        ReleaseCapture();
+        SendMessageW(drag->host, WM_NCLBUTTONDOWN, HTCAPTION, lp);
+        return 0;
+    }
     if (msg == WM_NCHITTEST) {
         POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
+        RECT rc;
         ScreenToClient(hwnd, &pt);
-        if (pt.y >= 0 && pt.y < MulDiv(36, drag->dpi, 96)) return HTCAPTION;
+        GetClientRect(hwnd, &rc);
+        /* Pass strip hits through to the host window: the system then starts
+           the move loop on the top-level window, not on this child page. */
+        if (pt.y >= 0 && pt.y < MulDiv(36, drag->dpi, 96) && pt.x < rc.right - MulDiv(138, drag->dpi, 96)) return HTTRANSPARENT;
     }
     return DefSubclassProc(hwnd, msg, wp, lp);
 }
@@ -316,7 +359,6 @@ static void add_caption_buttons(HWND page, HWND host, int dpi, int dark, HFONT f
     COLORREF hover_plain = dark ? RGB(58,59,69) : RGB(220,223,230);
     const WCHAR *glyphs[3] = { L"\u2014", L"\u25a1", L"\u00d7" };
     int i;
-    (void)host;
     for (i = 0; i < 3; i++) {
         Style *style = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(Style));
         HWND btn;
@@ -340,7 +382,19 @@ static void add_caption_buttons(HWND page, HWND host, int dpi, int dark, HFONT f
         DragInfo *drag = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(DragInfo));
         if (drag) {
             drag->dpi = dpi;
+            drag->host = host;
+            drag->border = dark ? RGB(66, 68, 82) : RGB(206, 211, 220);
             if (!SetWindowSubclass(page, page_drag_proc, 4, (DWORD_PTR)drag)) HeapFree(GetProcessHeap(), 0, drag);
+        }
+        if (host && host != page) {
+            HostDrag *hdrag = NULL;
+            if (!GetWindowSubclass(host, host_drag_proc, 5, (DWORD_PTR *)&hdrag)) {
+                hdrag = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(HostDrag));
+                if (hdrag) {
+                    hdrag->dpi = dpi;
+                    if (!SetWindowSubclass(host, host_drag_proc, 5, (DWORD_PTR)hdrag)) HeapFree(GetProcessHeap(), 0, hdrag);
+                }
+            }
         }
     }
 }
@@ -364,7 +418,9 @@ __declspec(dllexport) void __cdecl Captionless(HWND parent, int capacity, WCHAR 
     center_y = (before.top + before.bottom) / 2;
     style = GetWindowLongPtrW(host, GWL_STYLE);
     style &= ~(WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX);
-    style |= WS_POPUP | WS_BORDER;
+    /* No WS_BORDER: its 1px system frame is a hard black line around the card.
+       The page subclass paints a subtle themed border instead. */
+    style |= WS_POPUP;
     rc.left = 0; rc.top = 0;
     rc.right = MulDiv(500, dpi, 96);
     rc.bottom = MulDiv(360, dpi, 96);
