@@ -1,6 +1,13 @@
 //! Floating window placement, gestures, and companion controls.
 use super::*;
 
+/// 左键在浮窗手势中的按住状态：按住继续手势，松开时落盘结束。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PointerHeld {
+    Held,
+    Released,
+}
+
 impl LyricOverlay {
     pub(super) fn sync_floating_lock(&mut self) {
         let global_lock = config::peek(|cfg| cfg.floating_locked);
@@ -11,11 +18,11 @@ impl LyricOverlay {
         if crate::floating_lock::take_floating_unlock(self.lyrics_title()) {
             self.floating_lock_override = Some(false);
         }
-        crate::floating_lock::sync_for(self.lyrics_title(), self.overlay_shown, self.device_scale,
-            Some(self.is_floating_locked()));
+        crate::floating_lock::sync_for(self.lyrics_title(), if self.overlay_shown { overlay::Visibility::Visible } else { overlay::Visibility::Hidden }, self.device_scale,
+            if self.is_floating_locked() { crate::floating_lock::FloatingLockOverride::Locked } else { crate::floating_lock::FloatingLockOverride::Unlocked });
     }
 
-    pub(super) fn sync_floating_hover(&mut self) {
+    pub(super) fn sync_floating_hover(&mut self, cx: &gpui::App) {
         let enabled = self.overlay_shown && !self.is_floating_locked()
             && config::peek(|c| c.floating_mode && c.enable_floating_control_panel);
         let hovered = enabled && overlay::pointer_over_floating_group(
@@ -29,9 +36,9 @@ impl LyricOverlay {
         if !enabled || (self.drag.is_none() && self.resize.is_none() && self.floating_seek.is_none()
             && now.duration_since(self.floating_hover_changed) >= Duration::from_millis(200))
         {
-            let immediate = !enabled || settings::system_reduces_motion();
+            let immediate = !enabled || crate::motion::reduces_motion(cx);
             let target = if hovered { 1.0 } else { 0.0 };
-            self.floating_panel_fade.target(target, 180, Easing::EaseOut, now, immediate);
+            self.floating_panel_fade.target(target, 180, Easing::EaseOut, now, if immediate { TargetTiming::Immediate } else { TargetTiming::Animated });
             let expanded = hovered || self.floating_panel_fade.active(now);
             if self.floating_expanded != expanded {
                 self.floating_expanded = expanded;
@@ -79,11 +86,13 @@ impl LyricOverlay {
             return false;
         }
         let (x, y) = cursor_screen();
-        let held = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0;
-        self.tick_floating_gesture_at(window, cx, x, y, held)
+        // SAFETY: GetAsyncKeyState takes only a virtual-key code by value and reports global key state without touching any memory owned by this process.
+        let held = unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) } < 0;
+        self.tick_floating_gesture_at(window, cx, x, y, if held { PointerHeld::Held } else { PointerHeld::Released })
     }
 
-    pub(super) fn tick_floating_gesture_at(&mut self, window: &mut Window, cx: &mut Context<Self>, x: f32, y: f32, held: bool) -> bool {
+    pub(super) fn tick_floating_gesture_at(&mut self, window: &mut Window, cx: &mut Context<Self>, x: f32, y: f32, held: PointerHeld) -> bool {
+        let held = matches!(held, PointerHeld::Held);
         if held && self.floating_gesture_cursor == Some((x, y)) {
             return self.drag.is_some() || self.resize.is_some();
         }
@@ -159,7 +168,8 @@ impl LyricOverlay {
             || self.track.as_ref().is_none_or(|track| track.key() != seek.track) { return; }
         let (x, _) = cursor_screen();
         seek.position = seek_position(x - seek.left, seek.width, seek.duration).unwrap_or(seek.position);
-        if unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0 {
+        // SAFETY: GetAsyncKeyState only reads the global state of the left mouse button from the virtual-key code and dereferences nothing.
+        if unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) } < 0 {
             self.floating_seek = Some(seek);
         } else {
             SEEK_MS.store(seek.position as i64, Ordering::SeqCst);
@@ -296,7 +306,7 @@ impl LyricOverlay {
                     child.floating_expanded = true;
                     child.floating_panel_fade = Motion::new(1.0);
                 } else {
-                    child.sync_floating_hover();
+                    child.sync_floating_hover(cx);
                 }
                 child.sync_floating_seek();
                 if show {
@@ -308,7 +318,7 @@ impl LyricOverlay {
                     if !child.floating_gesture_running { child.apply_floating_layer(); }
                     child.notify_visible(cx);
                 }
-                if changed && !show { overlay::set_visible(child.lyrics_title(), false); }
+                if changed && !show { overlay::set_visible(child.lyrics_title(), overlay::Visibility::Hidden); }
                 child.sync_floating_lock();
                 child.config_revision = revision;
                 child.sync_background_foreground(cx);
@@ -332,9 +342,10 @@ impl LyricOverlay {
     pub(super) fn apply_floating_layer(&self) {
         use config::FloatingWindowLayer;
         let layer = config::peek(config::Config::floating_layer);
-        overlay::apply_topmost_policy(self.lyrics_title(),
-            layer != FloatingWindowLayer::Fullscreen && overlay::fullscreen_app_on_monitor_of(self.lyrics_title()),
-            layer == FloatingWindowLayer::Desktop);
+        overlay::apply_topmost_policy(self.lyrics_title(), overlay::TopmostInputs {
+            fullscreen: layer != FloatingWindowLayer::Fullscreen && overlay::fullscreen_app_on_monitor_of(self.lyrics_title()),
+            desktop_layer: layer == FloatingWindowLayer::Desktop,
+        });
     }
 
     pub(super) fn lyrics_title(&self) -> &str {
@@ -404,7 +415,7 @@ impl LyricOverlay {
                         let first = self.floating_window_bounds.is_none();
                         self.floating_window_bounds = Some(target);
                         let _ = handle.update(cx, |_, window, cx| window.bounds_changed(cx));
-                        if first { overlay::set_visible(&title, true); }
+                        if first { overlay::set_visible(&title, overlay::Visibility::Visible); }
                     }
                 if let Some(controls) = overlay::own_window(&title) {
                     overlay::order_floating_controls(controls, owner);
@@ -421,7 +432,7 @@ impl LyricOverlay {
         }
 
         if self.floating_material.is_none() && !self.floating_material_unavailable {
-            match crate::material::Material::new(material_light, true, scale) {
+            match crate::material::Material::new(crate::material::MaterialInputs { light: material_light, floating: true }, scale) {
                 Ok(material) => self.floating_material = Some(material),
                 Err(error) => {
                     self.floating_material_unavailable = true;
@@ -443,7 +454,7 @@ impl LyricOverlay {
             self.sync_floating_grip(grip, anchor, cx);
         }
         let ready = self.floating_material.as_ref().is_some_and(|material| {
-            material.configure(material_light, true).is_ok()
+            material.configure(crate::material::MaterialInputs { light: material_light, floating: true }).is_ok()
                 && material.update_bounds(owner, rect, material_opacity, scale).is_ok()
         });
         if self.floating_material_ready != ready {
@@ -465,7 +476,7 @@ impl LyricOverlay {
                 let first = self.floating_grip_bounds.is_none();
                 self.floating_grip_bounds = Some(bounds);
                 let _ = handle.update(cx, |_, window, cx| window.bounds_changed(cx));
-                if first { overlay::set_visible(&title, true); }
+                if first { overlay::set_visible(&title, overlay::Visibility::Visible); }
             }
             if let Some(grip) = overlay::own_window(&title) {
                 overlay::order_floating_controls(grip, anchor);
@@ -517,6 +528,8 @@ struct FloatingControlsData {
     seek_bounds: std::rc::Rc<std::cell::Cell<Option<Bounds<gpui::Pixels>>>>,
     opacity: f32,
     material: bool,
+    /// move 把手拖拽中：光标 ClosedHand 且圆点 alpha 区别于静止态。
+    dragging: bool,
 }
 
 enum FloatingAction {
@@ -537,6 +550,7 @@ impl LyricOverlay {
             seek_bounds: self.floating_seek_bounds.clone(),
             opacity: self.floating_panel_fade.value(Instant::now()),
             material: self.floating_material_ready,
+            dragging: self.drag.is_some(),
         }
     }
 
@@ -584,14 +598,17 @@ impl<Owner: 'static> FloatingControlsWindow<Owner> {
         ] {
             let width = if narrow { if cmd == 1 { 28.0 } else { 20.0 } }
                 else if cmd == 1 { 36.0 } else { 32.0 };
+            // 窄宽时图标钳到按钮内宽 min(22, 按钮宽-4)。
+            let icon_size = 22.0_f32.min(width - 4.0);
             buttons = buttons.child(gpui::div().id(format!("floating-media-{cmd}"))
                 .w(px(width)).h(px(if narrow { 28.0 } else { 36.0 }))
                 .role(gpui::Role::Button).aria_label(crate::i18n::text(label))
                 .rounded_full().flex().items_center().justify_center()
                 .bg(rgba(if cmd == 1 { (button << 8) | 0xFF } else { 0 }))
+                .hover(|s| s.opacity(0.7))
                 .when(track.is_some(), |button| button.cursor_pointer()
                     .on_click(move |_, _, _| { MEDIA_CMD.store(cmd, Ordering::SeqCst); }))
-                .child(gpui::svg().path(glyph).size(px(22.0))
+                .child(gpui::svg().path(glyph).size(px(icon_size))
                     .text_color(rgb(if cmd == 1 { button_text } else { text }))));
         }
 
@@ -632,9 +649,12 @@ impl<Owner: 'static> FloatingControlsWindow<Owner> {
                 }
             }).size_full());
 
+        // 拖拽态：ClosedHand（grabbing）光标 + 圆点全不透明；静止态 OpenHand + 0xAD（与 resize 把手三态同家族）。
+        let grip_alpha = if self.data.dragging { 0xFFu32 } else { 0xAD };
         let grip = gpui::div().id("floating-move-grip").flex_none().w(px(18.0)).h(px(33.0))
             .cursor(gpui::CursorStyle::OpenHand)
-            .on_hover(|hovered, _, _| crate::overlay::set_move_cursor_hover(*hovered))
+            .when(self.data.dragging, |d| d.cursor(gpui::CursorStyle::ClosedHand))
+            .on_hover(|hovered, _, _| crate::overlay::set_move_cursor_hover(if *hovered { crate::overlay::Hover::Hovered } else { crate::overlay::Hover::Unhovered }))
             .on_mouse_down(MouseButton::Left, {
                 let source = self.source.clone();
                 move |_, _, cx| {
@@ -647,7 +667,7 @@ impl<Owner: 'static> FloatingControlsWindow<Owner> {
                 for row in 0..5 {
                     for col in 0..2 {
                         let origin = bounds.origin + point(px(col as f32 * 8.0), px(1.0 + row as f32 * 7.25));
-                        window.paint_quad(gpui::fill(Bounds::new(origin, size(px(2.0), px(2.0))), rgba((subtle << 8) | 0xAD)).corner_radii(px(1.0)));
+                        window.paint_quad(gpui::fill(Bounds::new(origin, size(px(2.0), px(2.0))), rgba((subtle << 8) | grip_alpha)).corner_radii(px(1.0)));
                     }
                 }
             }).size_full());

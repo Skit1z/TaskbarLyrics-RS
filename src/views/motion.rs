@@ -1,6 +1,31 @@
 //! Small reversible transitions. New targets start at the sampled value.
 use std::time::{Duration, Instant};
 
+/// 系统级减动效（SPI_GETCLIENTAREAANIMATION）：本实现自 settings.rs 复制，为单一数据源。
+pub(crate) fn system_reduces_motion() -> bool {
+    use windows_core::BOOL;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    };
+
+    let mut enabled = BOOL(1);
+    // SAFETY: `enabled` is a live stack-local BOOL handed to the call as its out-parameter, which is exactly the DWORD buffer SPI_GETCLIENTAREAANIMATION writes.
+    let _ = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&mut enabled as *mut BOOL).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    !enabled.as_bool()
+}
+
+/// 减动效单一判定：GPUI 应用标志或系统动画开关关闭任一成立即减动效。
+pub(crate) fn reduces_motion(cx: &gpui_kit::App) -> bool {
+    cx.reduce_motion() || system_reduces_motion()
+}
+
 /// Staged roll opacities from the original Web presentation.
 /// `currentLineRestOpacity` / `leavingLineOpacity` / `transitionBaseNextOpacity`.
 pub const CURRENT_REST_OPACITY: f32 = 0.98;
@@ -13,6 +38,17 @@ pub const FADE_IN_SPAN: f32 = 0.72;
 
 #[derive(Clone, Copy)]
 pub enum Easing { Linear, EaseOut }
+
+/// 动画目标的计时方式：立即落位或按时长过渡。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TargetTiming { Immediate, Animated }
+
+impl From<bool> for TargetTiming {
+    // ohmyrust:allow RAW_BOOL_PARAM reason="From<bool> 是 std From trait 要求的签名，bool 在此一次性映射为 TargetTiming（设置页仍有 bool 调用点经此适配）"
+    fn from(immediate: bool) -> Self {
+        if immediate { Self::Immediate } else { Self::Animated }
+    }
+}
 
 pub fn ease_out_cubic(t: f32) -> f32 {
     let x = 1.0 - t.clamp(0.0, 1.0);
@@ -64,7 +100,8 @@ impl Motion {
         self.from + (self.to - self.from) * t
     }
 
-    pub fn target(&mut self, to: f32, ms: u64, easing: Easing, now: Instant, immediate: bool) {
+    pub fn target(&mut self, to: f32, ms: u64, easing: Easing, now: Instant, immediate: impl Into<TargetTiming>) {
+        let immediate = matches!(immediate.into(), TargetTiming::Immediate);
         if self.to == to && !immediate { return; }
         self.from = self.value(now);
         self.to = to;
@@ -86,10 +123,10 @@ mod tests {
     fn hover_reversal_samples_current_opacity_without_flashing() {
         let now = Instant::now();
         let mut motion = Motion::new(0.0);
-        motion.target(1.0, 200, Easing::Linear, now, false);
+        motion.target(1.0, 200, Easing::Linear, now, TargetTiming::Animated);
         let middle = now + Duration::from_millis(80);
         assert!((motion.value(middle) - 0.4).abs() < 0.001);
-        motion.target(0.0, 180, Easing::Linear, middle, false);
+        motion.target(0.0, 180, Easing::Linear, middle, TargetTiming::Animated);
         assert!((motion.value(middle) - 0.4).abs() < 0.001);
         assert!(motion.value(middle + Duration::from_millis(90)) < 0.4);
         assert_eq!(motion.value(middle + Duration::from_millis(180)), 0.0);
@@ -99,10 +136,10 @@ mod tests {
     fn repeated_target_does_not_restart_and_reduced_motion_finishes_immediately() {
         let now = Instant::now();
         let mut motion = Motion::new(0.0);
-        motion.target(1.0, 180, Easing::EaseOut, now, false);
-        motion.target(1.0, 180, Easing::EaseOut, now + Duration::from_millis(100), false);
+        motion.target(1.0, 180, Easing::EaseOut, now, TargetTiming::Animated);
+        motion.target(1.0, 180, Easing::EaseOut, now + Duration::from_millis(100), TargetTiming::Animated);
         assert!(!motion.active(now + Duration::from_millis(180)));
-        motion.target(0.0, 180, Easing::EaseOut, now, true);
+        motion.target(0.0, 180, Easing::EaseOut, now, TargetTiming::Immediate);
         assert_eq!(motion.value(now), 0.0);
         assert!(!motion.active(now));
     }

@@ -661,7 +661,7 @@ fn base64_decode(input: &str) -> Option<Vec<u8>> {
             b' ' | b'\r' | b'\n' | b'\t' => continue,
             _ => return None,
         };
-        acc = (acc << 6) | value as u32;
+        acc = (acc << 6) | u32::from(value);
         bits += 6;
         if bits >= 8 {
             bits -= 8;

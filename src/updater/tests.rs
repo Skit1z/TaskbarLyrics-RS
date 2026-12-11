@@ -23,18 +23,23 @@ fn temp_dir(label: &str) -> PathBuf {
         nanos(),
         id
     ));
-    fs::create_dir_all(&path).expect("create temp dir");
+    let created = fs::create_dir_all(&path);
+    assert!(created.is_ok(), "create temp dir {path:?}: {created:?}");
     path
 }
 
-fn prepared_fixture(package: PathBuf, executable: PathBuf) -> PreparedDownload {
+fn fixture_info_json() -> serde_json::Value {
+    serde_json::json!({
+        "version": "9.9.9", "tag": "v9.9.9", "current_version": "0.4.0",
+        "release_url": "https://example.com/release", "asset_name": "update.zip",
+        "download_url": "https://example.com/update.zip", "digest": null,
+        "size": 3, "has_update": true
+    })
+}
+
+fn prepared_fixture(info: UpdateInfo, package: PathBuf, executable: PathBuf) -> PreparedDownload {
     PreparedDownload {
-        info: serde_json::from_value(serde_json::json!({
-            "version": "9.9.9", "tag": "v9.9.9", "current_version": "0.4.0",
-            "release_url": "https://example.com/release", "asset_name": "update.zip",
-            "download_url": "https://example.com/update.zip", "digest": null,
-            "size": 3, "has_update": true
-        })).unwrap(),
+        info,
         package, executable, digest: sha256_hex(b"abc"),
     }
 }
@@ -47,7 +52,8 @@ fn prepared_updates_recheck_hash_version_and_installation_before_install() {
     let package = downloads.join("update.exe");
     fs::write(&package, b"abc").unwrap();
     let executable = root.join("app with spaces").join("taskbar-lyrics-rs.exe");
-    let pending = prepared_fixture(package.clone(), executable.clone());
+    let info = serde_json::from_value::<UpdateInfo>(fixture_info_json()).unwrap();
+    let pending = prepared_fixture(info, package.clone(), executable.clone());
     prepared_package_valid(&pending, &downloads, "0.4.0", &executable).unwrap();
     assert!(prepared_package_valid(&pending, &downloads, "9.9.9", &executable).is_err());
     assert!(prepared_package_valid(&pending, &downloads, "0.4.0", &root.join("other.exe")).is_err());
@@ -64,7 +70,8 @@ fn prepared_updates_cannot_run_a_package_outside_the_download_cache() {
     let package = root.join("outside.exe");
     fs::write(&package, b"abc").unwrap();
     let executable = root.join("app.exe");
-    let pending = prepared_fixture(package, executable.clone());
+    let info = serde_json::from_value::<UpdateInfo>(fixture_info_json()).unwrap();
+    let pending = prepared_fixture(info, package, executable.clone());
     assert!(prepared_package_valid(&pending, &downloads, "0.4.0", &executable).is_err());
     fs::remove_dir_all(root).unwrap();
 }

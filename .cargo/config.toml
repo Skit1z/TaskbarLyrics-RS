@@ -6,3 +6,16 @@ registry = "sparse+https://rsproxy.cn/index/"
 
 [net]
 git-fetch-with-cli = true
+
+# MSVC 目标改用 rustc 自带的 rust-lld 链接（链接大二进制通常快于 link.exe）；
+# 仅作用于 x86_64-pc-windows-msvc，GNU 目标不受影响。链接异常时删除本节即可回退。
+# 注意：环境变量 RUSTFLAGS 会覆盖本节设置。
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "linker=rust-lld"]
+
+# 本机 cargo 构建脚本的子进程无法写入系统 %TEMP%（返回拒绝访问），
+# MSVC 的 c1 后端需要 TMP 创建调试记录临时文件，否则报 D8050。
+# 将 TMP/TEMP 重定向到工作区 target 目录（cargo 运行构建脚本前已创建）。
+[env]
+TMP = { value = "target", relative = true }
+TEMP = { value = "target", relative = true }

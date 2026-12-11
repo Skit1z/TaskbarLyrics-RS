@@ -149,22 +149,28 @@ fn query_shell_app_windows(app_id: &str) -> Option<ResolvedShellApp> {
         SIIGBF_ICONONLY,
     };
 
+    // SAFETY: CoInitializeEx takes an optional reserved pointer and an apartment flag, performs no pointer writes, and its RPC_E_CHANGED_MODE result is irrelevant when the thread is already initialized.
     let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
     let apps_folder_path = format!("shell:AppsFolder\\{app_id}");
+    // SAFETY: The parsing name is a temporary HSTRING that stays alive for the call, the bind context is None, and the returned reference-counted IShellItem is owned; failure folds into None.
     let item: Option<IShellItem> = unsafe {
         SHCreateItemFromParsingName(&HSTRING::from(&apps_folder_path), None).ok()
     };
     let is_apps_folder = item.is_some();
     let item = item.or_else(|| {
         let exe_path = resolve_process_exe_path(app_id)?;
+        // SAFETY: Same contract as the call above: the HSTRING temporary is valid for the duration of the call, no bind context is passed, and any error is folded into None before the item is used.
         unsafe { SHCreateItemFromParsingName(&HSTRING::from(&exe_path), None).ok() }
     })?;
 
     let display_name = if is_apps_folder {
+        // SAFETY: item is a live IShellItem obtained above, and GetDisplayName returns ownership of its PWSTR through a Result, so no uninitialized output is ever read.
         unsafe { item.GetDisplayName(SIGDN_NORMALDISPLAY) }
             .ok()
             .map(|pw: PWSTR| {
+                // SAFETY: The PWSTR comes from a successful GetDisplayName and is a NUL-terminated COM-allocated string that stays alive until the CoTaskMemFree call below.
                 let s = unsafe { pw.to_string() }.unwrap_or_default();
+                // SAFETY: The pointer was allocated by the shell with CoTaskMemAlloc, is freed exactly once here, and is never dereferenced or reused after this line.
                 unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(pw.0.cast())) };
                 s.trim().to_string()
             })
@@ -177,6 +183,7 @@ fn query_shell_app_windows(app_id: &str) -> Option<ResolvedShellApp> {
         .cast::<IShellItemImageFactory>()
         .ok()
         .and_then(|factory| {
+            // SAFETY: factory is a live IShellItemImageFactory cloned by cast, the SIZE is passed by value, and the returned HBITMAP is owned by the caller and handed to hbitmap_to_png for disposal.
             unsafe { factory.GetImage(SIZE { cx: 64, cy: 64 }, SIIGBF_ICONONLY) }.ok()
         })
         .and_then(hbitmap_to_png);
@@ -214,12 +221,14 @@ fn resolve_process_exe_path(app_id: &str) -> Option<String> {
     }
     let target_exe = format!("{}.exe", stem.to_ascii_lowercase());
 
+    // SAFETY: CreateToolhelp32Snapshot takes only scalar arguments and returns a snapshot handle; failure yields an invalid handle that .ok()? discards before the handle is used.
     let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.ok()?;
     let mut entry = PROCESSENTRY32W {
         dwSize: size_of::<PROCESSENTRY32W>() as u32,
         ..Default::default()
     };
     let mut found = None;
+    // SAFETY: snap is the live snapshot handle and entry is a stack PROCESSENTRY32W whose dwSize field is pre-set to its own size, which is what Process32FirstW requires.
     let mut has_entry = unsafe { Process32FirstW(snap, &mut entry) }.is_ok();
     while has_entry {
         let len = entry
@@ -230,10 +239,12 @@ fn resolve_process_exe_path(app_id: &str) -> Option<String> {
         let exe_name = String::from_utf16_lossy(&entry.szExeFile[..len]).to_ascii_lowercase();
         if exe_name == target_exe {
             if let Ok(proc_handle) =
+                // SAFETY: OpenProcess takes only scalar arguments taken from the snapshot record; it may fail for protected processes, and that failure is matched by the Ok/Err check wrapping it.
                 unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, entry.th32ProcessID) }
             {
                 let mut buf = [0u16; 1024];
                 let mut size = buf.len() as u32;
+                // SAFETY: buf is a 1024-element stack array whose capacity is stored in size, so the callee writes at most that many u16 units and NUL-terminates inside the buffer.
                 let ok = unsafe {
                     QueryFullProcessImageNameW(
                         proc_handle,
@@ -243,6 +254,7 @@ fn resolve_process_exe_path(app_id: &str) -> Option<String> {
                     )
                 }
                 .is_ok();
+                // SAFETY: proc_handle was opened by the successful OpenProcess above and is not used afterwards, so the handle is closed exactly once with no other owner.
                 let _ = unsafe { CloseHandle(proc_handle) };
                 if ok && size > 0 {
                     found = Some(String::from_utf16_lossy(&buf[..size as usize]));
@@ -250,8 +262,10 @@ fn resolve_process_exe_path(app_id: &str) -> Option<String> {
                 }
             }
         }
+        // SAFETY: snap is still open and entry keeps dwSize equal to size_of::<PROCESSENTRY32W>(), so the callee writes only within that stack record.
         has_entry = unsafe { Process32NextW(snap, &mut entry) }.is_ok();
     }
+    // SAFETY: The snapshot handle was created by CreateToolhelp32Snapshot above and is closed exactly once here after the enumeration loop has finished.
     let _ = unsafe { CloseHandle(snap) };
     found
 }
@@ -264,6 +278,7 @@ fn hbitmap_to_png(hbmp: windows::Win32::Graphics::Gdi::HBITMAP) -> Option<Vec<u8
     };
 
     let mut bmp = BITMAP::default();
+    // SAFETY: bmp is a stack BITMAP and the size passed equals size_of::<BITMAP>(), so GetObjectW writes at most that many bytes into a correctly aligned destination buffer.
     let got = unsafe {
         GetObjectW(
             hbmp.into(),
@@ -271,9 +286,10 @@ fn hbitmap_to_png(hbmp: windows::Win32::Graphics::Gdi::HBITMAP) -> Option<Vec<u8
             Some((&mut bmp as *mut BITMAP).cast()),
         )
     };
-    let w = bmp.bmWidth.clamp(1, 256) as u32;
-    let h = bmp.bmHeight.abs().clamp(1, 256) as u32;
+    let w = u32::try_from(bmp.bmWidth.clamp(1, 256)).unwrap_or(1);
+    let h = u32::try_from(bmp.bmHeight.abs().clamp(1, 256)).unwrap_or(1);
     if got == 0 || bmp.bmWidth <= 0 || bmp.bmHeight == 0 {
+        // SAFETY: hbmp is the HBITMAP produced by IShellItemImageFactory::GetImage and owned by this function, so deleting it on the early-return path is that single owner releasing it.
         let _ = unsafe { DeleteObject(hbmp.into()) };
         return None;
     }
@@ -281,8 +297,8 @@ fn hbitmap_to_png(hbmp: windows::Win32::Graphics::Gdi::HBITMAP) -> Option<Vec<u8
     let mut bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: w as i32,
-            biHeight: -(h as i32), // top-down
+            biWidth: i32::try_from(w).unwrap_or(1),
+            biHeight: -i32::try_from(h).unwrap_or(1), // top-down
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB.0,
@@ -290,9 +306,11 @@ fn hbitmap_to_png(hbmp: windows::Win32::Graphics::Gdi::HBITMAP) -> Option<Vec<u8
         },
         ..Default::default()
     };
-    let mut bgra = vec![0u8; (w * h * 4) as usize];
+    let mut bgra = vec![0u8; usize::try_from(w * h * 4).unwrap_or(0)];
+    // SAFETY: CreateCompatibleDC takes only an optional source DC and returns a fresh DC handle; an invalid result is detected by is_invalid() before the handle is used at all.
     let hdc = unsafe { CreateCompatibleDC(None) };
     let lines = if !hdc.is_invalid() {
+        // SAFETY: bgra holds exactly w*h*4 bytes as declared by the 32-bpp top-down BITMAPINFOHEADER, hdc is verified non-invalid, and hbmp stays alive until after the conversion.
         unsafe {
             GetDIBits(
                 hdc,
@@ -308,8 +326,10 @@ fn hbitmap_to_png(hbmp: windows::Win32::Graphics::Gdi::HBITMAP) -> Option<Vec<u8
         0
     };
     if !hdc.is_invalid() {
+        // SAFETY: hdc was created by CreateCompatibleDC above, is checked for validity, and is not used after this point, so it is released exactly once.
         let _ = unsafe { DeleteDC(hdc) };
     }
+    // SAFETY: hbmp is still owned by this function after GetDIBits has finished reading it, and this is the only deletion on the success path.
     let _ = unsafe { DeleteObject(hbmp.into()) };
     if lines == 0 {
         return None;
@@ -359,14 +379,16 @@ impl AssetSource for PanelAssets {
 }
 
 /// Set both caption and Alt-Tab/taskbar icons from the executable's embedded resource.
+#[expect(clippy::manual_dangling_ptr, reason = "1 是 MAKEINTRESOURCE 资源 ID 而非空指针，改 dangling() 会导致图标加载失败")]
 pub fn apply_native_icon(hwnd: windows::Win32::Foundation::HWND) {
     use std::sync::{Mutex, OnceLock};
     use windows::core::PCWSTR;
     use windows::Win32::{Foundation::*, System::LibraryLoader::GetModuleHandleW, UI::WindowsAndMessaging::*};
     static ICONS: OnceLock<(isize, isize)> = OnceLock::new();
     static ASSIGNED: Mutex<Vec<isize>> = Mutex::new(Vec::new());
-    let mut assigned = ASSIGNED.lock().unwrap();
+    let mut assigned = ASSIGNED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if assigned.contains(&(hwnd.0 as isize)) { return; }
+    // SAFETY: The closure only calls Win32 loaders that return owned HICON or HINSTANCE values: the module handle is for this process, MAKEINTRESOURCE(1) is a constant id, and the icons are cached for the process lifetime.
     let (small, big) = *ICONS.get_or_init(|| unsafe {
         let Ok(module) = GetModuleHandleW(None) else { return (0,0); };
         // build.rs 把 app-icon.ico 以资源 ID 1 嵌入；MAKEINTRESOURCE(1) 才能加载到图标组。
@@ -375,6 +397,7 @@ pub fn apply_native_icon(hwnd: windows::Win32::Foundation::HWND) {
         (load(GetSystemMetrics(SM_CXSMICON)), load(GetSystemMetrics(SM_CXICON)))
     });
     if small == 0 || big == 0 { return; }
+    // SAFETY: hwnd is the caller's live window and both icon handles come from LoadImageW and are retained in ICONS, so the WM_SETICON messages receive valid handles and no borrowed pointers.
     unsafe {
         SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(small)));
         SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(big)));

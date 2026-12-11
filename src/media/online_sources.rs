@@ -833,9 +833,9 @@ mod tests {
         let bytes = input.as_bytes();
         let mut out = String::new();
         for chunk in bytes.chunks(3) {
-            let b0 = chunk[0] as u32;
-            let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
-            let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+            let b0 = u32::from(chunk[0]);
+            let b1 = u32::from(chunk.get(1).copied().unwrap_or(0));
+            let b2 = u32::from(chunk.get(2).copied().unwrap_or(0));
             let packed = (b0 << 16) | (b1 << 8) | b2;
             out.push(ALPHABET[((packed >> 18) & 63) as usize] as char);
             out.push(ALPHABET[((packed >> 12) & 63) as usize] as char);

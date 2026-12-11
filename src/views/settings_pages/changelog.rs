@@ -119,13 +119,13 @@ fn group_tag(group: &Group, c: ToolColors) -> AnyElement {
                 .rounded(px(4.0))
                 .bg(rgba((color << 8) | 0x18))
                 .text_color(rgb(color))
-                .text_size(px(10.5))
+                .text_size(px(11.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(crate::i18n::text(group.title.clone())),
         )
         .child(
             div()
-                .text_size(px(10.0))
+                .text_size(px(11.0))
                 .text_color(rgb(c.text_sub))
                 .child(crate::i18n::text(format!("{} 项", group.items.len()))),
         )
@@ -151,7 +151,7 @@ fn change_row(item: &str, c: ToolColors) -> AnyElement {
             div()
                 .flex_1()
                 .min_w_0()
-                .text_size(px(11.5))
+                .text_size(px(12.0))
                 .line_height(px(18.0))
                 .text_color(rgb(c.text_main))
                 .child(item.to_owned()),
@@ -159,7 +159,14 @@ fn change_row(item: &str, c: ToolColors) -> AnyElement {
         .into_any_element()
 }
 
-fn release_card(release: &Release, latest: bool, c: ToolColors) -> AnyElement {
+/// 发布卡片是否为最新版。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReleaseRecency {
+    Latest,
+    Previous,
+}
+
+fn release_card(release: &Release, recency: ReleaseRecency, c: ToolColors) -> AnyElement {
     let mut body = div().flex().flex_col().gap(px(10.0));
     for group in &release.groups {
         body = body.child(
@@ -182,7 +189,7 @@ fn release_card(release: &Release, latest: bool, c: ToolColors) -> AnyElement {
                 .font_weight(FontWeight::BOLD)
                 .child(release.version.clone()),
         );
-    if latest {
+    if recency == ReleaseRecency::Latest {
         version_row = version_row.child(
             div()
                 .px(px(6.0))
@@ -213,7 +220,7 @@ fn release_card(release: &Release, latest: bool, c: ToolColors) -> AnyElement {
                 .child(version_row)
                 .child(
                     div()
-                        .text_size(px(10.5))
+                        .text_size(px(11.0))
                         .text_color(rgb(c.text_sub))
                         .child(release.date.clone()),
                 ),
@@ -274,7 +281,7 @@ pub(super) fn open(
         for (index, release) in releases.iter().enumerate() {
             content = content.child(release_card(
                 release,
-                latest.as_deref() == Some(release.version.as_str()) && index == 0,
+                if latest.as_deref() == Some(release.version.as_str()) && index == 0 { ReleaseRecency::Latest } else { ReleaseRecency::Previous },
                 c,
             ));
         }
@@ -286,8 +293,8 @@ pub(super) fn open(
             .flex()
             .items_center()
             .justify_center()
-            .w(px(26.0))
-            .h(px(26.0))
+            .w(px(32.0))
+            .h(px(32.0))
             .rounded(px(6.0))
             .text_color(rgb(c.text_sub))
             .hover(|style| style.bg(rgba(c.sidebar_item_hover)).text_color(rgb(c.text_main)))

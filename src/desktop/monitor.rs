@@ -71,7 +71,7 @@ impl Render for MonitorWindow {
             .w_full()
             .bg(rgb(0x0A0A0A))
             .p_3()
-            .font_family("Consolas")
+            .font_family(crate::fonts::family())
             .text_size(px(12.0))
             .text_color(rgb(FG));
 
@@ -137,7 +137,7 @@ fn row(label: &str, value: &str, color: u32) -> gpui::AnyElement {
                 .text_color(rgb(0x64748B))
                 .child(crate::i18n::text(label)),
         )
-        .child(gpui::div().text_color(rgb(color)).child(value.to_string()))
+        .child(gpui::div().font_family("Consolas").text_color(rgb(color)).child(value.to_string()))
         .into_any_element()
 }
 
@@ -147,11 +147,12 @@ static mut MONITOR_HANDLE: Option<gpui::AnyWindowHandle> = None;
 pub fn toggle_window(cx: &mut gpui::App) {
     // SAFETY: 仅 gpui 主线程触碰（托盘命令经轮询循环消费）
     let existing = unsafe {
-        #[allow(static_mut_refs)]
+        #[expect(static_mut_refs, reason = "the monitor HANDLE is only read here and copied out before any other thread can update it")]
         MONITOR_HANDLE.as_ref().copied()
     };
     if let Some(handle) = existing {
         if handle.update(cx, |_, window, _| window.remove_window()).is_ok() {
+            // SAFETY: MONITOR_HANDLE is a static mut written only from this main-thread-only function, and the write stores a plain Option value while no other access is in flight.
             unsafe { MONITOR_HANDLE = None };
             MONITOR_OPEN.store(false, Ordering::SeqCst);
             return;
@@ -182,6 +183,7 @@ pub fn toggle_window(cx: &mut gpui::App) {
             win
         })
     }) {
+        // SAFETY: The static mut handle is written here on the gpui main thread, matching the read at the top of this function and the serialization documented on it.
         unsafe { MONITOR_HANDLE = Some(handle.into()) };
         MONITOR_OPEN.store(true, Ordering::SeqCst);
     }

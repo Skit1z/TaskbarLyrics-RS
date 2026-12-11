@@ -41,17 +41,33 @@ pub enum PlaceResult {
     Failed,
 }
 
+/// 窗口显隐意图：显示时不激活窗口，隐藏时直接隐藏。
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Visibility {
+    Visible,
+    Hidden,
+}
+
+/// `place_lyrics` 的放置输入：浮动顶层窗口或嵌入任务栏，以及嵌入失败时是否回退为任务栏贴边窗口。
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct PlacementInputs {
+    pub floating: bool,
+    pub taskbar_fallback: bool,
+}
+
 /// 显示/隐藏标题为 `title` 的窗口（托盘"显示/隐藏歌词"）。
-pub fn set_visible(title: &str, visible: bool) {
+pub fn set_visible(title: &str, visible: Visibility) {
     let Some(hwnd) = find_own_window(title) else { return };
+    // SAFETY: hwnd comes from the cached find_own_window result and is passed by value; ShowWindow reads only Win32 window state and never dereferences Rust memory.
     unsafe {
-        let _ = ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
+        let _ = ShowWindow(hwnd, if visible == Visibility::Visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
     }
 }
 
 /// 显示弹出窗口并重申 `HWND_TOPMOST` Z 序（避免点击任务栏后控制面板被压在后面）。
 pub fn show_topmost(title: &str) {
     let Some(hwnd) = valid_own_window(title) else { return };
+    // SAFETY: hwnd is a validated own-window handle and every other argument is an integer; SetWindowPos touches only Win32 window state and cannot invalidate Rust memory.
     unsafe {
         let _ = SetWindowPos(
             hwnd,
@@ -69,6 +85,7 @@ pub fn show_topmost(title: &str) {
 pub fn retire_window(title: &str) {
     if let Some(hwnd) = find_own_window(title) {
         let key = hwnd.0 as isize;
+        // SAFETY: hwnd is a cached own-process window handle; the calls pass it by value plus a static NUL-terminated UTF-16 literal, so no Rust-owned memory is exposed to Win32.
         unsafe {
             let _ = ShowWindow(hwnd, SW_HIDE);
             let _ = SetWindowTextW(hwnd, windows::core::w!(""));
@@ -88,11 +105,14 @@ pub fn clamp_to_work_area(x: i32, y: i32, w: i32, h: i32) -> (i32, i32) {
 
 pub(crate) fn work_area_at(x: i32, y: i32) -> RECT {
     let center = POINT { x, y };
+    // SAFETY: center is a POINT passed by value and MonitorFromPoint only queries Win32 display state, so no pointer, alignment or lifetime invariant applies to this call.
     let monitor = unsafe { MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST) };
     monitor_info(monitor).map(|info| info.rcWork).unwrap_or_else(|| RECT {
         left: 0,
         top: 0,
+        // SAFETY: GetSystemMetrics takes an integer index by value and returns a cached system metric; it reads no caller memory and cannot violate any Rust aliasing rule.
         right: unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(1),
+        // SAFETY: GetSystemMetrics for the vertical metric likewise only reads a system parameter by index; no caller pointer is involved, so the call has no memory-safety precondition.
         bottom: unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(1),
     })
 }
@@ -108,19 +128,24 @@ pub(crate) fn pointer_over_floating_group(titles: &[&str]) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, WindowFromPoint};
 
     let mut position = POINT::default();
+    // SAFETY: position is a default-initialized stack POINT that stays alive and writable across the call, and GetCursorPos writes exactly one POINT through the pointer it receives.
     if unsafe { GetCursorPos(&mut position) }.is_err() { return false; }
+    // SAFETY: WindowFromPoint accepts the POINT by value and returns a window handle; it dereferences no caller memory, and a null result is checked immediately afterwards.
     let hit = unsafe { WindowFromPoint(position) };
     !hit.0.is_null() && titles.iter().any(|title| valid_own_window(title) == Some(hit))
 }
 
 pub fn overlay_is_visible() -> bool {
+    // SAFETY: hwnd was produced by diagnostic_window from a successful FindWindowW, and IsWindowVisible only queries Win32 window state through the handle value.
     diagnostic_window().is_some_and(|hwnd| unsafe { IsWindowVisible(hwnd) }.as_bool())
 }
 
 fn diagnostic_window() -> Option<HWND> {
     let title = windows::core::HSTRING::from(crate::OVERLAY_TITLE);
+    // SAFETY: title is a local HSTRING whose NUL-terminated UTF-16 buffer is owned and kept alive for the synchronous FindWindowW call, which only reads it as PCWSTR.
     unsafe { FindWindowW(None, &title) }.ok().or_else(|| {
         for (bar, _) in enumerate_taskbars() {
+            // SAFETY: bar is an enumerated taskbar handle and title is the same live HSTRING; both are read-only for this synchronous FindWindowExW lookup and cannot dangle.
             if let Ok(found) = unsafe { FindWindowExW(Some(bar), None, None, &title) } {
                 if !found.0.is_null() {
                     return Some(found);
@@ -132,6 +157,7 @@ fn diagnostic_window() -> Option<HWND> {
 }
 
 pub fn overlay_is_embedded() -> bool {
+    // SAFETY: GetWindowLongPtrW takes the validated window handle and a style index by value and returns a style word without reading or writing any Rust-owned memory.
     diagnostic_window().is_some_and(|hwnd| unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } & WS_CHILD.0 as isize != 0)
 }
 
@@ -141,9 +167,12 @@ pub fn ensure_topmost(title: &str) {
     let Some(hwnd) = find_own_window(title) else { return };
     // A child follows Explorer. Reasserting an unchanged topmost position on
     // every poll forces DWM work and can flash during Alt+Tab transitions.
+    // SAFETY: the handle was validated by find_own_window, and GetWindowLongPtrW only reads a Win32 style word from it, so no Rust reference or allocation is touched.
     if unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } & WS_CHILD.0 as isize != 0
+        // SAFETY: GetWindowLongPtrW reads the extended style word straight from Win32 window state; the cached hwnd is a plain value and no Rust pointer is formed.
         || unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } & WS_EX_TOPMOST.0 as isize != 0
     { return; }
+    // SAFETY: hwnd is a cached own-process window handle and every other argument is an integer; a dead handle only makes SetWindowPos fail, which the caller checks below.
     let ok = unsafe {
         SetWindowPos(
             hwnd,
@@ -159,10 +188,12 @@ pub fn ensure_topmost(title: &str) {
     if !ok {
         invalidate_cache(title);
         let Some(hwnd) = find_own_window(title) else { return };
+        // SAFETY: IsWindow validates the handle value only and never dereferences it, so a stale handle from the cache simply yields FALSE and is handled by the caller.
         if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
             invalidate_cache(title);
             return;
         }
+        // SAFETY: the re-enumerated hwnd was just checked with IsWindow, and SetWindowPos receives only that handle value and integer flags, so no Rust memory is involved.
         unsafe {
             let _ = SetWindowPos(
                 hwnd,
@@ -189,13 +220,16 @@ const DWMWA_COLOR_NONE: u32 = 0xFFFFFFFE;
 /// 主显示器任务栏矩形（横置任务栏：屏幕底部被工作区让出的那一条）。
 /// 若推算结果过小（任务栏可能自动隐藏），返回底部 48px 兜底。
 pub fn taskbar_rect() -> Option<RECT> {
+    // SAFETY: GetSystemMetrics is a pure parameter query taking an integer index; it reads no caller memory and therefore cannot break Rust aliasing or lifetime guarantees.
     let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+    // SAFETY: the vertical screen metric is fetched the same way: the index is passed by value and the call touches no Rust-owned pointer or reference.
     let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
     if screen_w <= 0 || screen_h <= 0 {
         return None;
     }
 
     let mut area = RECT::default();
+    // SAFETY: area is a stack-local RECT whose address is passed as the SPI_GETWORKAREA output buffer; Windows writes exactly one RECT and the binding outlives the call.
     let ok = unsafe {
         SystemParametersInfoW(
             SPI_GETWORKAREA,
@@ -229,7 +263,7 @@ pub fn taskbar_rect() -> Option<RECT> {
 /// 把 `title` 窗口放到任意物理矩形，保留显隐状态；打开由调用方显式控制。
 pub fn apply_window_rect(title: &str, x: i32, y: i32, w: i32, h: i32) -> bool {
     let Some(hwnd) = valid_own_window(title) else { return false };
-    place_window(hwnd, x, y, w, h, false);
+    place_window(hwnd, x, y, w, h, WindowShow::Hide);
     true
 }
 
@@ -237,6 +271,7 @@ pub(crate) fn position_floating_companion(title: &str, bounds: (i32, i32, i32, i
     let hwnd = valid_own_window(title)?;
     let (left, top, right, bottom) = prepare_window(hwnd);
     let (x, y, width, height) = bounds;
+    // SAFETY: hwnd comes from valid_own_window and the geometry arguments are integers, so SetWindowPos only updates Win32 window state and reports failure through its result.
     unsafe { SetWindowPos(hwnd, None, x - left, y - top, width + left + right, height + top + bottom,
         SWP_NOACTIVATE | SWP_NOZORDER) }.ok()?;
     Some(hwnd)
@@ -252,12 +287,14 @@ pub(crate) fn translate_floating_group(
     };
 
     let windows = windows.into_iter().flatten();
+    // SAFETY: BeginDeferWindowPos takes only the window count and allocates a Win32-internal batch handle; it reads no caller memory, and the result is matched before use.
     let mut batch = match unsafe { BeginDeferWindowPos(windows.clone().count() as i32) } {
         Ok(batch) => batch,
         Err(_) => return false,
     };
     for hwnd in windows {
         let mut rect = RECT::default();
+        // SAFETY: rect is a default-initialized stack RECT that stays alive for the call, and GetWindowRect writes exactly one RECT through the out pointer it is given.
         let result = unsafe { GetWindowRect(hwnd, &mut rect) };
         let (x, y) = if result.is_ok() {
             (rect.left.saturating_add(dx), rect.top.saturating_add(dy))
@@ -267,11 +304,13 @@ pub(crate) fn translate_floating_group(
         // A vanished companion still has to be submitted to close the batch on error.
         let flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE | SWP_NOOWNERZORDER
             | if result.is_err() { SWP_NOMOVE } else { Default::default() };
+        // SAFETY: batch is the open handle returned by BeginDeferWindowPos above and remains valid until EndDeferWindowPos, while all other arguments are copied values.
         let Ok(next) = (unsafe { DeferWindowPos(batch, hwnd, None, x, y, 0, 0, flags) }) else {
             return false;
         };
         batch = next;
     }
+    // SAFETY: batch is the still-open batch handle produced by BeginDeferWindowPos and is consumed exactly once here, after which the handle is no longer used.
     unsafe { EndDeferWindowPos(batch) }.is_ok()
 }
 
@@ -279,6 +318,7 @@ pub(crate) fn translate_floating_group(
 /// then sit immediately above the visible lyrics without activating either HWND.
 pub(crate) fn order_floating_controls(controls: HWND, lyrics: HWND) -> bool {
     let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    // SAFETY: this block passes only validated window handles and integer flags to Win32, so no Rust pointer is created, stored or dereferenced inside it.
     unsafe {
         let topmost = |hwnd| GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize != 0;
         let lyrics_topmost = topmost(lyrics);
@@ -314,12 +354,14 @@ pub(crate) fn own_window(title: &str) -> Option<HWND> { valid_own_window(title) 
 const WM_PANEL_FRAME: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x4c2;
 pub(crate) fn request_panel_frame() {
     if let Some(hwnd) = own_window(crate::PANEL_TITLE).or_else(|| own_window("TaskbarLyrics 控制面板预览")) {
+        // SAFETY: PostMessageW copies the handle and integer message parameters into the target thread queue; no Rust memory is referenced and a stale handle only returns an error.
         let _ = unsafe { PostMessageW(Some(hwnd), WM_PANEL_FRAME, WPARAM(0), LPARAM(0)) };
     }
 }
 
 pub(crate) fn request_overlay_frame(title: &str) {
     if let Some(hwnd) = own_window(title) {
+        // SAFETY: the same PostMessageW contract applies: hwnd is an own-window handle and the message parameters are plain integers copied into the window queue.
         let _ = unsafe { PostMessageW(Some(hwnd), WM_PANEL_FRAME, WPARAM(0), LPARAM(0)) };
     }
 }
@@ -329,8 +371,9 @@ pub(crate) fn request_overlay_frame(title: &str) {
 /// (to floating mode or to a different taskbar HWND), because Windows permanently
 /// invalidates the HWND's DWM composition surface on reparent out of Explorer.
 pub fn place_lyrics(
-    title: &str, x: i32, y: i32, w: i32, h: i32, floating: bool, taskbar_fallback: bool,
+    title: &str, x: i32, y: i32, w: i32, h: i32, inputs: PlacementInputs,
 ) -> PlaceResult {
+    let PlacementInputs { floating, taskbar_fallback } = inputs;
     let Some(hwnd) = valid_own_window(title) else { return PlaceResult::Failed };
     let target_info = if floating { None } else { taskbar_target_info().or_else(taskbar_rect_ex) };
     let target_bar = if floating {
@@ -338,7 +381,9 @@ pub fn place_lyrics(
     } else {
         target_info
             .map(|info| HWND(info.hwnd as *mut core::ffi::c_void))
+            // SAFETY: bar is a non-null HWND copied out of taskbar info, and IsWindow only inspects the handle value, so a destroyed window just reports FALSE.
             .filter(|bar| !bar.0.is_null() && unsafe { IsWindow(Some(*bar)) }.as_bool())
+            // SAFETY: the class name is a static NUL-terminated UTF-16 literal with program lifetime, so the PCWSTR handed to FindWindowW can never dangle.
             .or_else(|| unsafe { FindWindowW(windows::core::w!("Shell_TrayWnd"), None) }.ok())
     };
     if !floating && target_bar.is_none() {
@@ -351,8 +396,10 @@ pub fn place_lyrics(
         return PlaceResult::Failed;
     }
 
+    // SAFETY: GetWindowLongPtrW reads the style word for the validated hwnd; the call borrows no Rust memory and simply returns zero for an invalid handle.
     let style_before = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) };
     let is_child = style_before & WS_CHILD.0 as isize != 0;
+    // SAFETY: GetAncestor accepts the window handle and flag by value and returns a plain handle; it dereferences no caller memory and a null result is handled below.
     let parent = unsafe { GetAncestor(hwnd, GA_PARENT) };
 
     // 已经嵌入 Explorer 的窗口不能原地脱离回顶层或跨任务栏换父，否则 DWM 合成表面永久黑屏/不可见。
@@ -369,6 +416,7 @@ pub fn place_lyrics(
     let comp = prepare_window(hwnd);
     // This overlay queues its own animation frames. The backend can slow the
     // periodic fallback without changing the animation deadline or panel cadence.
+    // SAFETY: SetPropW stores the HANDLE value as opaque per-window data and never dereferences it; gpui only calls GetPropW and tests the result for null to detect opt-in frame pacing, so this aligned non-null sentinel is a marker, never a live allocation.
     let _ = unsafe {
         windows::Win32::UI::WindowsAndMessaging::SetPropW(
             hwnd,
@@ -388,6 +436,7 @@ pub fn place_lyrics(
             }
             _ => target_bar.and_then(|b| {
                 let mut rect = RECT::default();
+                // SAFETY: rect is a default-initialized stack RECT alive for the synchronous query, and GetWindowRect writes exactly one RECT before the ok()? check.
                 unsafe { GetWindowRect(b, &mut rect) }.ok()?;
                 Some((b, rect, taskbar_edge(rect)))
             }),
@@ -430,6 +479,7 @@ pub fn place_lyrics(
         };
     }
 
+    // SAFETY: every call in this block takes validated window handles and integers by value; the only out pointers are the stack locals point and bar_client, both alive across their calls.
     unsafe {
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
         let mut flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
@@ -516,6 +566,7 @@ pub fn place_lyrics(
 /// Keep the ordinary taskbar position and hit behavior if Explorer rejects
 /// cross-process embedding. This window never takes keyboard focus.
 fn place_top_level_lyrics(hwnd: HWND, position: POINT, w: i32, h: i32, comp: (i32, i32, i32, i32)) -> bool {
+    // SAFETY: the block passes an existing overlay HWND and integer style bits to Win32 only; no Rust references escape and failures surface as a false return value.
     unsafe {
         let mut flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
         let extended = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
@@ -541,9 +592,29 @@ fn place_top_level_lyrics(hwnd: HWND, position: POINT, w: i32, h: i32, comp: (i3
 /// 在几何未变时定期调用此函数即可将歌词子窗口重新放回遮挡宿主之前。
 pub fn restore_taskbar_child_order_for_overlay() {
     let Some(hwnd) = find_own_window(crate::OVERLAY_TITLE) else { return };
+    // SAFETY: hwnd is a cached own-window handle and all calls take it by value or with integer flags, so nothing here points at Rust memory that could be invalidated.
     unsafe {
         if GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_CHILD.0 as isize == 0 {
-            if IsWindowVisible(hwnd).as_bool() { ensure_topmost(crate::OVERLAY_TITLE); }
+            if IsWindowVisible(hwnd).as_bool() {
+                ensure_topmost(crate::OVERLAY_TITLE);
+                // 贴边兜底的顶层窗口与任务栏同属 TOPMOST band，Explorer 可能把任务栏重新
+                // 抬到我们之上、把歌词整个盖住（SetParent 被拒后的降级形态正是如此）。
+                // 仅在确实被任务栏压住时抬回 band 顶部：平时零开销，不引发
+                // ensure_topmost 注释里要避免的无谓 DWM 重算。
+                if GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize != 0
+                    && taskbar_above_window(hwnd)
+                {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        Some(HWND_TOPMOST),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+            }
             return;
         }
         let parent = GetAncestor(hwnd, GA_PARENT);
@@ -557,6 +628,7 @@ fn restore_taskbar_child_order(hwnd: HWND, parent: HWND) {
     if !is_windows_11() {
         return;
     }
+    // SAFETY: both handles are values supplied by the caller, GetWindowThreadProcessId writes into the local parent_pid that outlives the call, and the RECTs are stack locals.
     unsafe {
         if GetAncestor(hwnd, GA_PARENT) != parent || !IsWindowVisible(hwnd).as_bool() {
             return;
@@ -614,6 +686,7 @@ fn is_windows_11() -> bool {
             RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
         };
         let mut key = HKEY::default();
+        // SAFETY: key is a stack-local HKEY slot whose address is the phkResult output; the registry API writes one handle value there and the result is checked immediately.
         let opened = unsafe {
             RegOpenKeyExW(
                 HKEY_LOCAL_MACHINE,
@@ -628,6 +701,7 @@ fn is_windows_11() -> bool {
         }
         let mut buf = [0u16; 32];
         let mut size = (buf.len() * 2) as u32;
+        // SAFETY: buf is a fixed 32-element u16 stack array and size carries its byte capacity, so RegQueryValueExW writes at most 64 bytes and returns the real length.
         let ok = unsafe {
             RegQueryValueExW(
                 key,
@@ -638,6 +712,7 @@ fn is_windows_11() -> bool {
                 Some(&mut size),
             )
         };
+        // SAFETY: key was successfully opened by RegOpenKeyExW just above and has not been closed on this path, so this is the single matching RegCloseKey call.
         unsafe { let _ = RegCloseKey(key); }
         if ok.is_err() {
             return true;
@@ -659,20 +734,25 @@ pub fn show_taskbar_context_menu() {
     };
     if crate::playback_state::FLOATING_MODE.load(std::sync::atomic::Ordering::SeqCst) { return; }
     let mut cursor = POINT::default();
+    // SAFETY: cursor is a default-initialized stack POINT kept alive and writable across the call, and GetCursorPos fills exactly that one POINT.
     if unsafe { GetCursorPos(&mut cursor) }.is_err() { return; }
     // 找到光标所在任务栏（兼容主屏 Shell_TrayWnd 与副屏 Shell_SecondaryTrayWnd）
+    // SAFETY: the class name is a static wide string literal with program lifetime, so the PCWSTR passed to FindWindowW remains valid for the whole call.
     let mut bar = unsafe { FindWindowW(windows::core::w!("Shell_TrayWnd"), None) }.ok();
     if let Some(primary) = bar {
         let mut rect = RECT::default();
+        // SAFETY: primary was returned by FindWindowW and rect is a stack-local RECT alive across the call, which writes exactly one RECT into it.
         if unsafe { GetWindowRect(primary, &mut rect) }.is_ok()
             && !(cursor.x >= rect.left && cursor.x < rect.right && cursor.y >= rect.top && cursor.y < rect.bottom)
         {
             let mut sec = HWND::default();
+            // SAFETY: the class name is a static wide literal and sec is either HWND::default or a handle returned by the previous iteration, all passed by value.
             while let Ok(next) = unsafe {
                 FindWindowExW(None, Some(sec), windows::core::w!("Shell_SecondaryTrayWnd"), None)
             } {
                 if next.0.is_null() { break; }
                 let mut r = RECT::default();
+                // SAFETY: next is a live handle just returned by FindWindowExW and r is a stack-local RECT that stays alive for this synchronous query.
                 if unsafe { GetWindowRect(next, &mut r) }.is_ok()
                     && cursor.x >= r.left && cursor.x < r.right && cursor.y >= r.top && cursor.y < r.bottom
                 {
@@ -686,6 +766,7 @@ pub fn show_taskbar_context_menu() {
     let Some(bar) = bar else { return; };
 
     // Windows 11：优先转发给任务栏内的 XAML ContentBridge 子窗口
+    // SAFETY: bar is a validated taskbar handle and the class name is a static NUL-terminated UTF-16 literal, so no pointer can dangle during this lookup.
     if let Ok(bridge) = unsafe {
         FindWindowExW(
             Some(bar),
@@ -696,9 +777,12 @@ pub fn show_taskbar_context_menu() {
     } {
         if !bridge.0.is_null() {
             let mut client = cursor;
+            // SAFETY: client is a stack-local POINT copied from cursor and remains alive for the call, and ScreenToClient reads and writes exactly that one POINT.
             if unsafe { ScreenToClient(bridge, &mut client) }.as_bool() {
                 let lparam = ((client.x as u32 & 0xffff) | ((client.y as u32 & 0xffff) << 16)) as isize;
+                // SAFETY: the client coordinates are packed into an integer lparam and bridge was validated above, so PostMessageW only copies plain values into Explorer's queue.
                 let _ = unsafe { PostMessageW(Some(bridge), WM_RBUTTONDOWN, WPARAM(0x0002), LPARAM(lparam)) };
+                // SAFETY: the button-up message reuses the same validated bridge handle and packed integer lparam, so PostMessageW again copies values only.
                 let _ = unsafe { PostMessageW(Some(bridge), WM_RBUTTONUP, WPARAM(0), LPARAM(lparam)) };
                 return;
             }
@@ -707,6 +791,7 @@ pub fn show_taskbar_context_menu() {
 
     // Windows 10 回退：直接给 Shell_TrayWnd 发送 WM_CONTEXTMENU
     let coordinates = ((cursor.x as u32 & 0xffff) | ((cursor.y as u32 & 0xffff) << 16)) as isize;
+    // SAFETY: bar is a validated taskbar handle and both message parameters are integers packed from cursor, so this call cannot touch any Rust memory.
     let _ = unsafe { PostMessageW(Some(bar), WM_CONTEXTMENU, WPARAM(bar.0 as usize), LPARAM(coordinates)) };
 }
 
@@ -714,6 +799,7 @@ pub fn show_taskbar_context_menu() {
 pub fn window_rect(title: &str) -> Option<(i32, i32, i32, i32)> {
     let hwnd = find_own_window(title)?;
     let mut rect = RECT::default();
+    // SAFETY: rect is a default-initialized local RECT that outlives the call; GetWindowRect writes exactly that struct and any error is mapped to None.
     if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
         return None;
     }
@@ -726,19 +812,22 @@ static LAST_LBUTTON: AtomicBool = AtomicBool::new(false);
 
 /// 消费当前已按下的鼠标左键沿：点击封面打开面板时调用，避免同一次点击在下一 tick 被误判为外部点击而瞬间关闭。
 pub fn consume_left_click() {
-    let down = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0;
+    // SAFETY: GetAsyncKeyState takes a virtual-key code by value and returns a status word; it reads no caller memory and has no pointer precondition.
+    let down = unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) } < 0;
     if down {
         LAST_LBUTTON.store(true, Ordering::SeqCst);
     }
 }
 
 pub fn outside_click(panel_title: &str, overlay_title: &str) -> bool {
-    let down = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0;
+    // SAFETY: the same holds for this second GetAsyncKeyState call: only an integer key code is passed and no caller memory is accessed.
+    let down = unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) } < 0;
     let previous = LAST_LBUTTON.swap(down, Ordering::SeqCst);
     if !down || previous {
         return false;
     }
     let mut cursor = POINT::default();
+    // SAFETY: cursor is a stack-local POINT that is initialized and stays writable across the synchronous call, which fills exactly one POINT.
     if unsafe { GetCursorPos(&mut cursor) }.is_err() {
         return false;
     }
@@ -782,10 +871,11 @@ fn clear_window_chrome_cache(key: isize) {
 fn prepare_window(hwnd: HWND) -> (i32, i32, i32, i32) {
     use std::collections::{HashMap, HashSet};
 
+    // SAFETY: hwnd is an own window validated by the caller; GetWindowTextW writes into the fixed 128-element u16 buffer and the four RECT or POINT outputs are stack locals alive for their calls.
     unsafe {
         let key = hwnd.0 as isize;
         {
-            let mut done = CHROME_DONE.lock().unwrap();
+            let mut done = CHROME_DONE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let set = done.get_or_insert_with(HashSet::new);
             if set.insert(key) {
                 // GPUI unconditionally returns MA_ACTIVATE, overriding even
@@ -829,7 +919,7 @@ fn prepare_window(hwnd: HWND) -> (i32, i32, i32, i32) {
                 );
                 FRAME_COMP
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .get_or_insert_with(HashMap::new)
                     .insert(key, comp);
             }
@@ -837,7 +927,7 @@ fn prepare_window(hwnd: HWND) -> (i32, i32, i32, i32) {
 
         let comp = FRAME_COMP
             .lock()
-            .unwrap()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get_or_insert_with(HashMap::new)
             .get(&key)
             .copied()
@@ -882,10 +972,18 @@ fn native_lyric_paint_limits_each_window_independently() {
 
 static MOVE_CURSOR_HOVER: AtomicBool = AtomicBool::new(false);
 
-pub(crate) fn set_move_cursor_hover(hovered: bool) {
-    MOVE_CURSOR_HOVER.store(hovered, Ordering::Relaxed);
+/// 移动光标悬停状态：悬停时显示移动光标，未悬停时不干预。
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum Hover {
+    Hovered,
+    Unhovered,
 }
 
+pub(crate) fn set_move_cursor_hover(hover: Hover) {
+    MOVE_CURSOR_HOVER.store(hover == Hover::Hovered, Ordering::Relaxed);
+}
+
+// SAFETY: SetWindowSubclass installs this proc only on our own window, and Windows invokes it on the owning UI thread with the original message parameters, so every handle and packed value is valid for the duration of the callback.
 unsafe extern "system" fn nonactivating_proc(
     hwnd: HWND, message: u32, w: WPARAM, l: LPARAM, id: usize, is_panel: usize,
 ) -> windows::Win32::Foundation::LRESULT {
@@ -896,18 +994,23 @@ unsafe extern "system" fn nonactivating_proc(
     };
     let started = std::time::Instant::now();
     if message == WM_PANEL_FRAME {
+        // SAFETY: hwnd is the window currently dispatching to this subclass proc, and DefSubclassProc forwards a synthesised WM_PAINT to the previous proc in the chain with valid parameters.
         unsafe { DefSubclassProc(hwnd, windows::Win32::UI::WindowsAndMessaging::WM_PAINT, WPARAM(0), LPARAM(0)) }
     } else if message == WM_SETCURSOR && MOVE_CURSOR_HOVER.load(Ordering::Relaxed) {
+        // SAFETY: IDC_SIZEALL is a predefined system cursor constant, so LoadCursorW with a null module handle returns a shared cursor resource rather than a newly allocated one.
         if let Ok(cursor) = unsafe { LoadCursorW(None, IDC_SIZEALL) } {
+            // SAFETY: cursor is the live shared system cursor returned by LoadCursorW just above, and SetCursor only stores that handle for the calling thread without taking ownership.
             unsafe { SetCursor(Some(cursor)) };
             return windows::Win32::Foundation::LRESULT(1);
         }
+        // SAFETY: the call forwards this proc's own untouched inputs to the previous subclass procedure, so hwnd and the packed w and l values are exactly those Windows supplied.
         unsafe { DefSubclassProc(hwnd, message, w, l) }
     } else if message == windows::Win32::UI::WindowsAndMessaging::WM_PAINT
         && is_panel == 0 && !accept_native_lyric_paint(hwnd, started)
     {
         // Consume the invalid region so Windows does not immediately issue the
         // same WM_PAINT. GPUI will invalidate again on the next sync signal.
+        // SAFETY: ValidateRect receives a live hwnd from the current WM_PAINT dispatch and a null rectangle, which asks the system to clear the whole invalid region.
         let _ = unsafe { windows::Win32::Graphics::Gdi::ValidateRect(Some(hwnd), None) };
         windows::Win32::Foundation::LRESULT(0)
     } else if message == WM_MOUSEACTIVATE {
@@ -915,18 +1018,29 @@ unsafe extern "system" fn nonactivating_proc(
     } else {
         if message == WM_NCDESTROY {
             MOVE_CURSOR_HOVER.store(false, Ordering::Relaxed);
+            // SAFETY: the property key is a static wide string literal and hwnd is the window being destroyed, so RemovePropW frees the value stored earlier without touching Rust memory.
             let _ = unsafe {
                 windows::Win32::UI::WindowsAndMessaging::RemovePropW(
                     hwnd, windows::core::w!("GPUI.BackgroundFramePacing"),
                 )
             };
             LAST_NATIVE_LYRIC_PAINT.with_borrow_mut(|last| last.remove(&(hwnd.0 as isize)));
+            // SAFETY: id is the same subclass id used at install time, so RemoveWindowSubclass removes exactly the reference this proc added and no further callbacks occur.
             let _ = unsafe { RemoveWindowSubclass(hwnd, Some(nonactivating_proc), id) };
         }
         // Client-area double clicks must toggle again just like a second press.
         // GPUI currently handles only WM_LBUTTONDOWN for its MouseDown callback.
+        // SAFETY: the message and its packed parameters are forwarded verbatim to the previous subclass procedure, so they satisfy the same validity contract Windows already guaranteed.
         unsafe { DefSubclassProc(hwnd, if message == WM_LBUTTONDBLCLK { WM_LBUTTONDOWN } else { message }, w, l) }
     }
+}
+
+/// 封面命中测试的输入：封面层是否可交互，以及封面靠左还是靠右。
+#[cfg(test)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct CoverHitInputs {
+    cover_interactive: bool,
+    cover_right: bool,
 }
 
 #[cfg(test)]
@@ -934,10 +1048,10 @@ fn is_cover_hit_x(
     x: i32,
     left: i32,
     right: i32,
-    cover_interactive: bool,
-    cover_right: bool,
+    inputs: CoverHitInputs,
     cover_band: i32,
 ) -> bool {
+    let CoverHitInputs { cover_interactive, cover_right } = inputs;
     if !cover_interactive || right <= left {
         return false;
     }
@@ -949,8 +1063,16 @@ fn is_cover_hit_x(
     }
 }
 
-fn place_window(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, show: bool) {
+/// 窗口放置时是否随定位一起显示。
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum WindowShow {
+    Show,
+    Hide,
+}
+
+fn place_window(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, show: WindowShow) {
     let comp = prepare_window(hwnd);
+    // SAFETY: parent and hwnd are handles validated by the caller, position is a stack-local POINT borrowed by ScreenToClient and then read as integers by SetWindowPos, and no reference outlives the block.
     unsafe {
         let child = GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_CHILD.0 as isize != 0;
         let mut position = POINT { x, y };
@@ -965,7 +1087,7 @@ fn place_window(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, show: bool) {
             position.y - comp.1,
             (w + comp.0 + comp.2).max(w),
             (h + comp.1 + comp.3).max(h),
-            SWP_NOACTIVATE | if show { SWP_SHOWWINDOW } else { Default::default() },
+            SWP_NOACTIVATE | if show == WindowShow::Show { SWP_SHOWWINDOW } else { Default::default() },
         );
     }
 }
@@ -975,28 +1097,38 @@ fn place_window(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, show: bool) {
 pub fn taskbar_is_visible() -> bool {
     let bar = taskbar_target_info()
         .map(|info| HWND(info.hwnd as *mut core::ffi::c_void))
+        // SAFETY: *h is a non-null HWND value taken from cached taskbar info, and IsWindow only queries the handle, so a recycled handle simply reports invalid.
         .filter(|h| !h.0.is_null() && unsafe { IsWindow(Some(*h)) }.as_bool())
+        // SAFETY: the class name is a static wide literal with program lifetime, so the PCWSTR given to FindWindowW is valid for the entire synchronous call.
         .or_else(|| unsafe { FindWindowW(windows::core::w!("Shell_TrayWnd"), None) }.ok());
     let Some(bar) = bar else {
         return false;
     };
+    // SAFETY: bar is a validated taskbar handle and IsWindowVisible reads only Win32 window state from the handle value, with no pointer or lifetime precondition.
     if !unsafe { IsWindowVisible(bar) }.as_bool() { return false; }
+    // SAFETY: MonitorFromWindow consumes the taskbar handle by value and returns an HMONITOR, dereferencing no Rust memory even when the handle has gone stale.
     let monitor = unsafe { MonitorFromWindow(bar, MONITOR_DEFAULTTONEAREST) };
     let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    // SAFETY: info is a stack-local MONITORINFO with cbSize preset to its own size, so GetMonitorInfoW writes only within that struct, which stays alive for the call.
     if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() { return false; }
     let mut bar_rect = RECT::default();
+    // SAFETY: bar_rect is a default-initialized local RECT alive across the call, and GetWindowRect writes exactly one RECT before the error is short-circuited.
     if unsafe { GetWindowRect(bar, &mut bar_rect) }.is_err()
         || !taskbar_on_screen(bar_rect, info.rcMonitor)
     { return false; }
 
+    // SAFETY: GetForegroundWindow takes no arguments and returns a nullable handle value, so it cannot violate any Rust aliasing, alignment or lifetime requirement.
     let foreground = unsafe { GetForegroundWindow() };
     if foreground.0.is_null() || foreground == bar { return true; }
     let mut fg_pid = 0u32;
+    // SAFETY: fg_pid is a stack-local u32 that outlives the call and receives exactly one process id through the optional out pointer.
     unsafe { GetWindowThreadProcessId(foreground, Some(&mut fg_pid)) };
     if fg_pid == std::process::id() { return true; }
+    // SAFETY: GetAncestor takes the foreground handle and a flag by value and returns a plain handle; it dereferences no caller memory and null is handled just below.
     let owner = unsafe { GetAncestor(foreground, GA_ROOTOWNER) };
     let foreground = if owner.0.is_null() { foreground } else { owner };
     let mut class = [0u16; 128];
+    // SAFETY: the API writes at most the 128 UTF-16 units of the stack-local class buffer, and the returned length bounds the slice formed from it.
     let len = unsafe { GetClassNameW(foreground, &mut class) } as usize;
     if is_shell_surface_class(&String::from_utf16_lossy(&class[..len])) {
         return true;
@@ -1006,10 +1138,12 @@ pub fn taskbar_is_visible() -> bool {
     if is_shell_flyout(foreground) {
         return true;
     }
+    // SAFETY: the call compares the monitors of two handle values and dereferences no Rust memory, and an invalid handle just yields the nearest-monitor fallback.
     if unsafe { MonitorFromWindow(foreground, MONITOR_DEFAULTTONEAREST) } != monitor {
         return true;
     }
     let mut rect = RECT::default();
+    // SAFETY: rect is a local RECT sized for one monitor rectangle and stays alive for the call, whose error is short-circuited before any use.
     if unsafe { GetWindowRect(foreground, &mut rect) }.is_err()
         || !covers_monitor(rect, info.rcMonitor)
     { return true; }
@@ -1018,6 +1152,7 @@ pub fn taskbar_is_visible() -> bool {
     // auto-hide reveal) may display lyrics. Never raise lyrics over a hidden bar.
     let mut above = bar;
     for _ in 0..1024 {
+        // SAFETY: GetWindow only walks the Z order using handle values; above is always a previous return value or the validated taskbar handle, so no Rust memory is read.
         let Ok(next) = (unsafe { GetWindow(above, GW_HWNDPREV) }) else { return true };
         if next.0.is_null() { return true; }
         if next == foreground { return false; }
@@ -1037,11 +1172,15 @@ fn disable_accent(hwnd: HWND) {
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     #[repr(C)] struct Accent { state: u32, flags: u32, color: u32, animation: u32 }
     #[repr(C)] struct Data { attribute: u32, data: *const Accent, size: usize }
+    // SAFETY: the module name is a static NUL-terminated wide literal and GetModuleHandleW just returns an opaque HMODULE for an already loaded module.
     if let Ok(module) = unsafe { GetModuleHandleW(windows::core::w!("user32.dll")) } {
+        // SAFETY: module is the live user32 HMODULE obtained above and the symbol name is a static NUL-terminated byte literal, so the lookup reads only valid memory.
         if let Some(address) = unsafe { GetProcAddress(module, windows::core::s!("SetWindowCompositionAttribute")) } {
-            let function: unsafe extern "system" fn(HWND, *const Data) -> windows::core::BOOL = unsafe { std::mem::transmute(address) };
+            // SAFETY: GetProcAddress returned the address of SetWindowCompositionAttribute, whose documented signature is exactly fn(HWND, *const Data) -> BOOL, and both function pointers have identical size and the system ABI.
+            let function: unsafe extern "system" fn(HWND, *const Data) -> windows::core::BOOL = unsafe { std::mem::transmute(address) }; // ohmyrust:allow TRANSMUTE_USAGE reason="FARPROC from GetProcAddress has no typed form in windows-rs; this transmute to the documented signature is the only available conversion"
             let accent = Accent { state: 0, flags: 0, color: 0, animation: 0 };
             let data = Data { attribute: 19, data: &accent, size: std::mem::size_of::<Accent>() };
+            // SAFETY: function is that resolved address and data is a repr(C) struct whose attribute, pointer and byte size match WINDOWCOMPOSITIONATTRIBDATA, with accent alive across the call.
             let _ = unsafe { function(hwnd, &data) };
         }
     }
@@ -1065,19 +1204,23 @@ fn is_shell_flyout(hwnd: HWND) -> bool {
     };
 
     let mut pid = 0u32;
+    // SAFETY: pid is a stack-local u32 that stays alive and writable for the synchronous call, which writes exactly one process id through it.
     unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
     if pid == 0 {
         return false;
     }
+    // SAFETY: OpenProcess takes the access mask and process id by value and returns an owned handle; the let-else disposes of failure without any pointer.
     let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
         return false;
     };
     let mut buf = [0u16; 260];
     let mut len = buf.len() as u32;
+    // SAFETY: buf is a 260-element u16 stack array whose capacity is passed in len, so the API writes at most that many UTF-16 units and updates len with the real length.
     let ok = unsafe {
         QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len)
     }
     .is_ok();
+    // SAFETY: handle was successfully opened by OpenProcess just above and no other code holds it, so this single CloseHandle release is the matching cleanup.
     let _ = unsafe { CloseHandle(handle) };
     if !ok {
         return false;
@@ -1204,20 +1347,21 @@ pub fn anchored_position(
 }
 
 fn intersection_area(first: RECT, second: RECT) -> i64 {
-    let width = (first.right.min(second.right) - first.left.max(second.left)).max(0) as i64;
-    let height = (first.bottom.min(second.bottom) - first.top.max(second.top)).max(0) as i64;
+    let width = i64::from((first.right.min(second.right) - first.left.max(second.left)).max(0));
+    let height = i64::from((first.bottom.min(second.bottom) - first.top.max(second.top)).max(0));
     width * height
 }
 
 fn center_distance_squared(first: RECT, second: RECT) -> i128 {
-    let dx = ((first.left as i64 + first.right as i64) - (second.left as i64 + second.right as i64)) as i128;
-    let dy = ((first.top as i64 + first.bottom as i64) - (second.top as i64 + second.bottom as i64)) as i128;
+    let dx = i128::from(first.left) + i128::from(first.right) - i128::from(second.left) - i128::from(second.right);
+    let dy = i128::from(first.top) + i128::from(first.bottom) - i128::from(second.top) - i128::from(second.bottom);
     dx * dx + dy * dy
 }
 
 /// 同时枚举主/副任务栏（HWND 顺序即 Z 序，便于同分时的稳定 tie-break）。
 fn enumerate_taskbars() -> Vec<(HWND, bool)> {
     let mut bars = Vec::new();
+    // SAFETY: the class name is a static NUL-terminated UTF-16 literal with program lifetime, so the PCWSTR passed to FindWindowW cannot dangle.
     if let Ok(primary) = unsafe { FindWindowW(windows::core::w!("Shell_TrayWnd"), None) } {
         if !primary.0.is_null() {
             bars.push((primary, true));
@@ -1226,6 +1370,7 @@ fn enumerate_taskbars() -> Vec<(HWND, bool)> {
     let mut after: Option<HWND> = None;
     // 任务栏数量上限，避免 Explorer 异常时的死循环。
     for _ in 0..64 {
+        // SAFETY: the class name is a static wide literal and after is either None or a handle returned by the previous iteration, so all inputs stay valid for the call.
         let Ok(next) = (unsafe {
             FindWindowExW(None, after, windows::core::w!("Shell_SecondaryTrayWnd"), None)
         }) else { break };
@@ -1239,23 +1384,28 @@ fn enumerate_taskbars() -> Vec<(HWND, bool)> {
 }
 
 fn root_foreground() -> Option<HWND> {
+    // SAFETY: GetForegroundWindow takes no arguments and returns a nullable handle value; the call cannot violate any Rust aliasing, alignment or lifetime guarantee.
     let foreground = unsafe { GetForegroundWindow() };
     if foreground.0.is_null() {
         return None;
     }
+    // SAFETY: GetAncestor accepts the foreground handle and flag by value and returns a plain handle, dereferencing no caller memory; null is handled by the caller.
     let owner = unsafe { GetAncestor(foreground, GA_ROOTOWNER) };
     Some(if owner.0.is_null() { foreground } else { owner })
 }
 
 fn monitor_info(monitor: HMONITOR) -> Option<MONITORINFO> {
     let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    // SAFETY: info is a stack-local MONITORINFO with cbSize set to size_of the struct, so GetMonitorInfoW writes only within it and the BOOL result gates its use.
     unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool().then_some(info)
 }
 
 /// 目标显示器：前景窗口所在显示器；无前景时退回主显示器。
 fn foreground_monitor() -> (HMONITOR, RECT) {
     let monitor = match root_foreground() {
+        // SAFETY: hwnd came from root_foreground which already rejected null, and MonitorFromWindow only reads that handle value to pick the nearest monitor.
         Some(hwnd) => unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) },
+        // SAFETY: HWND::default() is a null handle value that this API explicitly accepts together with MONITOR_DEFAULTTOPRIMARY to select the primary monitor.
         None => unsafe { MonitorFromWindow(HWND::default(), MONITOR_DEFAULTTOPRIMARY) },
     };
     if let Some(info) = monitor_info(monitor) {
@@ -1264,7 +1414,9 @@ fn foreground_monitor() -> (HMONITOR, RECT) {
     let screen = RECT {
         left: 0,
         top: 0,
+        // SAFETY: GetSystemMetrics only reads a cached system parameter by index and never touches caller memory, so the call has no memory-safety precondition.
         right: unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(1),
+        // SAFETY: the vertical screen metric is fetched the same way: an integer index is passed by value and no Rust pointer is involved.
         bottom: unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(1),
     };
     (monitor, screen)
@@ -1273,6 +1425,7 @@ fn foreground_monitor() -> (HMONITOR, RECT) {
 fn monitor_device_name(monitor: HMONITOR) -> Option<String> {
     let mut info = MONITORINFOEXW::default();
     info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    // SAFETY: MONITORINFOEXW starts with a MONITORINFO and cbSize covers the full extended struct, so casting its address to *mut MONITORINFO lets the API write safely within it.
     if !unsafe { GetMonitorInfoW(monitor, &mut info.monitorInfo as *mut MONITORINFO) }.as_bool() {
         return None;
     }
@@ -1295,6 +1448,7 @@ pub fn taskbar_rect_ex() -> Option<TaskbarRectInfo> {
             .iter()
             .copied()
             .filter(|&(hwnd, _)| {
+                // SAFETY: hwnd is a copied value from the enumerated taskbar list, and MonitorFromWindow performs no dereference of Rust memory for a stale handle.
                 let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
                 monitor_device_name(monitor)
                     .is_some_and(|name| selected_ids.iter().any(|id| id.eq_ignore_ascii_case(&name)))
@@ -1313,6 +1467,7 @@ pub fn taskbar_rect_ex() -> Option<TaskbarRectInfo> {
     let mut best: Option<(HWND, bool, i64, i128, RECT)> = None;
     for (hwnd, is_primary) in &allowed_bars {
         let mut rect = RECT::default();
+        // SAFETY: rect is a fresh stack-local RECT for each loop iteration and stays writable for the call, while *hwnd is just a copied handle value.
         if unsafe { GetWindowRect(*hwnd, &mut rect) }.is_err() {
             continue;
         }
@@ -1342,12 +1497,14 @@ pub fn taskbar_rect_ex() -> Option<TaskbarRectInfo> {
                 .find(|&&(_, primary)| primary)
                 .or_else(|| allowed_bars.first())?;
             let mut rect = RECT::default();
+            // SAFETY: rect is default-initialized and alive across the call, and GetWindowRect writes exactly one RECT before failure returns None.
             if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
                 return None;
             }
             (hwnd, is_primary, rect)
         }
     };
+    // SAFETY: hwnd was selected from taskbar info and MonitorFromWindow consumes it by value, so even a stale handle only produces a monitor result.
     let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
     let monitor_rect = match monitor_info(monitor) {
         Some(info) => info.rcMonitor,
@@ -1402,7 +1559,7 @@ pub fn taskbar_target_generation() -> u64 {
 /// 观察器缓存的目标任务栏信息（句柄/矩形/显示器/贴边）。首次轮询前为 None，
 /// 调用方可退回 `taskbar_rect_ex()`。
 pub fn taskbar_target_info() -> Option<TaskbarRectInfo> {
-    *TASKBAR_TARGET_INFO.lock().unwrap()
+    *TASKBAR_TARGET_INFO.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// 重新解析 `taskbar_rect_ex()` 的目标；仅在句柄或所在显示器变化时推进代数，
@@ -1424,6 +1581,7 @@ fn refresh_target() {
 }
 
 fn observer_loop() {
+    // SAFETY: this block owns its window class and its hidden message window; every pointer is a static wide literal or the address of a WNDCLASSEXW or MSG local that outlives the calls, and the message loop exits before those locals drop.
     unsafe {
         let class = windows::core::w!("TaskbarLyrics.TaskbarObserver");
         TASKBAR_CREATED_MESSAGE.store(RegisterWindowMessageW(windows::core::w!("TaskbarCreated")), Ordering::Relaxed);
@@ -1462,6 +1620,7 @@ fn observer_loop() {
     }
 }
 
+// SAFETY: Windows only invokes this window proc on the observer thread with the actual message parameters, and it forwards them unchanged to DefWindowProcW, so each value is valid for the call.
 unsafe extern "system" fn observer_wndproc(
     hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM,
 ) -> windows::Win32::Foundation::LRESULT {
@@ -1478,6 +1637,7 @@ unsafe extern "system" fn observer_wndproc(
         // 显示环境变化可能重排/重建副任务栏，立即重选目标而不等下一次轮询。
         refresh_target();
     }
+    // SAFETY: hwnd is the window receiving this message and message, wparam and lparam are forwarded untouched from the window procedure, so they keep the contract Windows supplied.
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
 
@@ -1496,8 +1656,10 @@ const SINGLE_LINE_FONT_MULTIPLIER: f32 = 1.4;
 /// 单行字号 x1.4、文本高度 x1.15；双行文本高度 x2.15；加 12*scale 行距，
 /// 再与 36*scale 最小高度、封面+10*scale 间距取最大并向上取整。
 /// `line_count <= 1` 视为单行，`cover_size <= 0` 视为不显示封面。
-pub fn cover_vertical_offset(content_height: f32, cover_size: f32) -> f32 {
-    ((content_height - cover_size) / 2.0).max(0.0)
+pub fn cover_vertical_offset(content_height: f32, cover_size: f32, text_shift: f32) -> f32 {
+    // `text_shift` 与歌词栈中心相对内容中心的位置一致（双行 +1.5*scale、
+    // 单行 -1.0*scale），让封面中心对准文字块中心而非窗口几何中心。
+    ((content_height - cover_size) / 2.0 + text_shift).max(0.0)
 }
 
 pub fn desired_overlay_height(line_count: usize, font_size: f32, scale_percent: u32, cover_size: f32) -> i32 {
@@ -1524,11 +1686,18 @@ pub enum TopmostMode {
     Desktop,
 }
 
+/// `topmost_mode` / `apply_topmost_policy` 的命名输入（两个独立状态位，避免位置传参传错）。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TopmostInputs {
+    pub fullscreen: bool,
+    pub desktop_layer: bool,
+}
+
 /// 纯函数：桌面层优先；其次全屏降级；否则置顶。
-pub fn topmost_mode(fullscreen: bool, desktop_layer: bool) -> TopmostMode {
-    if desktop_layer {
+pub fn topmost_mode(inputs: TopmostInputs) -> TopmostMode {
+    if inputs.desktop_layer {
         TopmostMode::Desktop
-    } else if fullscreen {
+    } else if inputs.fullscreen {
         TopmostMode::Fullscreen
     } else {
         TopmostMode::Topmost
@@ -1538,18 +1707,21 @@ pub fn topmost_mode(fullscreen: bool, desktop_layer: bool) -> TopmostMode {
 /// 应用 SmartTopmost 策略到 `title` 窗口。与 `ensure_topmost()` 不同：
 /// 全屏时退回 NOTOPMOST（让位于全屏应用），桌面层时压到窗口栈底；
 /// 嵌入任务栏的子窗口跟随 Explorer，不修改其 Z 序。
-pub fn apply_topmost_policy(title: &str, fullscreen: bool, desktop_layer: bool) {
+pub fn apply_topmost_policy(title: &str, inputs: TopmostInputs) {
     let Some(hwnd) = valid_own_window(title) else { return };
+    // SAFETY: GetWindowLongPtrW reads a style word through the validated handle value and never dereferences Rust memory, even if the window has just gone away.
     if unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } & WS_CHILD.0 as isize != 0 {
         return;
     }
+    // SAFETY: the extended style read is the same kind of handle-only query, so no Rust reference, allocation or lifetime is involved.
     let topmost = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } & WS_EX_TOPMOST.0 as isize != 0;
-    let insert_after = match topmost_mode(fullscreen, desktop_layer) {
+    let insert_after = match topmost_mode(inputs) {
         TopmostMode::Topmost if !topmost => HWND_TOPMOST,
         TopmostMode::Fullscreen if topmost => HWND_NOTOPMOST,
         TopmostMode::Desktop => HWND_BOTTOM,
         _ => return,
     };
+    // SAFETY: insert_after is one of the predefined Z-order constants and hwnd is a validated own window, so SetWindowPos receives only a handle value and integers.
     unsafe {
         let _ = SetWindowPos(
             hwnd,
@@ -1560,22 +1732,33 @@ pub fn apply_topmost_policy(title: &str, fullscreen: bool, desktop_layer: bool) 
     }
 }
 
+/// `lyrics_visibility_decision` 的命名输入（三个独立状态位，避免位置传参传错）。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LyricsVisibilityInputs {
+    pub taskbar_visible: bool,
+    pub fullscreen_app: bool,
+    pub shell_layer: bool,
+}
+
 /// 纯函数：可见性总判定。外壳弹层不是媒体全屏应用，不应因此隐藏歌词。
-pub fn lyrics_visibility_decision(taskbar_visible: bool, fullscreen_app: bool, shell_layer: bool) -> bool {
-    taskbar_visible && (!fullscreen_app || shell_layer)
+pub fn lyrics_visibility_decision(inputs: LyricsVisibilityInputs) -> bool {
+    inputs.taskbar_visible && (!inputs.fullscreen_app || inputs.shell_layer)
 }
 
 fn window_class(hwnd: HWND) -> String {
     let mut class = [0u16; 128];
+    // SAFETY: class is a 128-element u16 stack buffer sized for a class name, and the returned length is clamped before the slice is formed.
     let len = unsafe { GetClassNameW(hwnd, &mut class) } as usize;
     String::from_utf16_lossy(&class[..len.min(class.len())])
 }
 
 fn foreground_is_fullscreen_app(hwnd: HWND) -> bool {
+    // SAFETY: both queries take the caller-supplied window handle by value and only read Win32 window state, so no Rust pointer is formed and a dead handle just answers FALSE.
     if !unsafe { IsWindowVisible(hwnd) }.as_bool() || unsafe { IsIconic(hwnd) }.as_bool() {
         return false;
     }
     let mut pid = 0u32;
+    // SAFETY: pid is a stack-local u32 kept alive across the synchronous call, which writes at most one process id into it while hwnd is passed by value.
     unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
     if pid == std::process::id() {
         return false;
@@ -1583,9 +1766,11 @@ fn foreground_is_fullscreen_app(hwnd: HWND) -> bool {
     if is_shell_surface_class(&window_class(hwnd)) || is_shell_flyout(hwnd) {
         return false;
     }
+    // SAFETY: MonitorFromWindow takes the validated handle by value and returns a monitor handle, dereferencing no Rust memory on this path.
     let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
     let Some(info) = monitor_info(monitor) else { return false };
     let mut rect = RECT::default();
+    // SAFETY: rect is a local RECT alive across the boolean expression and GetWindowRect writes exactly one struct into it, with is_ok gating later use.
     unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok() && covers_monitor(rect, info.rcMonitor)
 }
 
@@ -1593,6 +1778,7 @@ fn taskbar_above(hwnd: HWND) -> bool {
     for (bar, _) in enumerate_taskbars() {
         let mut above = bar;
         for _ in 0..1024 {
+            // SAFETY: GetWindow walks the Z order by handle value only, and above is always a previous return value or the validated taskbar handle.
             let Ok(next) = (unsafe { GetWindow(above, GW_HWNDPREV) }) else { break };
             if next.0.is_null() {
                 break;
@@ -1606,6 +1792,28 @@ fn taskbar_above(hwnd: HWND) -> bool {
     false
 }
 
+/// 是否有任务栏窗口排在 `hwnd` 上方（顶层 Z 序内向上找不到任务栏即未被遮挡）。
+/// 用于贴边兜底顶层窗口的遮挡自愈：`taskbar_above` 判定的是相反方向。
+fn taskbar_above_window(hwnd: HWND) -> bool {
+    let bars = enumerate_taskbars();
+    if bars.is_empty() {
+        return false;
+    }
+    let mut above = hwnd;
+    for _ in 0..1024 {
+        // SAFETY: the same handle-only Z-order walk applies here, starting from hwnd and moving to previous windows without touching Rust memory.
+        let Ok(next) = (unsafe { GetWindow(above, GW_HWNDPREV) }) else { break };
+        if next.0.is_null() {
+            break;
+        }
+        if bars.iter().any(|&(bar, _)| bar == next) {
+            return true;
+        }
+        above = next;
+    }
+    false
+}
+
 /// 供 ui.rs 调用的综合显隐判定：任务栏可见 && 非全屏应用 && 非外壳弹出层。
 /// 保留 `taskbar_is_visible()` 既有语义（含"任务栏被显式抬到全屏窗口之上"的例外）。
 pub fn lyrics_region_visible() -> bool {
@@ -1615,12 +1823,13 @@ pub fn lyrics_region_visible() -> bool {
     let Some(foreground) = root_foreground() else { return true };
     let shell_layer = is_shell_flyout(foreground) || is_shell_surface_class(&window_class(foreground));
     let fullscreen = foreground_is_fullscreen_app(foreground) && !taskbar_above(foreground);
-    lyrics_visibility_decision(true, fullscreen, shell_layer)
+    lyrics_visibility_decision(LyricsVisibilityInputs { taskbar_visible: true, fullscreen_app: fullscreen, shell_layer })
 }
 
 pub(crate) fn fullscreen_app_on_monitor_of(title: &str) -> bool {
     let Some(lyrics) = valid_own_window(title) else { return false; };
     root_foreground().is_some_and(|foreground| {
+        // SAFETY: the block passes two validated window handles by value to MonitorFromWindow and compares the returned HMONITOR values, so no Rust memory is dereferenced.
         let same_monitor = unsafe {
             MonitorFromWindow(foreground, MONITOR_DEFAULTTONEAREST)
                 == MonitorFromWindow(lyrics, MONITOR_DEFAULTTONEAREST)
@@ -1634,10 +1843,13 @@ mod overlay_strategy_tests {
     use super::*;
     #[test]
     fn cover_and_native_hit_target_center_at_every_taskbar_height() {
-        assert_eq!(cover_vertical_offset(48.0, 34.0), 7.0);
-        assert_eq!(cover_vertical_offset(58.0, 34.0), 12.0);
-        assert_eq!(cover_vertical_offset(87.0, 51.0), 18.0);
-        assert_eq!(cover_vertical_offset(40.0, 100.0), 0.0);
+        assert_eq!(cover_vertical_offset(48.0, 34.0, 0.0), 7.0);
+        assert_eq!(cover_vertical_offset(58.0, 34.0, 0.0), 12.0);
+        assert_eq!(cover_vertical_offset(87.0, 51.0, 0.0), 18.0);
+        assert_eq!(cover_vertical_offset(40.0, 100.0, 0.0), 0.0);
+        // 双行文字栈下移 1.5*scale 时封面同步下移；单行上移 1.0*scale。
+        assert_eq!(cover_vertical_offset(48.0, 34.0, 1.5), 8.5);
+        assert_eq!(cover_vertical_offset(48.0, 34.0, -1.0), 6.0);
     }
 
     fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
@@ -1704,18 +1916,20 @@ mod overlay_strategy_tests {
 
     #[test]
     fn topmost_policy_matches_smart_topmost() {
-        assert_eq!(topmost_mode(false, false), TopmostMode::Topmost);
-        assert_eq!(topmost_mode(true, false), TopmostMode::Fullscreen);
-        assert_eq!(topmost_mode(true, true), TopmostMode::Desktop);
-        assert_eq!(topmost_mode(false, true), TopmostMode::Desktop);
+        let inputs = |fullscreen, desktop_layer| TopmostInputs { fullscreen, desktop_layer };
+        assert_eq!(topmost_mode(inputs(false, false)), TopmostMode::Topmost);
+        assert_eq!(topmost_mode(inputs(true, false)), TopmostMode::Fullscreen);
+        assert_eq!(topmost_mode(inputs(true, true)), TopmostMode::Desktop);
+        assert_eq!(topmost_mode(inputs(false, true)), TopmostMode::Desktop);
     }
 
     #[test]
     fn visibility_decision_treats_shell_flyout_as_exemption() {
-        assert!(!lyrics_visibility_decision(false, false, false));
-        assert!(lyrics_visibility_decision(true, false, false));
-        assert!(!lyrics_visibility_decision(true, true, false));
-        assert!(lyrics_visibility_decision(true, true, true));
+        let inputs = |taskbar_visible, fullscreen_app, shell_layer| LyricsVisibilityInputs { taskbar_visible, fullscreen_app, shell_layer };
+        assert!(!lyrics_visibility_decision(inputs(false, false, false)));
+        assert!(lyrics_visibility_decision(inputs(true, false, false)));
+        assert!(!lyrics_visibility_decision(inputs(true, true, false)));
+        assert!(lyrics_visibility_decision(inputs(true, true, true)));
     }
 }
 
@@ -1755,6 +1969,7 @@ mod visibility_tests {
 
 /// 去掉 Win11 的 1px 边框与自动圆角（覆盖层要和任务栏融为一体）。
 fn remove_window_chrome(hwnd: HWND) {
+    // SAFETY: both DwmSetWindowAttribute calls pass the address of a live stack value with its exact byte size of four, selecting a u32 and a DWM corner-preference value respectively.
     unsafe {
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -1773,13 +1988,16 @@ fn remove_window_chrome(hwnd: HWND) {
 }
 
 extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
+    // SAFETY: lparam is the *mut FindCtx that find_own_window passed to EnumWindows through LPARAM, so it points at the live stack ctx that outlives the synchronous enumeration.
     let ctx = unsafe { &mut *(lparam.0 as *mut FindCtx) };
     let mut pid = 0u32;
+    // SAFETY: pid is a local u32 that stays alive and writable for the call, and hwnd is supplied by the enumeration and not retained afterwards.
     unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
     if pid != ctx.pid {
         return windows::core::BOOL(1);
     }
     let mut buf = [0u16; 128];
+    // SAFETY: buf is a 128-element u16 stack buffer and the API writes at most that many UTF-16 units, with len clamped before the slice is built.
     let len = unsafe { GetWindowTextW(hwnd, &mut buf) } as usize;
     let title = String::from_utf16_lossy(&buf[..len.min(128)]);
     if title == ctx.title {
@@ -1798,6 +2016,7 @@ struct FindCtx {
 /// 查找并校验窗口句柄仍有效（IsWindow）；失效则清缓存重新枚举。
 fn valid_own_window(title: &str) -> Option<HWND> {
     let hwnd = find_own_window(title)?;
+    // SAFETY: IsWindow only inspects the handle value and never dereferences it, so a cached handle that has since died just reports FALSE.
     if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
         invalidate_cache(title);
         return find_own_window(title);
@@ -1815,9 +2034,11 @@ fn find_own_window(title: &str) -> Option<HWND> {
         title: title.to_string(),
         found: None,
     };
+    // SAFETY: ctx is a live stack FindCtx whose address travels through LPARAM and is dereferenced only inside the synchronous enum_proc callback while this frame is alive.
     unsafe { EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut _ as isize)).ok() };
     if ctx.found.is_none() {
         for (bar, _) in enumerate_taskbars() {
+            // SAFETY: the same live ctx pointer is reused for a synchronous child enumeration per taskbar, and it cannot outlive this stack frame while the callback runs.
             let _ = unsafe { EnumChildWindows(Some(bar), Some(enum_proc), LPARAM(&mut ctx as *mut _ as isize)) };
             if ctx.found.is_some() {
                 break;
@@ -1833,11 +2054,12 @@ fn find_own_window(title: &str) -> Option<HWND> {
 
 static HWND_CACHE: std::sync::Mutex<Option<std::collections::HashMap<String, isize>>> = std::sync::Mutex::new(None);
 fn hwnd_cache_get(title: &str) -> Option<HWND> {
-    let cache = HWND_CACHE.lock().unwrap();
+    let cache = HWND_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     cache.as_ref()?.get(title).copied().map(|h| HWND(h as *mut core::ffi::c_void))
+        // SAFETY: the cached handle is only a pointer-sized value and IsWindow validates it without dereferencing, so a recycled handle simply fails the filter.
         .filter(|hwnd| unsafe { IsWindow(Some(*hwnd)) }.as_bool())
 }
 fn hwnd_cache_put(title: &str, hwnd: HWND) {
-    HWND_CACHE.lock().unwrap().get_or_insert_with(std::collections::HashMap::new)
+    HWND_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get_or_insert_with(std::collections::HashMap::new)
         .insert(title.to_string(), hwnd.0 as isize);
 }

@@ -21,6 +21,7 @@ struct CoverTarget {
 
 impl Drop for CoverTarget {
     fn drop(&mut self) {
+        // SAFETY: `self.hwnd` is the window created in unlock_window and Drop runs exactly once, so the handle is still valid and owned here and is never used again afterwards.
         let _ = unsafe { DestroyWindow(self.hwnd) };
     }
 }
@@ -43,6 +44,7 @@ pub fn cover_target_active() -> bool {
     TARGETS.with_borrow(|targets| {
         targets
             .get(crate::OVERLAY_TITLE)
+            // SAFETY: the handle belongs to a CoverTarget held in TARGETS, which only releases it in release(), so while this borrow lives the window is alive and IsWindowVisible merely reads state.
             .is_some_and(|target| unsafe { IsWindowVisible(target.hwnd) }.as_bool())
     })
 }
@@ -52,6 +54,7 @@ pub fn take_embedded_cover_click() -> bool {
     EMBEDDED_COVER_CLICKED.swap(false, Ordering::SeqCst)
 }
 
+// SAFETY: this function is only installed as lpfnWndProc on our own window class, so the system always passes a live HWND together with the original WPARAM and LPARAM of the message.
 unsafe extern "system" fn unlock_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     if msg == WM_MOUSEACTIVATE {
         return LRESULT(MA_NOACTIVATE as isize);
@@ -64,6 +67,7 @@ unsafe extern "system" fn unlock_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     target.unlock_requested = true;
                 }
             });
+            // SAFETY: `hwnd` is the window whose window procedure is running right now, so the system guarantees it stays alive for the whole of this message handler.
             let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
             return LRESULT(0);
         }
@@ -78,11 +82,13 @@ unsafe extern "system" fn unlock_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             return LRESULT(0);
         }
     }
+    // SAFETY: this is a window procedure invoked by the system with a live `hwnd` and the untouched message parameters, which are forwarded unchanged to the default handler.
     unsafe { DefWindowProcW(hwnd, msg, w, l) }
 }
 
 fn unlock_window() -> Option<CoverTarget> {
     static CLASS: OnceLock<u16> = OnceLock::new();
+    // SAFETY: the WNDCLASSW literal and class name stay alive for RegisterClassW, GetModuleHandleW and CreateWindowExW only read them, and the returned HWND is owned by CoverTarget and destroyed in Drop.
     unsafe {
         let instance = GetModuleHandleW(None).ok()?;
         let name = windows::core::w!("taskbar-lyrics-cover-unlock");
@@ -126,6 +132,7 @@ pub fn hovered() -> bool {
 
 pub fn hovered_for(title: &str) -> bool {
     TARGETS.with_borrow(|targets| {
+        // SAFETY: `target.hwnd` belongs to a CoverTarget kept alive by the surrounding borrow and `cursor` is a local POINT, so both calls only read state and each result is checked before use.
         targets.get(title).is_some_and(|target| unsafe {
             let mut cursor = POINT::default();
             IsWindowVisible(target.hwnd).as_bool()
@@ -149,18 +156,31 @@ pub fn take_floating_unlock(title: &str) -> bool {
     })
 }
 
-pub fn sync(visible: bool, dpi: f32) {
-    sync_for(crate::OVERLAY_TITLE, visible, dpi, None);
+/// 浮动锁定覆盖策略：显式锁定、显式解锁，或沿用配置中的默认锁定状态。
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum FloatingLockOverride {
+    Locked,
+    Unlocked,
+    Default,
 }
 
-pub fn sync_for(title: &str, visible: bool, dpi: f32, floating_lock: Option<bool>) {
+pub fn sync(visible: crate::overlay::Visibility, dpi: f32) {
+    sync_for(crate::OVERLAY_TITLE, visible, dpi, FloatingLockOverride::Default);
+}
+
+pub fn sync_for(title: &str, visible: crate::overlay::Visibility, dpi: f32, floating_lock: FloatingLockOverride) {
     let Some(owner) = crate::overlay::own_window(title) else {
         return;
     };
-    let (floating, click_through, target, scale, cover_size, cover_gap, cover_right) =
+    let visible = visible == crate::overlay::Visibility::Visible;
+    let (floating, click_through, target, scale, cover_size, cover_gap, cover_right, single_line) =
         crate::config::peek(|cfg| {
             let click_through = if cfg.floating_mode {
-                floating_lock.unwrap_or(cfg.floating_locked)
+                match floating_lock {
+                    FloatingLockOverride::Locked => true,
+                    FloatingLockOverride::Unlocked => false,
+                    FloatingLockOverride::Default => cfg.floating_locked,
+                }
             } else {
                 wants_click_through(cfg)
             };
@@ -180,8 +200,10 @@ pub fn sync_for(title: &str, visible: bool, dpi: f32, floating_lock: Option<bool
                 cfg.cover_size,
                 cfg.cover_gap,
                 cfg.appearance.cover_position == "Right",
+                cfg.single_line,
             )
         });
+    // SAFETY: `owner` is a live overlay window returned by own_window, the Get and SetWindowLongPtrW pair only touch its extended style bits, and the nested target handles are owned by TARGETS.
     unsafe {
         let old = GetWindowLongPtrW(owner, GWL_EXSTYLE);
         let new = if click_through {
@@ -207,7 +229,9 @@ pub fn sync_for(title: &str, visible: bool, dpi: f32, floating_lock: Option<bool
                 };
                 targets.insert(title.to_owned(), window);
             }
-            let target = targets.get_mut(title).expect("cover target inserted");
+            let Some(target) = targets.get_mut(title) else {
+                return;
+            };
             let mut rect = RECT::default();
             if GetWindowRect(owner, &mut rect).is_err() {
                 return;
@@ -223,6 +247,7 @@ pub fn sync_for(title: &str, visible: bool, dpi: f32, floating_lock: Option<bool
                 + crate::overlay::cover_vertical_offset(
                     (rect.bottom - rect.top) as f32,
                     cover as f32,
+                    if single_line { -1.0 } else { 1.5 } * scale,
                 )
                 .round() as i32;
             let bounds = (x, y, cover, cover);

@@ -4,12 +4,12 @@ use gpui_kit::component::{button::{Button, ButtonVariants}, switch::Switch, Wind
 
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, rgb, rgba, AnyElement, Context, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, SharedString, Styled, Window, StatefulInteractiveElement,
+    div, px, rgb, rgba, AnyElement, Context, FontWeight, IntoElement,
+    ParentElement, SharedString, Styled, Window,
 };
 
 use crate::config::{TrackOffsetSort};
-use crate::settings::{self, SettingsWindow};
+use crate::settings::{self, SettingsWindow, SwitchState};
 
 /// GPUI 的鼠标事件类型别名（保持 listener 闭包签名可读）。
 type MouseButtonEvent = gpui_kit::ClickEvent;
@@ -28,17 +28,17 @@ fn badge(text: String, color: u32) -> AnyElement {
         .rounded(px(10.0))
         .bg(rgba((color << 8) | 0x30))
         .text_color(rgb(color))
-        .text_size(px(10.0))
+        .text_size(px(11.0))
         .line_height(px(13.0))
         .child(text)
         .into_any_element()
 }
 
 fn toggle(
-    on: bool, id: impl Into<gpui_kit::ElementId>, cx: &mut Context<SettingsWindow>,
+    state: SwitchState, id: impl Into<gpui_kit::ElementId>, cx: &mut Context<SettingsWindow>,
     action: impl Fn(&mut SettingsWindow, &bool, &mut Window, &mut Context<SettingsWindow>) + 'static,
 ) -> AnyElement {
-    Switch::new(id).checked(on).accessibility_label(crate::i18n::text("设置开关")).on_change(cx.listener(action)).into_any_element()
+    Switch::new(id).checked(state.is_on()).accessibility_label(crate::i18n::text("设置开关")).on_change(cx.listener(action)).into_any_element()
 }
 
 #[derive(Clone, Copy)]
@@ -99,9 +99,9 @@ pub(crate) fn general_page(window: &mut gpui_kit::Window, cx: &mut Context<Setti
     startup_card = startup_card.child(row(
         "开机自动启动",
         "登录 Windows 后自动运行，随时在任务栏显示歌词。",
-        toggle(startup, "general-startup", cx, |_, _, _, cx| {
+        toggle(if startup { SwitchState::On } else { SwitchState::Off }, "general-startup", cx, |_, _, _, cx| {
             let now = !crate::startup::is_enabled();
-            if let Err(error) = crate::startup::set_enabled(now) {
+            if let Err(error) = crate::startup::set_enabled(if now { crate::startup::StartupEnabled::Enabled } else { crate::startup::StartupEnabled::Disabled }) {
                 crate::settings::feedback(format!("自启设置失败：{error}"));
             }
             cx.notify();
@@ -111,7 +111,7 @@ pub(crate) fn general_page(window: &mut gpui_kit::Window, cx: &mut Context<Setti
     startup_card = startup_card.child(row(
         "启动时检查更新",
         "打开应用时自动检查 GitHub 上的新版本，发现后提示更新。",
-        toggle(check_updates, "general-check-updates", cx, |_, checked, _, cx| {
+        toggle(if check_updates { SwitchState::On } else { SwitchState::Off }, "general-check-updates", cx, |_, checked, _, cx| {
             let enabled = *checked;
             crate::config::with(false, |c| c.check_updates_on_start = enabled);
             if enabled {
@@ -144,33 +144,18 @@ pub(crate) fn general_page(window: &mut gpui_kit::Window, cx: &mut Context<Setti
     ] {
         let selected = theme == value;
         let value: &'static str = value;
-        segments = segments.child(
-            div()
-                .id(SharedString::new(format!("general-theme-{value}")))
-                .flex_none()
-                .px_3()
-                .py_1()
-                .rounded(px(5.0))
-                .bg(if selected {
-                    rgba(colors().sidebar_item_active)
-                } else {
-                    rgba(0x00000000)
-                })
-                .text_size(px(11.0))
-                .text_color(if selected {
-                    rgb(colors().text_main)
-                } else {
-                    rgb(colors().text_sub)
-                })
-                .cursor_pointer()
-                .hover(|s| s.bg(rgba(colors().sidebar_item_hover)))
-                .tab_index(0).focus_visible(|s| s.border_1().border_color(crate::settings::focus_color())).on_click( cx.listener(move |_, _, _, cx| {
-                    crate::config::with(false, |c| c.tool_window_theme = value.to_string());
-                    crate::settings::sync_component_theme(cx);
-                    cx.notify();
-                }))
-                .child(crate::i18n::text(label)),
-        );
+        segments = segments.child(super::selectable_item(
+            format!("general-theme-{value}"),
+            crate::i18n::text(label),
+            if selected { super::RadioMark::Selected } else { super::RadioMark::Unselected },
+            super::ItemBorder::Borderless,
+            cx,
+            move |_, _, cx| {
+                crate::config::with(false, |c| c.tool_window_theme = value.to_string());
+                crate::settings::sync_component_theme(cx);
+                cx.notify();
+            },
+        ));
     }
     ui_card = ui_card.child(row(
         "界面主题",
@@ -229,12 +214,14 @@ fn hotkey_window() -> Option<windows::Win32::Foundation::HWND> {
     use windows::core::{HSTRING, PCWSTR};
     use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, HWND_MESSAGE};
     let class = HSTRING::from("tlr-hotkey-msg");
+    // SAFETY: `class` is a live HSTRING whose `PCWSTR` is NUL-terminated and valid for the whole call, `HWND_MESSAGE` is the documented message-only parent pseudo-handle, and the returned `HWND` is a plain handle wrapped by `.ok()` so a null/error result becomes `None` instead of being used.
     unsafe { FindWindowExW(Some(HWND_MESSAGE), None, PCWSTR(class.as_ptr()), None).ok() }
 }
 
 fn unregister_hotkey(action_id: i32) {
     #[cfg(target_os = "windows")]
     if let Some(hwnd) = hotkey_window() {
+        // SAFETY: `hwnd` is a live message-only window handle returned by `hotkey_window()`, and `UnregisterHotKey` only removes a registration for this thread/`action_id`; its BOOL result is ignored because a missing registration is harmless.
         unsafe {
             let _ = windows::Win32::UI::Input::KeyboardAndMouse::UnregisterHotKey(
                 Some(hwnd),
@@ -275,7 +262,7 @@ pub(crate) fn hotkeys_page(
     card_el = card_el.child(row(
         "启用全局快捷键",
         "关闭后保留所有绑定，但取消系统热键注册。",
-        toggle(enabled, "hotkey-master", cx, |_, _, _, cx| {
+        toggle(if enabled { SwitchState::On } else { SwitchState::Off }, "hotkey-master", cx, |_, _, _, cx| {
             let now = !hotkeys_enabled();
             crate::config::with(false, |c| {
                 c.hotkey_bindings.insert(
@@ -312,7 +299,7 @@ pub(crate) fn hotkeys_page(
             .child(div().w(px(180.0)).child(this.input(SettingsInput::Hotkey(index))))
             .child(badge(status.0, status.1))
             .child(toggle(
-                action_enabled,
+                if action_enabled { SwitchState::On } else { SwitchState::Off },
                 SharedString::new(format!("hotkey-row-{action_id}")),
                 cx,
                 move |_, _, _, cx| {
@@ -438,7 +425,7 @@ fn offset_cell(label: &str, value: i64) -> AnyElement {
         .min_w(px(96.0))
         .child(
             div()
-                .text_size(px(10.0))
+                .text_size(px(11.0))
                 .text_color(rgb(c.text_sub))
                 .child(crate::i18n::text(label)),
         )
@@ -460,7 +447,7 @@ pub(crate) fn offset_page(
     window: &mut gpui_kit::Window,
     cx: &mut Context<SettingsWindow>,
 ) -> AnyElement {
-    let narrow = this.content_width() < 720.0;
+    let narrow = this.content_width() < settings::LAYOUT_NARROW_CONTENT;
     let search = this.input_value(crate::settings::SettingsInput::OffsetSearch, cx).to_string();
     let entries = crate::config::load_track_offsets();
     let page = this.track_offset_page(&entries, &search, 8);
@@ -472,7 +459,7 @@ pub(crate) fn offset_page(
         "当前歌曲",
         "偏移按歌曲和歌词源分别保存，修改后会立即应用。",
     );
-    let track = crate::smtc::ACTIVE_TRACK.lock().unwrap().clone().unwrap_or_default();
+    let track = crate::smtc::ACTIVE_TRACK.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone().unwrap_or_default();
     if track.title.is_empty() {
         current_card = current_card.child(
             div()
@@ -489,7 +476,7 @@ pub(crate) fn offset_page(
                 )
                 .child(
                     div()
-                        .text_size(px(10.5))
+                        .text_size(px(11.0))
                         .text_color(rgb(colors().text_sub))
                         .child(crate::i18n::text("播放任意歌曲后即可在此调整它的单曲偏移。")),
                 )
@@ -515,7 +502,7 @@ pub(crate) fn offset_page(
             )
             .child(
                 div()
-                    .text_size(px(10.5))
+                    .text_size(px(11.0))
                     .text_color(rgb(colors().text_sub))
                     .child(crate::i18n::text(format!(
                         "{} · {}",
@@ -545,8 +532,8 @@ pub(crate) fn offset_page(
             .child(offset_cell("单曲偏移", track_offset))
             .child(offset_cell("最终效果", effective));
 
-        let (title, artist) = (track.title.clone(), track.artist.clone());
-        let (source, lyric) = (source_app.clone(), lyric_source.clone());
+        let (title, artist) = (track.title.clone(), track.artist);
+        let (source, lyric) = (source_app, lyric_source);
         let mut stepper = div().flex().flex_row().items_center().gap_2();
         stepper = stepper.child(button(
             "−",
@@ -606,7 +593,7 @@ pub(crate) fn offset_page(
             ButtonStyle::Ghost,
             cx,
             {
-                let (t, a, s, l) = (title.clone(), artist.clone(), source.clone(), lyric.clone());
+                let (t, a, s, l) = (title, artist, source, lyric);
                 move |_, _, _, cx| {
                     crate::config::set_track_offset(
                         &t,
@@ -720,7 +707,7 @@ pub(crate) fn offset_page(
                 )
                 .child(
                     div()
-                        .text_size(px(10.5))
+                        .text_size(px(11.0))
                         .text_color(rgb(colors().text_sub))
                         .child(crate::i18n::text(if page.unfiltered_count == 0 {
                             "在上方当前歌曲处调整，或从托盘菜单修改偏移。"
@@ -741,7 +728,7 @@ pub(crate) fn offset_page(
                 .py_2()
                 .border_b_1()
                 .border_color(rgba(colors().card_border << 8 | 0x80))
-                .text_size(px(10.0))
+                .text_size(px(11.0))
                 .text_color(rgb(colors().text_sub))
                 .child(div().flex_1().child(crate::i18n::text("歌曲")))
                 .child(div().w(px(90.0)).child(crate::i18n::text("歌词来源")))
@@ -839,16 +826,16 @@ pub(crate) fn offset_page(
                             .when(narrow, |column| column.flex_none().w_full())
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(12.0))
                                     .child(crate::i18n::text(if title.is_empty() {
                                         "未知歌曲".to_string()
                                     } else {
-                                        title.clone()
+                                        title
                                     })),
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.0))
+                                    .text_size(px(11.0))
                                     .text_color(rgb(colors().text_sub))
                                     .child(crate::i18n::text(format!(
                                         "{} · {} · {}",
@@ -865,7 +852,7 @@ pub(crate) fn offset_page(
                     .child(
                         div()
                             .w(px(90.0))
-                            .text_size(px(10.5))
+                            .text_size(px(11.0))
                             .text_color(rgb(colors().text_sub))
                             .child(source_name(&lyric_source)),
                     )
@@ -873,7 +860,7 @@ pub(crate) fn offset_page(
                     .child(
                         div()
                             .w(px(90.0))
-                            .text_size(px(10.0))
+                            .text_size(px(11.0))
                             .text_color(rgb(colors().text_sub))
                             .child(relative_time(entry.updated_at)),
                     )

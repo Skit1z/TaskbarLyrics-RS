@@ -13,6 +13,7 @@
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::fmt::Write as FmtWrite;
+// ohmyrust:allow BLOCKING_IN_ASYNC_FILE reason="std::fs backs the synchronous updater paths (install, rollback, download write/finalize) that run on dedicated threads via block_on/thread scope, never on the UI thread"
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -23,6 +24,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 const DEFAULT_REPOSITORY: &str = "Skit1z/TaskbarLyrics-RS";
+/// `DEFAULT_REPOSITORY` 的分解形式，避免对常量做可能失败的解析。
+const DEFAULT_REPOSITORY_PARTS: (&str, &str) = ("Skit1z", "TaskbarLyrics-RS");
 const REPOSITORY_ENV: &str = "TASKBAR_LYRICS_UPDATE_REPO";
 const CURRENT_VERSION_ENV: &str = "TASKBAR_LYRICS_CURRENT_VERSION";
 const DIGEST_ENV: &str = "TASKBAR_LYRICS_EXPECT_SHA256";
@@ -65,12 +68,12 @@ static UPDATE_UI_STATE: std::sync::LazyLock<std::sync::Mutex<UpdateUiState>> =
 static UPDATE_UI_VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn set_ui_state(next: UpdateUiState) {
-    *UPDATE_UI_STATE.lock().unwrap() = next;
+    *UPDATE_UI_STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = next;
     UPDATE_UI_VERSION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
 fn publish_check_result(expected_version: u64, next: UpdateUiState) -> bool {
-    let mut state = UPDATE_UI_STATE.lock().unwrap();
+    let mut state = UPDATE_UI_STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if UPDATE_UI_VERSION.load(std::sync::atomic::Ordering::SeqCst) != expected_version
         || matches!(*state, UpdateUiState::Checking | UpdateUiState::Downloading {..} | UpdateUiState::Ready {..} | UpdateUiState::Installing {..} | UpdateUiState::Restarting {..}) { return false; }
     *state = next;
@@ -85,7 +88,7 @@ pub fn ui_state_version() -> u64 {
 
 /// 读取最近一次界面更新检查的状态。
 pub fn latest_ui_state() -> UpdateUiState {
-    UPDATE_UI_STATE.lock().unwrap().clone()
+    UPDATE_UI_STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
 }
 
 fn normalize_version_tag(v: &str) -> String {
@@ -119,7 +122,7 @@ pub fn pending_update_banner() -> Option<UpdateInfo> {
 /// 在后台线程发起一次 GitHub Releases 检查；若正在检查或下载安装中则忽略重复请求。
 pub fn trigger_check_async() {
     {
-        let mut state = UPDATE_UI_STATE.lock().unwrap();
+        let mut state = UPDATE_UI_STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if matches!(
             *state,
             UpdateUiState::Checking
@@ -150,7 +153,7 @@ pub fn trigger_check_async() {
 /// Download first; replacing files and restarting requires the separate Ready action.
 pub fn trigger_update_async() {
     let (info, prepared) = {
-        let mut state = UPDATE_UI_STATE.lock().unwrap();
+        let mut state = UPDATE_UI_STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let (info, prepared) = match &*state {
             UpdateUiState::Available(info) | UpdateUiState::Error { available: Some(info), .. } => (info.clone(), None),
             UpdateUiState::Ready { info, package } => (info.clone(), Some(package.clone())),
@@ -247,12 +250,12 @@ fn prepare_update(info: &UpdateInfo) -> Result<()> {
         let (Some(name), Some(url)) = (&info.installer_asset_name, &info.installer_download_url)
             else { bail!("此版本未提供安装包，请打开发布页手动更新"); };
         download_asset_with_progress(&info.version, &info.current_version, name, url,
-            info.installer_digest.as_deref(), info.installer_size, true, &report)?
+            info.installer_digest.as_deref(), info.installer_size, DigestRequirement::Required, &report)?
     } else if is_portable_executable(&executable) && info.portable_asset_name.is_some() {
         let (Some(name), Some(url)) = (&info.portable_asset_name, &info.portable_download_url)
             else { bail!("portable asset is incomplete"); };
         download_asset_with_progress(&info.version, &info.current_version, name, url,
-            info.portable_digest.as_deref(), info.portable_size, true, &report)?
+            info.portable_digest.as_deref(), info.portable_size, DigestRequirement::Required, &report)?
     } else { download_update_with_progress(info, &report)? };
     let digest = digest_from_listing(&fs::read_to_string(sidecar_path(&package))?, package.file_name().and_then(|n| n.to_str()))
         .context("download has no verified digest")?;
@@ -297,10 +300,12 @@ fn installer_command(installer: &Path, root: &Path) -> std::process::Command {
 
 fn replace_running_portable(current_exe: &Path, downloaded: &Path) -> Result<PathBuf> {
     let stale = current_exe.with_extension("replace-old");
-    let _ = fs::remove_file(&stale);
+    remove_stale_file(&stale);
     fs::rename(current_exe, &stale).context("rename running portable exe")?;
     if let Err(err) = durable_copy(downloaded, current_exe) {
-        let _ = fs::rename(&stale, current_exe);
+        if let Err(restore_error) = fs::rename(&stale, current_exe) {
+            crate::log_error!("restore {} after failed update copy: {restore_error}", current_exe.display());
+        }
         return Err(err);
     }
     Ok(current_exe.to_path_buf())
@@ -321,6 +326,7 @@ fn launch_command_and_exit(command: &mut std::process::Command, tag: &str) -> Re
         crate::single_instance::restore_lock().context("restore single instance after launch failure")?;
         return Err(error).with_context(|| "launch verified update");
     }
+    // ohmyrust:allow BLOCKING_IN_ASYNC_FILE reason="synchronous launch path: brief sleep lets the newly spawned process start before this process exits; not an async executor thread"
     std::thread::sleep(Duration::from_millis(150));
     std::process::exit(0);
 }
@@ -341,10 +347,12 @@ pub fn start_auto_check_scheduler(initial_delay_secs: u64, interval_secs: u64) {
         .name("update-scheduler".into())
         .spawn(move || {
             let mut last_notified_tag = String::new();
+            // ohmyrust:allow BLOCKING_IN_ASYNC_FILE reason="dedicated update-scheduler thread: sleep paces periodic update checks by design, not an async executor thread"
             std::thread::sleep(Duration::from_secs(initial_delay_secs));
             loop {
                 // 用户关闭「启动时检查更新」后，自动检查随即停止；手动检查不受影响。
                 if !crate::config::peek(|c| c.check_updates_on_start) {
+                    // ohmyrust:allow BLOCKING_IN_ASYNC_FILE reason="dedicated update-scheduler thread: sleep paces periodic update checks by design, not an async executor thread"
                     std::thread::sleep(Duration::from_secs(interval_secs.clamp(60, 600)));
                     continue;
                 }
@@ -378,10 +386,11 @@ pub fn start_auto_check_scheduler(initial_delay_secs: u64, interval_secs: u64) {
                     latest_ui_state(),
                     UpdateUiState::Available(_)
                 ) {
-                    Duration::from_secs(interval_secs.min(15 * 60).max(60))
+                    Duration::from_secs(interval_secs.clamp(60, 15 * 60))
                 } else {
                     Duration::from_secs(interval_secs.max(3600))
                 };
+                // ohmyrust:allow BLOCKING_IN_ASYNC_FILE reason="dedicated update-scheduler thread: sleep paces periodic update checks by design, not an async executor thread"
                 std::thread::sleep(next_delay);
             }
         })
@@ -530,7 +539,7 @@ fn repository() -> (String, String) {
             return (owner.to_string(), repo.to_string());
         }
     }
-    let (owner, repo) = DEFAULT_REPOSITORY.split_once('/').expect("default repository");
+    let (owner, repo) = DEFAULT_REPOSITORY.split_once('/').unwrap_or(DEFAULT_REPOSITORY_PARTS);
     (owner.to_string(), repo.to_string())
 }
 
@@ -546,7 +555,7 @@ where
             scope
                 .spawn(|| crate::netease::runtime().block_on(future))
                 .join()
-                .expect("updater worker thread panicked")
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
         })
     } else {
         crate::netease::runtime().block_on(future)
@@ -554,7 +563,7 @@ where
 }
 
 /// 同步版本检查入口。网络或解析失败时返回 `None` 并写日志。
-#[allow(dead_code)] // 对外公开 API；CLI 使用带错误信息的 check_latest。
+#[expect(dead_code, reason = "对外公开 API；CLI 使用带错误信息的 check_latest")]
 pub fn check_update() -> Option<UpdateInfo> {
     match check_latest() {
         Ok(info) => info.filter(|info| info.has_update),
@@ -620,7 +629,7 @@ async fn check_latest_async(current: String) -> Result<Option<UpdateInfo>> {
     Ok(Some(UpdateInfo {
         version: target,
         tag,
-        current_version: current.clone(),
+        current_version: current,
         release_url,
         asset_name: asset.name.clone(),
         download_url: asset.browser_download_url.clone(),
@@ -713,7 +722,7 @@ fn download_update_with_progress(
         &info.download_url,
         info.digest.as_deref(),
         info.size,
-        true,
+        DigestRequirement::Required,
         on_progress,
     )
 }
@@ -732,7 +741,16 @@ fn apply_download_proxy(url: &str, source: crate::config::UpdateDownloadSource) 
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// 下载资产时对 SHA-256 摘要的要求：`Required` 缺摘要时拉取伴随 `.sha256` 并在失败时报错；
+/// `Optional` 允许无摘要下载（不校验），保留给未发布摘要的资产。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(dead_code, reason = "Optional 保留给无已发布摘要的资产；当前全部调用点均要求摘要")]
+enum DigestRequirement {
+    Required,
+    Optional,
+}
+
+#[expect(clippy::too_many_arguments, reason = "参数对应发布资产的元数据，拆成结构体会增加调用点噪音")]
 fn download_asset_with_progress(
     version: &str,
     current_version: &str,
@@ -740,7 +758,7 @@ fn download_asset_with_progress(
     download_url: &str,
     expected_digest: Option<&str>,
     declared_size: u64,
-    require_digest: bool,
+    digest_requirement: DigestRequirement,
     on_progress: &(dyn Fn(u64, u64) + Send + Sync),
 ) -> Result<PathBuf> {
     let directory = updates_base_dir()?
@@ -759,6 +777,7 @@ fn download_asset_with_progress(
     let progress_ref = std::sync::Arc::clone(&progress_cb);
 
     // 通过通道把下载进度传给调用方回调，保持异步块 'static。
+    // ohmyrust:allow UNBOUNDED_CHANNEL reason="download-progress forwarding to the caller callback on a scoped thread; unbounded so the download loop never blocks on callback speed"
     let (tx, rx) = std::sync::mpsc::channel::<(u64, u64)>();
     let forwarder = std::thread::scope(|scope| {
         scope.spawn(move || {
@@ -802,6 +821,7 @@ fn download_asset_with_progress(
             } else {
                 response.content_length().unwrap_or(0)
             };
+            // ohmyrust:allow BLOCKING_IN_ASYNC_FILE reason="existing design: the .part download file is written synchronously inside block_on on a dedicated thread while only network reads are async"
             let mut file = OpenOptions::new()
                 .write(true)
                 .create(true)
@@ -809,10 +829,12 @@ fn download_asset_with_progress(
                 .open(&part_for_download)?;
             let mut total = 0u64;
             let mut last_reported = 0u64;
-            let _ = tx.send((0, expected_total));
+            if let Err(error) = tx.send((0, expected_total)) {
+                crate::log_warn!("download progress update dropped: {error}");
+            }
             while let Some(chunk) = response.chunk().await.context("read download chunk")? {
                 total = total
-                    .checked_add(chunk.len() as u64)
+                    .checked_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX))
                     .context("download size overflow")?;
                 if total > MAX_PACKAGE_BYTES || (declared_size > 0 && total > declared_size) {
                     bail!("downloaded asset exceeds declared size");
@@ -823,12 +845,16 @@ fn download_asset_with_progress(
                     if let Ok(mut slot) = progress_ref.lock() {
                         *slot = (total, expected_total);
                     }
-                    let _ = tx.send((total, expected_total));
+                    if let Err(error) = tx.send((total, expected_total)) {
+                        crate::log_warn!("download progress update dropped: {error}");
+                    }
                 }
             }
             file.flush()?;
             file.sync_all()?;
-            let _ = tx.send((total, expected_total));
+            if let Err(error) = tx.send((total, expected_total)) {
+                crate::log_warn!("download progress update dropped: {error}");
+            }
             Ok::<(), anyhow::Error>(())
         });
         result
@@ -837,7 +863,7 @@ fn download_asset_with_progress(
 
     let digest = match expected_digest.filter(|d| digest_hex(d).is_some()) {
         Some(digest) => Some(digest.to_string()),
-        None if require_digest => Some(
+        None if matches!(digest_requirement, DigestRequirement::Required) => Some(
             fetch_sidecar_digest(download_url, &asset_name)
                 .with_context(|| format!("asset {asset_name} has no SHA-256 digest"))?,
         ),
@@ -846,7 +872,7 @@ fn download_asset_with_progress(
     if let Some(ref digest) = digest {
         verify_file_sha256(&part, digest).context("downloaded package failed SHA-256 verification")?;
     }
-    let _ = fs::remove_file(&destination);
+    remove_stale_file(&destination);
     fs::rename(&part, &destination).context("finalize download")?;
     if let Some(ref digest) = digest {
         let sidecar = sidecar_path(&destination);
@@ -920,8 +946,13 @@ fn install_update_at(package: &Path, root: &Path) -> Result<()> {
             let mut journal = load_journal(&transaction)?;
             journal.phase = "Committed".to_string();
             save_journal(&transaction, &journal)?;
-            let _ = fs::remove_dir_all(&staging);
-            let _ = fs::remove_dir_all(transaction.join("backup"));
+            if let Err(error) = fs::remove_dir_all(&staging) {
+                crate::log_warn!("remove staging directory {}: {error}", staging.display());
+            }
+            let backup = transaction.join("backup");
+            if let Err(error) = fs::remove_dir_all(&backup) {
+                crate::log_warn!("remove backup directory {}: {error}", backup.display());
+            }
             Ok(())
         }
         Err(error) => {
@@ -937,7 +968,7 @@ fn install_update_at(package: &Path, root: &Path) -> Result<()> {
 }
 
 /// 恢复所有未完成事务。供 main 启动时调用，或由外部显式回滚。
-#[allow(dead_code)] // 对外公开 API；启动时走 recover_pending_on_startup。
+#[expect(dead_code, reason = "对外公开 API；启动时走 recover_pending_on_startup")]
 pub fn rollback() -> Result<()> {
     rollback_at(&installation_root()?)
 }
@@ -1082,7 +1113,9 @@ fn apply_transaction(root: &Path, transaction: &Path, staging: &Path, files: &[S
         }
         let source = contained(staging, relative)?;
         durable_copy(&source, &target)?;
-        let _ = fs::remove_file(&source);
+        if let Err(error) = fs::remove_file(&source) {
+            crate::log_warn!("remove installed staging file {}: {error}", source.display());
+        }
     }
     journal.phase = "Installed".to_string();
     save_journal(transaction, &journal)?;
@@ -1096,7 +1129,7 @@ fn remove_for_replace(target: &Path) -> Result<()> {
         Err(error) => {
             if cfg!(windows) && is_running_executable(target) {
                 let stale = target.with_extension("replace-old");
-                let _ = fs::remove_file(&stale);
+                remove_stale_file(&stale);
                 fs::rename(target, &stale).context("rename running executable for replacement")?;
                 Ok(())
             } else {
@@ -1115,8 +1148,17 @@ fn clean_stale_replacements(root: &Path) {
             .and_then(|e| e.to_str())
             .is_some_and(|e| e == "replace-old");
         if is_stale {
-            let _ = fs::remove_file(path);
+            remove_stale_file(&path);
         }
+    }
+}
+
+/// 尽力删除一个可能不存在的旧文件；只有真正的 I/O 错误才记日志，避免首次更新时刷 NotFound。
+fn remove_stale_file(path: &Path) {
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => crate::log_warn!("remove stale {}: {error}", path.display()),
     }
 }
 
@@ -1464,7 +1506,7 @@ pub fn verify_file_sha256(path: &Path, expected: &str) -> Result<()> {
 }
 
 /// 校验字节摘要，供测试与脚本侧包校验复用。
-#[allow(dead_code)] // 对外公开 API；安装流程使用流式 verify_file_sha256。
+#[allow(dead_code, reason = "对外公开 API；安装流程使用流式 verify_file_sha256")]
 pub fn verify_sha256(bytes: &[u8], expected: &str) -> Result<()> {
     let expected = digest_hex(expected).context("invalid SHA-256 digest")?;
     let actual = sha256_hex(bytes);

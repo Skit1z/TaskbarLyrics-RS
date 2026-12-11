@@ -23,7 +23,7 @@ pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
             continue;
         }
         let value = digit(byte)?;
-        acc = (acc << 6) | value as u32;
+        acc = (acc << 6) | u32::from(value);
         bits += 6;
         if bits >= 8 {
             bits -= 8;

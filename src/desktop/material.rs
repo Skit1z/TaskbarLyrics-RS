@@ -32,6 +32,7 @@ fn compositor() -> Result<Compositor> {
         let mut slot = slot.borrow_mut();
         if slot.is_none() {
             let queue = if DispatcherQueue::GetForCurrentThread().is_ok() { None } else {
+                // SAFETY: CreateDispatcherQueueController takes the options struct by value and returns an owned COM controller, so no pointer or lifetime contract is involved and any failure is propagated by the ? operator.
                 Some(unsafe { CreateDispatcherQueueController(DispatcherQueueOptions {
                     dwSize: std::mem::size_of::<DispatcherQueueOptions>() as u32,
                     threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA,
@@ -39,7 +40,8 @@ fn compositor() -> Result<Compositor> {
             };
             *slot = Some(Runtime { compositor: Compositor::new()?, _queue: queue });
         }
-        Ok(slot.as_ref().unwrap().compositor.clone())
+        let runtime = slot.as_ref().ok_or(windows::Win32::Foundation::E_UNEXPECTED)?;
+        Ok(runtime.compositor.clone())
     })
 }
 
@@ -56,10 +58,12 @@ fn invalid_argument() -> windows::core::Error {
 impl IGraphicsEffectD2D1Interop_Impl for GaussianBlur_Impl {
     fn GetEffectId(&self) -> Result<GUID> { Ok(GUID::from_u128(0x1feb6d69_2fe6_4ac9_8c58_1d7f93e7a6a5)) }
     fn GetNamedPropertyMapping(&self, name: &PCWSTR, index: *mut u32, mapping: *mut GRAPHICS_EFFECT_PROPERTY_MAPPING) -> Result<()> {
+        // SAFETY: name is a caller-supplied NUL-terminated UTF-16 string owned by the effect framework for the whole call, which is exactly what PCWSTR::to_string requires in order to read up to that terminator.
         let index_value = match unsafe { name.to_string()? }.as_str() {
             "BlurAmount" => 0, "Optimization" => 1, "BorderMode" => 2, _ => return Err(invalid_argument()),
         };
         if index.is_null() || mapping.is_null() { return Err(invalid_argument()); }
+        // SAFETY: Both output pointers were checked for null on the line above, and the D2D effect runtime guarantees they reference writable, aligned u32 storage owned by the caller for this call.
         unsafe { *index = index_value; *mapping = GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT; }
         Ok(())
     }
@@ -78,7 +82,19 @@ impl IGraphicsEffectD2D1Interop_Impl for GaussianBlur_Impl {
 }
 
 struct NativeWindow(HWND);
-impl Drop for NativeWindow { fn drop(&mut self) { let _ = unsafe { DestroyWindow(self.0) }; } }
+impl Drop for NativeWindow {
+    fn drop(&mut self) {
+        // SAFETY: self.0 is an HWND created by CreateWindowExW and owned by this NativeWindow, and Drop runs at most once, so DestroyWindow never touches a stale or foreign handle.
+        let _ = unsafe { DestroyWindow(self.0) };
+    }
+}
+
+/// 材质配置输入：浅色/深色主题与浮动面板/任务栏面板两种宿主形态。
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct MaterialInputs {
+    pub light: bool,
+    pub floating: bool,
+}
 
 pub struct Material {
     target: DesktopWindowTarget,
@@ -97,34 +113,44 @@ pub struct Material {
     last_blur: Cell<f32>,
 }
 
+// SAFETY: This is a Win32 window procedure that the system invokes with a live HWND from the class we registered, and it forwards the raw parameter words unchanged to DefWindowProcW.
 unsafe extern "system" fn material_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     if message == WM_NCHITTEST { return LRESULT(HTTRANSPARENT as isize); }
     if message == WM_MOUSEACTIVATE { return LRESULT(MA_NOACTIVATE as isize); }
+    // SAFETY: DefWindowProcW receives the exact hwnd, message and w/l values the system supplied to this window procedure, so every handle and pointer is valid for the duration of the call.
     unsafe { DefWindowProcW(hwnd, message, w, l) }
 }
 
 impl Material {
-    pub fn new(light: bool, floating: bool, scale: f32) -> Result<Self> {
+    pub fn new(inputs: MaterialInputs, scale: f32) -> Result<Self> {
+        let floating = inputs.floating;
         let compositor = compositor()?;
         static CLASS: OnceLock<u16> = OnceLock::new();
+        // SAFETY: GetModuleHandleW(None) takes no pointer arguments and only returns a handle to the already-loaded process image, with the null failure case propagated by the ? operator.
         let instance = unsafe { GetModuleHandleW(None) }?;
+        // SAFETY: The WNDCLASSW is a temporary whose address is valid for the call, its class-name literal is NUL-terminated, and material_proc matches the WNDPROC signature the class requires.
         CLASS.get_or_init(|| unsafe { RegisterClassW(&WNDCLASSW {
             lpfnWndProc: Some(material_proc), hInstance: instance.into(),
             lpszClassName: windows::core::w!("taskbar-lyrics-material"), ..Default::default()
         }) });
+        // SAFETY: All string arguments are NUL-terminated static literals, parent and menu are None, and the returned HWND is immediately wrapped in NativeWindow, which owns and destroys it.
         let window = NativeWindow(unsafe { CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP | WS_EX_TRANSPARENT,
             windows::core::w!("taskbar-lyrics-material"), windows::core::w!("TaskbarLyrics material"),
             WS_POPUP, -32000, -32000, 1, 1, None, None, Some(instance.into()), None,
         ) }?);
         let enabled = 1u32;
+        // SAFETY: window.0 is the live HWND created just above, and the attribute blob is a stack u32 whose exact 4-byte length is passed, which is what Windows expects for this window attribute.
         unsafe { DwmSetWindowAttribute(window.0, DWMWINDOWATTRIBUTE(17), &enabled as *const _ as _, 4) }?;
         // 禁止 Windows 11 为材质宿主弹窗自动绘制灰色圆角边框（避免隐藏/透明瞬间出现空框残影）。
         let no_border: u32 = 0xFFFFFFFE;
+        // SAFETY: no_border is a live stack u32 that Windows only reads during the call and 4 is its exact byte length; a failure just means the attribute is unsupported and is deliberately ignored.
         let _ = unsafe { DwmSetWindowAttribute(window.0, DWMWA_BORDER_COLOR, &no_border as *const _ as _, 4) };
         let no_round = DWMWCP_DONOTROUND.0;
+        // SAFETY: no_round is a stack u32 whose address and 4-byte size are passed consistently, and DwmSetWindowAttribute only reads that blob for the duration of the call.
         let _ = unsafe { DwmSetWindowAttribute(window.0, DWMWA_WINDOW_CORNER_PREFERENCE, &no_round as *const _ as _, 4) };
         let interop: ICompositorDesktopInterop = compositor.cast()?;
+        // SAFETY: interop is a successfully cast ICompositorDesktopInterop for the live compositor, and the HWND supplied is the material window that outlives the returned DesktopWindowTarget.
         let target = unsafe { interop.CreateDesktopWindowTarget(window.0, true) }?;
         let root = compositor.CreateContainerVisual()?;
         root.SetOpacity(0.0)?;
@@ -151,11 +177,12 @@ impl Material {
         root.Children()?.InsertAtTop(&tint)?;
         let material = Self { target, compositor, factory: RefCell::new(factory), root, blur, tint, geometry, tint_brush, window,
             last_bounds: Cell::new(None), shown: Cell::new(false), last_opacity: Cell::new(0.0), last_tint: Cell::new(None), last_blur: Cell::new(if floating {32.0*scale} else {24.0*scale}) };
-        material.configure(light, floating)?;
+        material.configure(inputs)?;
         Ok(material)
     }
 
-    pub fn configure(&self, light: bool, floating: bool) -> Result<()> {
+    pub fn configure(&self, inputs: MaterialInputs) -> Result<()> {
+        let MaterialInputs { light, floating } = inputs;
         let (brightness, opacity, amount) = crate::config::peek(|cfg| {
             if floating {
                 (cfg.floating_panel_brightness.clamp(0.0, 1.0),
@@ -177,7 +204,7 @@ impl Material {
             *self.factory.borrow_mut() = factory;
             self.last_blur.set(amount);
         }
-        let color = tint_color(light, brightness, opacity);
+        let color = tint_color(if light { ThemeShade::Light } else { ThemeShade::Dark }, brightness, opacity);
         if self.last_tint.get() != Some(color) {
             self.tint_brush.SetColor(color)?;
             self.last_tint.set(Some(color));
@@ -187,6 +214,7 @@ impl Material {
 
     pub fn update(&self, owner: HWND, opacity: f32, scale: f32) -> Result<()> {
         let mut rect = windows::Win32::Foundation::RECT::default();
+        // SAFETY: owner is GPUI's live top-level HWND and rect is an initialized stack RECT, so Windows gets a valid aligned destination for its output, with the error case propagated by ?.
         unsafe { GetWindowRect(owner, &mut rect) }?;
         self.update_bounds(owner, rect, opacity, scale)
     }
@@ -217,6 +245,7 @@ impl Material {
 
     fn position(&self, owner: HWND, scale: f32) -> Result<()> {
         let mut rect = windows::Win32::Foundation::RECT::default();
+        // SAFETY: owner is the caller's live window handle and rect is a default-initialized stack RECT, so the output pointer is writable and correctly aligned for GetWindowRect to fill in.
         unsafe { GetWindowRect(owner, &mut rect) }?;
         self.position_rect(owner, rect, scale)
     }
@@ -233,6 +262,7 @@ impl Material {
                 self.tint.SetSize(size)?;
                 self.geometry.SetSize(size)?;
                 self.geometry.SetCornerRadius(Vector2 { X: 12.0 * scale, Y: 12.0 * scale })?;
+                // SAFETY: CreateRoundRectRgn returns an owned GDI region, SetWindowRgn takes ownership on success, and the failure branch deletes it exactly once, so nothing leaks or is double-freed.
                 unsafe {
                     let region = CreateRoundRectRgn(0, 0, size.X as i32 + 1, size.Y as i32 + 1,
                         (24.0 * scale) as i32, (24.0 * scale) as i32);
@@ -240,6 +270,7 @@ impl Material {
                 }
             }
             self.last_bounds.set(Some(bounds));
+            // SAFETY: Both handles are live windows owned elsewhere in this module, no pointer arguments are passed, and a failure is propagated by ? without leaving partial state behind.
             unsafe { SetWindowPos(self.window.0, Some(owner), rect.left, rect.top,
                 size.X as i32, size.Y as i32, SWP_NOACTIVATE) }?;
         }
@@ -247,20 +278,26 @@ impl Material {
     }
 
     fn show_below(&self, owner: HWND) -> Result<()> {
+        // SAFETY: GetWindowLongPtrW only reads the style bits of an existing HWND and takes no pointers; both call sites pass live window handles owned by this process.
         let topmost = |hwnd| unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } & WS_EX_TOPMOST.0 as isize != 0;
         let owner_topmost = topmost(owner);
         if owner_topmost != topmost(self.window.0) {
+            // SAFETY: The handles are live windows and the insert-after pseudo-handle is a constant, with SWP_NOMOVE and SWP_NOSIZE preventing any geometry write, so the call only reorders z-order.
             unsafe { SetWindowPos(self.window.0, Some(if owner_topmost { HWND_TOPMOST } else { HWND_NOTOPMOST }),
                 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) }?;
         }
+        // SAFETY: owner is a live HWND and GetWindow only walks the window list; a null or unusable result is turned into None by .ok() before the handle reaches any later use.
         let mut next = unsafe { GetWindow(owner, GW_HWNDNEXT) }.ok();
         while let Some(hwnd) = next {
+            // SAFETY: hwnd comes from a successful GetWindow enumeration and is only compared and queried here, so IsWindowVisible receives a handle that still belongs to a window in this station.
             if hwnd == self.window.0 || unsafe { IsWindowVisible(hwnd) }.as_bool() { break; }
+            // SAFETY: hwnd is a live window returned by the previous GetWindow call, and the result is immediately normalized with .ok() so a null handle never reaches later code.
             next = unsafe { GetWindow(hwnd, GW_HWNDNEXT) }.ok();
         }
         let adjacent = next == Some(self.window.0);
         if !self.shown.get() || !adjacent {
             let (x, y, width, height) = self.last_bounds.get().unwrap_or((0, 0, 1, 1));
+            // SAFETY: Both handles are live windows, the bounds come from a rectangle recorded earlier, and SetWindowPos only consumes scalar values, with failure propagated by the ? operator.
             unsafe { SetWindowPos(self.window.0, Some(owner), x, y,
                 width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW) }?;
             self.shown.set(true);
@@ -282,14 +319,27 @@ impl Material {
         if !self.shown.replace(false) { return; }
         self.last_opacity.set(0.0);
         let _ = self.root.SetOpacity(0.0);
+        // SAFETY: self.window.0 is the HWND owned by this Material's NativeWindow and still alive at this point, and ShowWindow only toggles visibility without any pointer arguments.
         let _ = unsafe { ShowWindow(self.window.0, SW_HIDE) };
     }
 }
 
 impl Drop for Material { fn drop(&mut self) { self.hide(); let _ = self.target.Close(); } }
 
-fn tint_color(light: bool, brightness: f32, opacity: f32) -> Color {
-    let level = if light { 180.0 + 75.0 * brightness } else { 24.0 + 140.0 * brightness };
+/// 着色明暗：浅色主题下把底色提亮，深色主题下压暗。
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum ThemeShade {
+    Light,
+    Dark,
+}
+
+fn tint_color(shade: ThemeShade, brightness: f32, opacity: f32) -> Color {
+    let level = match shade {
+        // 浅端 180→200（斜率 75→55，上端仍 255）：默认亮度 0.20 时 level=211，
+        // 对未唱色 0x595959 的实底 WCAG 对比度约 4.68（原 180 端点为 195 / 3.97）。
+        ThemeShade::Light => 200.0 + 55.0 * brightness,
+        ThemeShade::Dark => 24.0 + 140.0 * brightness,
+    };
     let level = level.round() as u8;
     Color { A: (255.0 * opacity).round() as u8, R: level, G: level, B: level }
 }
@@ -298,10 +348,10 @@ fn tint_color(light: bool, brightness: f32, opacity: f32) -> Color {
 mod tests {
     use super::*;
     #[test]
-    fn original_tint_formula_is_preserved() {
-        let light = tint_color(true, 0.20, 0.65);
-        assert_eq!((light.A, light.R, light.G, light.B), (166, 195, 195, 195));
-        let dark = tint_color(false, 0.25, 0.55);
+    fn tint_color_default_levels() {
+        let light = tint_color(ThemeShade::Light, 0.20, 0.65);
+        assert_eq!((light.A, light.R, light.G, light.B), (166, 211, 211, 211));
+        let dark = tint_color(ThemeShade::Dark, 0.25, 0.55);
         assert_eq!((dark.A, dark.R), (140, 59));
     }
 }

@@ -1,9 +1,18 @@
 use std::time::{Duration, Instant};
 
+use crate::config::SystemTheme;
+
 pub(crate) const SAMPLE_INTERVAL: Duration = Duration::from_millis(200);
 const CONFIRMATION: Duration = Duration::from_millis(300);
 const MAX_SAMPLE_GAP: Duration = Duration::from_millis(600);
 const EXPIRY: Duration = Duration::from_millis(1800);
+
+/// 频谱条是否活跃：活跃时采样区域避开底部频谱区。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SpectrumActivity {
+    Active,
+    Inactive,
+}
 
 #[derive(Default)]
 pub(crate) struct AdaptiveForeground {
@@ -13,15 +22,15 @@ pub(crate) struct AdaptiveForeground {
 }
 
 impl AdaptiveForeground {
-    pub fn dark_text(&self, system_light: bool) -> bool {
-        self.dark_text.unwrap_or(system_light)
+    pub fn dark_text(&self, system_light: SystemTheme) -> bool {
+        self.dark_text.unwrap_or(matches!(system_light, SystemTheme::Light))
     }
 
     pub fn hold(&mut self) {
         self.pending = None;
     }
 
-    pub fn observe(&mut self, advantage: Option<f32>, now: Instant, system_light: bool) {
+    pub fn observe(&mut self, advantage: Option<f32>, now: Instant, system_light: SystemTheme) {
         let Some(advantage) = advantage else {
             self.hold();
             if self
@@ -64,13 +73,13 @@ impl AdaptiveForeground {
 
 pub(crate) fn sample_region(
     (x, y, width, height): (i32, i32, i32, i32),
-    spectrum_active: bool,
+    spectrum_active: SpectrumActivity,
 ) -> Option<f32> {
     let pixels = crate::desktop_pixels::capture_bgra(x, y, width, height)?;
     sample_margins(&pixels, spectrum_active)
 }
 
-fn sample_margins(pixels: &image::RgbaImage, spectrum_active: bool) -> Option<f32> {
+fn sample_margins(pixels: &image::RgbaImage, spectrum_active: SpectrumActivity) -> Option<f32> {
     let (width, height) = pixels.dimensions();
     if width < 8 || height < 7 {
         return None;
@@ -78,7 +87,7 @@ fn sample_margins(pixels: &image::RgbaImage, spectrum_active: bool) -> Option<f3
     // 避开中间歌词文字基线区；当频谱激活时同时避开底部频谱条区，按多频带采样背景亮度。
     let text_top = (height as f32 * 0.22).round() as u32;
     let text_bottom = (height as f32 * 0.78).round() as u32;
-    let spectrum_top = if spectrum_active {
+    let spectrum_top = if matches!(spectrum_active, SpectrumActivity::Active) {
         (height as f32 * 0.74).round() as u32
     } else {
         height
@@ -155,22 +164,22 @@ mod tests {
             })
         });
         let black = image::RgbaImage::from_pixel(80, 30, image::Rgba([0, 0, 0, 255]));
-        assert!(sample_margins(&white, false).unwrap() > 0.25);
-        assert!(sample_margins(&black, false).unwrap() < -0.25);
+        assert!(sample_margins(&white, SpectrumActivity::Inactive).unwrap() > 0.25);
+        assert!(sample_margins(&black, SpectrumActivity::Inactive).unwrap() < -0.25);
     }
 
     #[test]
     fn a_flip_requires_stable_samples_and_expired_reads_fall_back() {
         let mut state = AdaptiveForeground::default();
         let now = Instant::now();
-        state.observe(Some(-4.0), now, true);
-        assert!(!state.dark_text(true));
-        state.observe(Some(4.0), now + Duration::from_millis(200), true);
-        state.observe(Some(4.0), now + Duration::from_millis(400), true);
-        assert!(!state.dark_text(true));
-        state.observe(Some(4.0), now + Duration::from_millis(600), true);
-        assert!(state.dark_text(false));
-        state.observe(None, now + Duration::from_millis(2500), false);
-        assert!(!state.dark_text(false));
+        state.observe(Some(-4.0), now, SystemTheme::Light);
+        assert!(!state.dark_text(SystemTheme::Light));
+        state.observe(Some(4.0), now + Duration::from_millis(200), SystemTheme::Light);
+        state.observe(Some(4.0), now + Duration::from_millis(400), SystemTheme::Light);
+        assert!(!state.dark_text(SystemTheme::Light));
+        state.observe(Some(4.0), now + Duration::from_millis(600), SystemTheme::Light);
+        assert!(state.dark_text(SystemTheme::Dark));
+        state.observe(None, now + Duration::from_millis(2500), SystemTheme::Dark);
+        assert!(!state.dark_text(SystemTheme::Dark));
     }
 }

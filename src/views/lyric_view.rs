@@ -77,12 +77,12 @@ pub struct Colors {
     pub secondary: u32,
 }
 
-#[allow(dead_code)] // public integration point for the settings page
 impl Colors {
     /// App-wide weight selection for the two bundled faces. Does not change
     /// the struct layout, so ui.rs's three-field literal keeps compiling.
     pub fn set_font_weight(weight: FontWeight) { fonts::set_font_weight(weight) }
 
+    #[expect(dead_code, reason = "公开集成入口（供设置页参照），当前无调用点")]
     pub fn font_weight() -> FontWeight { fonts::font_weight() }
 
     /// Chainable form for `Colors { .. }.with_font_weight(FontWeight::Regular)`.
@@ -151,6 +151,8 @@ impl Presentation {
         let duration = self.duration();
         // 布局尺寸随配置（基础字号）变化；副行空文本时 Row::paint 自行跳过
         let (main_size, sub_size, main_h, sub_h) = layout_metrics();
+        // 双行模式统一两行栈锚点：无副行时副行槽位留空但主行基线不动，避免占位/无翻译行跳动。
+        let double_line = !crate::config::peek(|c| c.single_line);
 
         gpui::canvas(
             |_, _, _| {},
@@ -161,7 +163,10 @@ impl Presentation {
                 };
                 // Same gpui API ui.rs uses. Reduced motion keeps the static
                 // lyrics but drops the roll, promotion and scroll transitions.
-                let reduce_motion = cx.reduce_motion();
+                let reduce_motion = crate::motion::reduces_motion(cx);
+                let stack_rows = |two: bool| {
+                    if double_line || two { LineRows::TwoRows } else { LineRows::SingleRow }
+                };
                 let outgoing = if reduce_motion { None } else { outgoing };
                 let elapsed_ms = now.saturating_duration_since(line_shown_at).as_millis() as u64;
                 let t = if reduce_motion || started.is_none() {
@@ -187,28 +192,28 @@ impl Presentation {
                 let secondary_alpha = (NEXT_REST_OPACITY / CURRENT_REST_OPACITY).min(1.0);
                 let height = f32::from(bounds.size.height);
                 let mut rows = Vec::with_capacity(4);
-                if let Some(old) = outgoing.clone() {
+                if let Some(old) = outgoing {
                     if pair {
                         let old_two = secondary_visible(&old, out_alpha);
                         let new_two = secondary_visible(&current, in_alpha);
                         // 原版整行滚动一步为一行行高（双行也是 18px），不是两行之和。
                         let old_pitch = main_h;
                         let new_pitch = main_h;
-                        let old_top = center_top(height, scale, main_h, sub_h, old_two);
-                        let new_top = center_top(height, scale, main_h, sub_h, new_two);
+                        let old_top = center_top(height, scale, main_h, sub_h, stack_rows(old_two));
+                        let new_top = center_top(height, scale, main_h, sub_h, stack_rows(new_two));
                         rows.push(Row::primary(&old, old_top / scale - old_pitch * progress, main_size, main_h, out_alpha));
                         if old_two {
                             rows.push(Row::secondary(&old, old_top / scale + main_h - old_pitch * progress, sub_size, sub_h, out_alpha));
                         }
                         rows.push(Row::primary(&current, new_top / scale + new_pitch * (1.0 - progress), main_size, main_h, in_alpha));
                         if new_two {
-                            rows.push(Row::secondary(&current, new_top / scale + main_h + new_pitch * (1.0 - progress), sub_size, sub_h, in_alpha));
+                            rows.push(Row::secondary(&current, new_top / scale + main_h + new_pitch * (1.0 - progress), sub_size, sub_h, in_alpha * secondary_rest_opacity(&current, secondary_alpha)));
                         }
                     } else {
                         let old_two = secondary_visible(&old, out_alpha);
-                        let old_top = center_top(height, scale, main_h, sub_h, old_two);
+                        let old_top = center_top(height, scale, main_h, sub_h, stack_rows(old_two));
                         let new_two = secondary_visible(&current, secondary_alpha);
-                        let new_top = center_top(height, scale, main_h, sub_h, new_two);
+                        let new_top = center_top(height, scale, main_h, sub_h, stack_rows(new_two));
                         let pitch = main_h;
                         rows.push(Row::primary(&old, old_top / scale - pitch * progress, main_size, main_h, out_alpha));
                         // Start at the exact preview line box, including its shorter
@@ -219,21 +224,21 @@ impl Presentation {
                         rows.push(Row::primary(&current, incoming_top, sub_size + (main_size - sub_size) * progress, incoming_height, in_alpha)
                             .with_promotion(progress));
                         if new_two {
-                            rows.push(Row::secondary(&current, new_top / scale + main_h, sub_size, sub_h, secondary_alpha * progress));
+                            rows.push(Row::secondary(&current, new_top / scale + main_h, sub_size, sub_h, secondary_rest_opacity(&current, secondary_alpha) * progress));
                         }
                     }
                 } else {
                     let two = secondary_visible(&current, 1.0);
-                    let top = center_top(height, scale, main_h, sub_h, two);
+                    let top = center_top(height, scale, main_h, sub_h, stack_rows(two));
                     rows.push(Row::primary(&current, top / scale, main_size, main_h, 1.0));
                     if two {
-                        rows.push(Row::secondary(&current, top / scale + main_h, sub_size, sub_h, 1.0));
+                        rows.push(Row::secondary(&current, top / scale + main_h, sub_size, sub_h, secondary_rest_opacity(&current, secondary_alpha)));
                     }
                 }
                 let mut any_overflow = false;
                 window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
                     for row in rows {
-                        if row.paint(bounds, colors, scale, !reduce_motion, elapsed_ms, window, cx) {
+                        if row.paint(bounds, colors, scale, if reduce_motion { RowMotion::Static } else { RowMotion::Animated }, elapsed_ms, window, cx) {
                             any_overflow = true;
                         }
                     }
@@ -244,15 +249,32 @@ impl Presentation {
     }
 }
 
+/// Rest alpha for a secondary row once its roll settles: a translation
+/// belongs to the current line and rests at full alpha, while a next-line
+/// preview rests at `secondary_alpha`. The animated branches must land on
+/// this same value — resting the settled row at 1.0 instead made the
+/// preview visibly thicken/darken the moment the roll above it settled.
+fn secondary_rest_opacity(frame: &Frame, secondary_alpha: f32) -> f32 {
+    if frame.translated { 1.0 } else { secondary_alpha }
+}
+
 /// Fading must not change the line stack's geometry at either endpoint.
 fn secondary_visible(frame: &Frame, _opacity: f32) -> bool {
     !frame.secondary.trim().is_empty()
 }
 
+/// 歌词栈行数：单行只占主行高度，双行占主行与副行高度。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LineRows {
+    SingleRow,
+    TwoRows,
+}
+
 /// Vertical offset of the two-row (or single-row) stack inside the viewport.
 /// The original `rows = single-line ? 1 : 2` metric: an empty/invisible
 /// secondary line must not steal half the viewport height.
-fn center_top(height: f32, scale: f32, main_h: f32, sub_h: f32, two_rows: bool) -> f32 {
+fn center_top(height: f32, scale: f32, main_h: f32, sub_h: f32, rows: LineRows) -> f32 {
+    let two_rows = matches!(rows, LineRows::TwoRows);
     let stack = if two_rows { main_h + sub_h } else { main_h };
     let base = (height - stack * scale)
         * crate::config::peek(|c| c.appearance.y_anchor.clamp(0, 100) as f32 / 100.0);
@@ -280,9 +302,17 @@ fn edge_width(device_scale: f32) -> f32 { EDGE_FADE_PX / device_scale.max(0.001)
 
 struct Band { x0: f32, x1: f32, edge: f32, scan: f32 }
 
+/// 条带生成的开关组合：横向滚动时加边缘淡化，逐字扫描时加羽化扫描带。
+#[derive(Clone, Copy, Debug)]
+struct BandsInputs {
+    scrolling: bool,
+    scan: bool,
+}
+
 /// Disjoint horizontal stripes. Every pixel belongs to exactly one stripe, so
 /// each text layer is painted at most once per pixel.
-fn bands(left: f32, right: f32, split: f32, half: f32, edge_w: f32, scrolling: bool, scan: bool) -> Vec<Band> {
+fn bands(left: f32, right: f32, split: f32, half: f32, edge_w: f32, inputs: BandsInputs) -> Vec<Band> {
+    let BandsInputs { scrolling, scan } = inputs;
     let mut xs = vec![left];
     if scrolling && edge_w > 0.0 {
         for i in 1..EDGE_STEPS { xs.push(left + edge_w * i as f32 / EDGE_STEPS as f32); }
@@ -325,6 +355,13 @@ fn bands(left: f32, right: f32, split: f32, half: f32, edge_w: f32, scrolling: b
         };
         Some(Band { x0, x1, edge, scan })
     }).collect()
+}
+
+/// 行绘制的动效模式：完整动效允许横向滚动与边缘淡化，静态模式直接落位。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowMotion {
+    Animated,
+    Static,
 }
 
 struct Row {
@@ -387,9 +424,10 @@ impl Row {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn paint(self, bounds: Bounds<gpui::Pixels>, colors: Colors, scale: f32, motion: bool,
+    #[expect(clippy::too_many_arguments, reason = "paint mirrors the gpui element painting signature")]
+    fn paint(self, bounds: Bounds<gpui::Pixels>, colors: Colors, scale: f32, motion: RowMotion,
              elapsed_ms: u64, window: &mut gpui::Window, cx: &mut gpui::App) -> bool {
+        let motion = matches!(motion, RowMotion::Animated);
         let row_alpha = (self.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
         if self.text.is_empty() || row_alpha == 0 { return false; }
         // Keep settled small text on the physical pixel grid. During line
@@ -417,7 +455,8 @@ impl Row {
         let viewport_w = f32::from(bounds.size.width);
         let overflow = (content_w - viewport_w).max(0.0);
         let scan_head = self.words.as_ref().map(|words| {
-            scan_head(words, self.position_ms, |index| f32::from(probe.x_for_index(index)))
+            // reduced（RowMotion::Static）时扫描头按 1/8 量化，不再连续扫掠。
+            scan_head(words, self.position_ms, |index| f32::from(probe.x_for_index(index)), if motion { ScanStepping::Smooth } else { ScanStepping::Stepped })
         });
         let scroll = if motion && overflow > 1.0 {
             if let Some(head) = scan_head {
@@ -446,7 +485,7 @@ impl Row {
         let baseline = f32::from(origin.y + (line_height - probe.ascent - probe.descent) / 2.0 + probe.ascent);
         let origin = point(origin.x, origin.y + px(snap_pixel(baseline, device_scale) - baseline));
         if text_shadow {
-            let shadow = shape(window, &self.text, font_size, 0, (row_alpha as f32 * 0.20) as u8);
+            let shadow = shape(window, &self.text, font_size, 0, (f32::from(row_alpha) * 0.20) as u8);
             let _ = shadow.paint(point(origin.x, origin.y + px(1.0 / device_scale)), line_height, gpui::TextAlign::Left, None, window, cx);
         }
         let row_bounds = Bounds::new(point(bounds.origin.x, origin.y), size(bounds.size.width, line_height));
@@ -463,7 +502,7 @@ impl Row {
             return false;
         }
         let stripes = bands(left, right, split, half, edge_width(device_scale),
-            show_edge_fade, scan_head.is_some());
+            BandsInputs { scrolling: show_edge_fade, scan: scan_head.is_some() });
         // Paint each glyph once in a stripe. Two translucent copies (base + sung)
         // compound antialias coverage and darken/thicken the scan boundary.
         // Reuse thread-local map and seed the already-shaped `probe` to avoid
@@ -478,7 +517,7 @@ impl Row {
             shapes.clear();
             shapes.insert((base_color, row_alpha), probe);
             for stripe in stripes {
-                let alpha = (stripe.edge * row_alpha as f32).round() as u8;
+                let alpha = (stripe.edge * f32::from(row_alpha)).round() as u8;
                 if alpha == 0 { continue; }
                 let color = mix_color(base_color, sung_color, stripe.scan);
                 let bounds = Bounds::from_corners(
@@ -535,7 +574,7 @@ fn shape(window: &mut gpui::Window, text: &str, font_size: gpui::Pixels,
         &[gpui::TextRun {
             len: text.len(),
             font,
-            color: gpui::rgba((color << 8) | alpha as u32).into(),
+            color: gpui::rgba((color << 8) | u32::from(alpha)).into(),
             ..Default::default()
         }],
         None,
@@ -544,8 +583,15 @@ fn shape(window: &mut gpui::Window, text: &str, font_size: gpui::Pixels,
 
 fn snap_pixel(value: f32, scale: f32) -> f32 { (value * scale).round() / scale }
 
+/// 扫描头步进方式：平滑跟随，或 reduced 时的量化步进。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScanStepping {
+    Smooth,
+    Stepped,
+}
+
 /// Map time to a fractional glyph position, including multi-character YRC words.
-fn scan_head(words: &[Word], position_ms: u64, x_for_index: impl Fn(usize) -> f32) -> f32 {
+fn scan_head(words: &[Word], position_ms: u64, x_for_index: impl Fn(usize) -> f32, stepping: ScanStepping) -> f32 {
     let mut byte_index = 0;
     for word in words {
         let start = x_for_index(byte_index);
@@ -554,6 +600,8 @@ fn scan_head(words: &[Word], position_ms: u64, x_for_index: impl Fn(usize) -> f3
         if position_ms < word.end_ms {
             let end = x_for_index(byte_index);
             let progress = position_ms.saturating_sub(word.start_ms) as f32 / (word.end_ms - word.start_ms) as f32;
+            // reduced：progress 向下取整到 1/8 步长后映射。
+            let progress = if matches!(stepping, ScanStepping::Stepped) { (progress * 8.0).floor() / 8.0 } else { progress };
             return start + (end - start) * progress;
         }
     }
@@ -564,9 +612,15 @@ fn scroll_offset(head: f32, content: f32, viewport: f32) -> f32 {
     (head - viewport * 0.65).clamp(0.0, (content - viewport).max(0.0))
 }
 
+/// smoothstep 重映射：起止速度趋零，消除回绕/起停的速度阶跃（lead 停顿保留）。
+fn smoothstep(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 /// 非逐字模式（普通 LRC、关闭逐字扫描、翻译/副行或超长歌名）的平滑横向滚动偏移。
-/// 有明确行时长时按行进度起停（头尾各留约 15% 停顿，中段平滑滚完）；
-/// 无行时长时按 45px/s 匀速往返停顿滚动。
+/// 有明确行时长时按行进度起停（头尾各留约 15% 停顿，中段滚完）；
+/// 无行时长时按 45px/s 往返停顿滚动；位置进度经 smoothstep 重映射。
 fn marquee_scroll_offset(
     elapsed_ms: u64,
     line_duration_ms: Option<u64>,
@@ -583,7 +637,7 @@ fn marquee_scroll_offset(
         let lead_out = (dur_f * 0.15).clamp(250.0, 900.0);
         let travel_ms = (dur_f - lead_in - lead_out).max(300.0);
         let t = ((elapsed_ms as f32 - lead_in) / travel_ms).clamp(0.0, 1.0);
-        return overflow * t;
+        return overflow * smoothstep(t);
     }
     // 无时长：起点停 1000ms → 45px/s 滚到末尾 → 末尾停 1200ms → 回到起点循环
     const PAUSE_START_MS: f32 = 1000.0;
@@ -597,7 +651,7 @@ fn marquee_scroll_offset(
     } else if phase >= PAUSE_START_MS + travel_ms {
         overflow
     } else {
-        overflow * ((phase - PAUSE_START_MS) / travel_ms)
+        overflow * smoothstep((phase - PAUSE_START_MS) / travel_ms)
     }
 }
 
@@ -630,12 +684,22 @@ mod tests {
             Word { start_ms: 2500, end_ms: 3000, text: "世界".into() },
         ];
         let x = |byte| byte as f32 * 5.0;
-        assert_eq!(scan_head(&words, 500, x), 0.0);
-        assert_eq!(scan_head(&words, 1250, x), 7.5);
-        assert_eq!(scan_head(&words, 1500, x), 15.0);
-        assert_eq!(scan_head(&words, 2250, x), 30.0);
-        assert_eq!(scan_head(&words, 2750, x), 45.0);
-        assert_eq!(scan_head(&words, 3500, x), 60.0);
+        assert_eq!(scan_head(&words, 500, x, ScanStepping::Smooth), 0.0);
+        assert_eq!(scan_head(&words, 1250, x, ScanStepping::Smooth), 7.5);
+        assert_eq!(scan_head(&words, 1500, x, ScanStepping::Smooth), 15.0);
+        assert_eq!(scan_head(&words, 2250, x, ScanStepping::Smooth), 30.0);
+        assert_eq!(scan_head(&words, 2750, x, ScanStepping::Smooth), 45.0);
+        assert_eq!(scan_head(&words, 3500, x, ScanStepping::Smooth), 60.0);
+    }
+
+    #[test]
+    fn stepped_scan_head_quantizes_progress_to_eighths() {
+        let words = vec![Word { start_ms: 1000, end_ms: 2000, text: "你好".into() }];
+        let x = |byte| byte as f32 * 5.0;
+        // progress 0.25 -> 0.25（恰为 2/8），0.26 -> 0.25，0.99 -> 0.875。
+        assert_eq!(scan_head(&words, 1250, x, ScanStepping::Stepped), 7.5);
+        assert_eq!(scan_head(&words, 1260, x, ScanStepping::Stepped), 7.5);
+        assert_eq!(scan_head(&words, 1990, x, ScanStepping::Stepped), 26.25);
     }
 
     #[test]
@@ -665,8 +729,8 @@ mod tests {
     #[test]
     fn secondary_fade_preserves_layout_until_the_row_is_removed() {
         let (height, scale, main_h, sub_h) = (40.0, 1.0, 16.0, 14.0);
-        let single = center_top(height, scale, main_h, sub_h, false);
-        let two = center_top(height, scale, main_h, sub_h, true);
+        let single = center_top(height, scale, main_h, sub_h, LineRows::SingleRow);
+        let two = center_top(height, scale, main_h, sub_h, LineRows::TwoRows);
         // 单行上移 1px，双行下移 1.5px 对齐原版行盒基线。
         assert_eq!(single, 11.0);
         assert_eq!(two, 6.5);
@@ -678,7 +742,18 @@ mod tests {
         frame.secondary = "   ".into();
         assert!(!secondary_visible(&frame, 1.0));
         // Non-unit scale keeps the same logical centering rule.
-        assert_eq!(center_top(80.0, 2.0, main_h, sub_h, false), 22.0);
+        assert_eq!(center_top(80.0, 2.0, main_h, sub_h, LineRows::SingleRow), 22.0);
+    }
+
+    #[test]
+    fn secondary_rest_opacity_matches_the_settled_preview_alpha() {
+        // Next-line preview rests dim at secondary_alpha; a translation
+        // belongs to the current line and rests at full alpha. The settled
+        // row must use the same value the roll lands on, or it pops thicker.
+        let mut preview = Frame::placeholder("下一行".into());
+        assert_eq!(secondary_rest_opacity(&preview, 0.735), 0.735);
+        preview.translated = true;
+        assert_eq!(secondary_rest_opacity(&preview, 0.735), 1.0);
     }
 
     #[test]
@@ -713,7 +788,7 @@ mod tests {
 
     #[test]
     fn stripes_are_disjoint_and_cover_the_whole_row() {
-        let stripes = bands(0.0, 100.0, 50.0, 2.0, 10.0, true, true);
+        let stripes = bands(0.0, 100.0, 50.0, 2.0, 10.0, BandsInputs { scrolling: true, scan: true });
         assert!(!stripes.is_empty());
         let mut cursor = 0.0;
         for stripe in &stripes {
@@ -729,7 +804,7 @@ mod tests {
         assert_eq!(stripes.first().unwrap().scan, 1.0);
         assert_eq!(stripes.last().unwrap().scan, 0.0);
         // Without a scan head every stripe paints the base layer only.
-        let plain = bands(0.0, 100.0, 0.0, 0.0, 0.0, false, false);
+        let plain = bands(0.0, 100.0, 0.0, 0.0, 0.0, BandsInputs { scrolling: false, scan: false });
         assert_eq!(plain.len(), 1);
         assert_eq!(plain[0].edge, 1.0);
         assert_eq!(plain[0].scan, 0.0);

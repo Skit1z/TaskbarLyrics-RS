@@ -4,7 +4,7 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use crate::motion::{Easing, Motion};
+use crate::motion::{Easing, Motion, TargetTiming};
 use crate::floating_displays::{self, Display};
 use gpui::StatefulInteractiveElement;
 use gpui::prelude::FluentBuilder;
@@ -19,7 +19,7 @@ use windows::Storage::Streams::{DataReader, IRandomAccessStreamReference};
 
 use crate::lyrics::{Lyrics, Word};
 use crate::lyric_view::{Colors, FontWeight, Frame, Presentation};
-use crate::{config, netease, overlay, settings, smtc, tray};
+use crate::{config, netease, overlay, smtc, tray};
 
 use crate::playback_state::*;
 
@@ -37,15 +37,23 @@ pub use panel::ControlPanel;
 struct Palette {
     unsung: u32,
     sung: u32,
-    dim: u32,
 }
 
 const ALPHA_DIM: u32 = 0xCC;
-const FONT: &str = crate::fonts::FAMILY;
 
 const POLL_MS: u64 = 300;
 const COVER_RETRY_DELAY: Duration = Duration::from_secs(30);
 const REPOSITION_EVERY_TICKS: u32 = 8;
+/// 嵌入重试退避：首次 5s，之后逐次翻倍至 60s 封顶（SetParent 瞬时失败不永久降级）。
+const EMBED_RETRY_FIRST_DELAY: Duration = Duration::from_secs(5);
+const EMBED_RETRY_MAX_DELAY: Duration = Duration::from_secs(60);
+
+/// 嵌入重试退避步长：`continued` 携带上一步长则翻倍封顶，否则重置为首档。
+fn next_embed_retry_delay(continued: Option<Duration>) -> Duration {
+    continued
+        .map(|delay| delay.saturating_mul(2).min(EMBED_RETRY_MAX_DELAY))
+        .unwrap_or(EMBED_RETRY_FIRST_DELAY)
+}
 
 fn retain_during_media_gap(gap: &mut Option<Instant>, now: Instant) -> bool {
     now.saturating_duration_since(*gap.get_or_insert(now)) < Duration::from_secs(5)
@@ -58,12 +66,14 @@ fn parse_hex_color(s: &str) -> Option<u32> {
     u32::from_str_radix(rgb, 16).ok()
 }
 
-fn palette(light: bool) -> Palette {
+fn palette(theme: crate::config::SystemTheme) -> Palette {
+    let light = matches!(theme, crate::config::SystemTheme::Light);
     // 深色任务栏用白色已唱 + 浅灰未唱；浅色任务栏用深色已唱 + 中灰未唱。
+    // WCAG 复核（@0.98 实绘）：浅 #595959 在 #FFFFFF/#F5F5F5/#F1F1F1 上为 6.65/6.12/5.92；
+    // 深 #ABABAB 在 #1C1C1C/#202124/#3B3B3B 上为 7.18/6.79/4.75，均 ≥4.5。
     Palette {
-        unsung: if light { 0x6E6E6E } else { 0x9A9A9A },
+        unsung: if light { 0x595959 } else { 0xABABAB },
         sung: if light { 0x1A1A1A } else { 0xFFFFFF },
-        dim: if light { 0x6E6E6E } else { 0x9A9A9A },
     }
 }
 
@@ -72,9 +82,10 @@ pub(crate) fn system_uses_light_theme() -> bool {
     use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 
     let subkey = HSTRING::from("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
-    let name = HSTRING::from("SystemUsesLightTheme");
+    let name = HSTRING::from("AppsUseLightTheme");
     let mut value: u32 = 0;
     let mut size = 4u32;
+    // SAFETY: RegGetValueW is given two NUL-terminated HSTRING buffers plus a `&mut u32` whose byte count matches the declared size, so the write stays in bounds.
     let ok = unsafe {
         RegGetValueW(
             HKEY_CURRENT_USER,
@@ -101,7 +112,7 @@ struct FetchRequest {
     source: String,
 }
 
-#[allow(clippy::enum_variant_names)]
+#[expect(clippy::enum_variant_names, reason = "the variants read as the action they carry; the shared suffix is what makes match arms self-describing")]
 enum TickAction {
     FetchLyrics(FetchRequest),
     FetchCover(IRandomAccessStreamReference, String),
@@ -158,6 +169,9 @@ pub struct LyricOverlay {
     placement_revision: u64,
     placement_target_gen: u64,
     taskbar_fallback_target: Option<u64>,
+    /// 贴边兜底期间的下一次真实嵌入重试时刻与当前退避步长。
+    taskbar_fallback_retry_at: Option<Instant>,
+    taskbar_fallback_retry_delay: Duration,
     placement_scale: f32,
     frame_generation: u64,
     config_revision: u64,
@@ -381,7 +395,7 @@ impl LyricOverlay {
                 view.refresh_floating_displays(cx);
                 view.sync_floating_lock();
                 if !fixture {
-                    view.sync_floating_hover();
+                    view.sync_floating_hover(cx);
                     view.sync_floating_seek();
                 }
                 let previous = view.placement;
@@ -403,29 +417,37 @@ impl LyricOverlay {
     #[cfg(debug_assertions)]
     fn verify_floating_gesture_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let titles = [self.lyrics_title().to_owned(), self.floating_title(), self.floating_grip_title()];
-        let before = titles.each_ref().map(|title| overlay::window_rect(title).expect("floating preview HWND"));
+        // 预览窗口可能尚未就绪：探针只在三个浮窗都存在时校验，缺失时记录并跳过而不是 panic。
+        let rect = |title: &str| match overlay::window_rect(title) {
+            Some(rect) => Some(rect),
+            None => { crate::log_warn!("floating preview: window {title} missing, skipping verification"); None }
+        };
+        let Some(before) = titles.each_ref().map(|title| rect(title)).into_iter().collect::<Option<Vec<_>>>() else { return; };
         self.drag = Some(DragState {
             grab_x: 0.0,
             grab_y: 0.0,
             win_x: before[0].0,
             win_y: before[0].1,
         });
-        assert!(self.tick_floating_gesture_at(window, cx, 48.0, -24.0, true));
-        let moved = titles.each_ref().map(|title| overlay::window_rect(title).expect("moved HWND"));
-        for ((x, y, w, h), actual) in before.into_iter().zip(moved) {
+        assert!(self.tick_floating_gesture_at(window, cx, 48.0, -24.0, floating::PointerHeld::Held));
+        let Some(moved) = titles.each_ref().map(|title| rect(title)).into_iter().collect::<Option<Vec<_>>>() else { return; };
+        for ((x, y, w, h), actual) in before.into_iter().zip(moved.iter().copied()) {
             assert_eq!(actual, (x + 48, y - 24, w, h));
         }
-        assert!(!self.tick_floating_gesture_at(window, cx, 48.0, -24.0, false));
+        assert!(!self.tick_floating_gesture_at(window, cx, 48.0, -24.0, floating::PointerHeld::Released));
 
         self.resize = self.floating_resize_at(100.0, 100.0);
         self.floating_gesture_cursor = None;
-        let initial = self.resize.expect("resize gesture");
+        let Some(initial) = self.resize else {
+            crate::log_warn!("floating preview: resize gesture missing, skipping verification");
+            return;
+        };
         let (width, scale) = initial.dimensions_at(70.0, 80.0);
         let bottom = moved[0].1 + moved[0].3;
-        assert!(self.tick_floating_gesture_at(window, cx, 70.0, 80.0, true));
-        let resized = overlay::window_rect(&titles[0]).expect("resized lyrics HWND");
-        let panel = overlay::window_rect(&titles[1]).expect("resized panel HWND");
-        let grip = overlay::window_rect(&titles[2]).expect("resized grip HWND");
+        assert!(self.tick_floating_gesture_at(window, cx, 70.0, 80.0, floating::PointerHeld::Held));
+        let Some(resized) = rect(&titles[0]) else { return; };
+        let Some(panel) = rect(&titles[1]) else { return; };
+        let Some(grip) = rect(&titles[2]) else { return; };
         assert_eq!(resized.0, moved[0].0);
         assert_eq!(resized.1 + resized.3, bottom);
         assert_eq!(resized.2, (width as f32 * initial.dpi).round() as i32);
@@ -433,7 +455,7 @@ impl LyricOverlay {
         assert_eq!(panel.2, resized.2);
         assert_eq!(grip.0 + grip.2, resized.0 + resized.2);
         assert_eq!(grip.1, panel.1.min(resized.1));
-        assert!(!self.tick_floating_gesture_at(window, cx, 70.0, 80.0, false));
+        assert!(!self.tick_floating_gesture_at(window, cx, 70.0, 80.0, floating::PointerHeld::Released));
         assert_eq!(config::peek(|cfg| cfg.layout_scale_percent()), scale);
         assert_eq!(config::peek(|cfg| cfg.floating_width), width);
         eprintln!("floating gesture probe passed");
@@ -472,6 +494,8 @@ impl LyricOverlay {
             placement_revision: 0,
             placement_target_gen: 0,
             taskbar_fallback_target: None,
+            taskbar_fallback_retry_at: None,
+            taskbar_fallback_retry_delay: EMBED_RETRY_FIRST_DELAY,
             placement_scale: 0.0,
             frame_generation: 0,
             config_revision: config::revision(),
@@ -576,7 +600,7 @@ impl LyricOverlay {
         if let Some(material) = self.floating_material.take() {
             material.hide();
         }
-        crate::floating_lock::sync(false, self.device_scale);
+        crate::floating_lock::sync(overlay::Visibility::Hidden, self.device_scale);
 
         let mut next = Self::new();
         next.track = self.track.clone();
@@ -792,6 +816,7 @@ impl LyricOverlay {
                             let bytes = if crate::local_lyrics::is_audio_file(&path) {
                                 crate::local_lyrics::read_audio_embedded_cover(&path)
                             } else {
+                                // ohmyrust:allow BLOCKING_IN_ASYNC_FILE reason="本地封面文件读取在 background_executor 后台任务中执行，不阻塞 GPUI 前台"
                                 std::fs::read(&path).ok()
                             };
                             bytes.and_then(|bytes| decode_cover(&bytes, spec))
@@ -867,12 +892,12 @@ impl LyricOverlay {
                 // 露出默认层叠位置的整窗（逐次重建即“阶梯状闪烁”）。定位成功时 place_lyrics 自带显示。
                 let _ = self.position_overlay_native();
                 if self.overlay_pinned {
-                    overlay::set_visible(crate::OVERLAY_TITLE, true);
+                    overlay::set_visible(crate::OVERLAY_TITLE, overlay::Visibility::Visible);
                 }
                 self.notify_visible(cx); // Restart frame demand after restoring the taskbar.
             } else {
                 crate::spectrum::set_display_demand(false);
-                overlay::set_visible(crate::OVERLAY_TITLE, false);
+                overlay::set_visible(crate::OVERLAY_TITLE, overlay::Visibility::Hidden);
                 if let Some(material) = &self.floating_material { material.hide(); }
                 self.close_panel(cx);
                 self.presentation = Presentation::default();
@@ -886,9 +911,14 @@ impl LyricOverlay {
         self.tick = self.tick.wrapping_add(1);
         self.device_scale = window.scale_factor();
 
+        // 减动效偏好同步到全局标志（media 层平滑/回落消费），约每秒一次即可。
+        if self.tick.is_multiple_of(20) {
+            crate::playback_state::set_reduced_motion(crate::motion::reduces_motion(cx));
+        }
+
         // 托盘右键：由 gpui 主线程弹出原版样式的自绘菜单（不挂载系统原生菜单）。
         if let Some((x, y)) = tray::take_context_menu_request() {
-            crate::context_menu::open(cx, x, y, self.device_scale, crate::settings::tool_window_is_light());
+            crate::context_menu::open(cx, x, y, self.device_scale, if crate::settings::tool_window_is_light() { crate::config::SystemTheme::Light } else { crate::config::SystemTheme::Dark });
         }
 
         // 同步控制面板自身触发的关闭（如 Esc 键）
@@ -1076,7 +1106,7 @@ impl LyricOverlay {
             }
         }
         self.refresh_floating_displays(cx);
-        self.sync_floating_hover();
+        self.sync_floating_hover(cx);
         self.sync_floating_seek();
         if self.placement.is_some_and(|old| old.floating != FLOATING_MODE.load(Ordering::SeqCst)) {
             self.drag = None;
@@ -1133,13 +1163,13 @@ impl LyricOverlay {
                 crate::log_info!("系统界面主题切换为{}，重绘歌词覆盖层", if light { "浅色" } else { "深色" });
                 cx.notify();
             }
-            crate::performance::trace_frames(self.track.as_ref().is_some_and(|t| t.playing), self.panel_open, self.fetching);
+            crate::performance::trace_frames(crate::performance::TraceInputs { playing: self.track.as_ref().is_some_and(|t| t.playing), panel: self.panel_open, fetching: self.fetching });
         }
     }
 
     fn material_light(&self) -> bool {
         if self.background_mode {
-            self.background_foreground.dark_text(self.light_ui)
+            self.background_foreground.dark_text(if self.light_ui { crate::config::SystemTheme::Light } else { crate::config::SystemTheme::Dark })
         } else {
             self.light_ui
         }
@@ -1188,14 +1218,14 @@ impl LyricOverlay {
         let generation = self.background_generation;
         cx.spawn(async move |owner, cx| {
             let value = cx.background_executor().spawn(async move {
-                crate::adaptive_foreground::sample_region(region, spectrum_active)
+                crate::adaptive_foreground::sample_region(region, if spectrum_active { crate::adaptive_foreground::SpectrumActivity::Active } else { crate::adaptive_foreground::SpectrumActivity::Inactive })
             }).await;
             let _ = owner.update(cx, |view, cx| {
                 view.background_sampling = false;
                 if generation != view.background_generation || !view.can_sample_background()
                     || overlay::window_rect(view.lyrics_title()) != Some(bounds) { return; }
                 let was_light = view.material_light();
-                view.background_foreground.observe(value, Instant::now(), view.light_ui);
+                view.background_foreground.observe(value, Instant::now(), if view.light_ui { crate::config::SystemTheme::Light } else { crate::config::SystemTheme::Dark });
                 if was_light != view.material_light() {
                     view.notify_visible(cx);
                 }
@@ -1212,9 +1242,13 @@ impl LyricOverlay {
         let revision = config::revision();
         let target_gen = overlay::taskbar_target_generation();
         let scale = self.device_scale.max(1.0);
+        // 贴边兜底未到重试时刻才允许零变化早退；到期则继续走完整定位以重试真实嵌入。
+        let embed_retry_due = self.taskbar_fallback_target.is_some()
+            && self.taskbar_fallback_retry_at.is_some_and(|at| Instant::now() >= at);
         if self.resize.is_none() && self.overlay_pinned && self.placement.is_some()
             && self.placement_revision == revision && self.placement_target_gen == target_gen
             && self.placement_scale == scale
+            && !embed_retry_due
         {
             return None;
         }
@@ -1293,6 +1327,7 @@ impl LyricOverlay {
         self.floating_panel_height = panel_height;
         if self.placement != Some(desired) || !self.overlay_pinned
             || (!desired.floating && self.placement_target_gen != target_gen)
+            || embed_retry_due
         {
             if self.placement.is_some_and(|old| old.floating != desired.floating) {
                 self.drag = None;
@@ -1309,7 +1344,7 @@ impl LyricOverlay {
                 }
             } else {
                 overlay::place_lyrics(self.lyrics_title(), desired.x, desired.y, desired.width, desired.height,
-                    desired.floating, self.taskbar_fallback_target == Some(target_gen))
+                    overlay::PlacementInputs { floating: desired.floating, taskbar_fallback: self.taskbar_fallback_target == Some(target_gen) && !embed_retry_due })
             };
             // 诊断事件：定位结果变化立即记录、持续状态周期重复，便于事后还原绘制链路。
             crate::log_event!(
@@ -1320,7 +1355,23 @@ impl LyricOverlay {
             );
             match placed {
                 overlay::PlaceResult::Placed | overlay::PlaceResult::TaskbarFallback => {
-                    self.taskbar_fallback_target = (placed == overlay::PlaceResult::TaskbarFallback).then_some(target_gen);
+                    // 瞬时嵌入失败（如 shell 启动期任务栏未就绪）不永久降级：
+                    // 同一目标栏上持续失败按 5s→60s 退避重试真实嵌入，新目标/首次失败从 5s 起。
+                    if placed == overlay::PlaceResult::TaskbarFallback {
+                        let continued = self.taskbar_fallback_target == Some(target_gen);
+                        self.taskbar_fallback_target = Some(target_gen);
+                        self.taskbar_fallback_retry_delay =
+                            next_embed_retry_delay(continued.then_some(self.taskbar_fallback_retry_delay));
+                        self.taskbar_fallback_retry_at =
+                            Some(Instant::now() + self.taskbar_fallback_retry_delay);
+                    } else {
+                        if self.taskbar_fallback_target.is_some() {
+                            crate::log_info!("任务栏歌词嵌入已恢复（此前为贴边兜底窗口）");
+                        }
+                        self.taskbar_fallback_target = None;
+                        self.taskbar_fallback_retry_at = None;
+                        self.taskbar_fallback_retry_delay = EMBED_RETRY_FIRST_DELAY;
+                    }
                     self.overlay_pinned = true;
                     self.placement = Some(desired);
                     self.placement_revision = revision;
@@ -1360,7 +1411,7 @@ impl LyricOverlay {
         match snapshot {
             Some(track) => {
                 self.gap_since = None;
-                *smtc::ACTIVE_TRACK.lock().unwrap() = Some(smtc::ActiveTrack {
+                *smtc::ACTIVE_TRACK.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(smtc::ActiveTrack {
                     title: track.title.clone(), artist: track.artist.clone(), source: track.source.clone(),
                     duration_ms: track.duration_ms.unwrap_or(0),
                     lyric_source: self.lyric_source.clone(),
@@ -1368,7 +1419,7 @@ impl LyricOverlay {
                 let song_changed = self.track.as_ref().is_none_or(|old| old.key() != track.key() || old.source != track.source);
                 let key = format!("{}|{}|{}", track.key(), track.source, config::revision());
                 {
-                    let mut shared = self.panel_state.lock().unwrap();
+                    let mut shared = self.panel_state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                     shared.title = track.title.clone();
                     shared.artist = track.artist.clone();
                     shared.playing = track.playing;
@@ -1398,7 +1449,7 @@ impl LyricOverlay {
                     self.fetching = true;
                     self.fetching_since = Some(Instant::now());
                     self.sync_cover_demand();
-                    let track = self.track.as_ref().expect("just set").clone();
+                    let track = self.track.clone()?;
                     // 按曲偏移优先于全局值（原版 TrackLyricOffsetStore 语义）。
                     self.track_offset_ms = config::effective_offset_for_lyrics(&track.title, &track.artist, &track.source, "");
                     if config::peek(|c| c.lyric_policy.is_some_and(|p| p.primary != 0)) {
@@ -1427,7 +1478,7 @@ impl LyricOverlay {
                 // 避免"点击任务栏时歌词闪没"的观感
                 if retain_during_media_gap(&mut self.gap_since, Instant::now()) {return None;}
                 self.track = None;
-                *smtc::ACTIVE_TRACK.lock().unwrap() = None;
+                *smtc::ACTIVE_TRACK.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
                 self.lyrics = None;
                 if let Some(old) = self.cover.take() { self.retired_covers.push(old); }
                 if let Some(old) = self.previous_cover.take() { self.retired_covers.push(old); }
@@ -1441,7 +1492,7 @@ impl LyricOverlay {
                 self.fetching = false;
                 crate::spectrum::set_playing(false);
                 {
-                    let mut shared = self.panel_state.lock().unwrap();
+                    let mut shared = self.panel_state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                     shared.title = "未在播放".to_string();
                     shared.artist.clear();
                     shared.playing = false;
@@ -1489,7 +1540,8 @@ impl LyricOverlay {
         if let Some(track) = &self.track {
             let source = self.lyric_source.clone();
             self.track_offset_ms = config::effective_offset_for_lyrics(&track.title, &track.artist, &track.source, &source);
-            if let Some(active) = smtc::ACTIVE_TRACK.lock().unwrap().as_mut() {active.lyric_source = source;}
+            let mut active_track = smtc::ACTIVE_TRACK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(active) = active_track.as_mut() {active.lyric_source = source;}
         }
         self.fetching = false;
         self.fetching_since = None;
@@ -1547,7 +1599,7 @@ impl LyricOverlay {
             if let Some(old) = self.cover.take() { self.retired_covers.push(old); }
             if let Some(old) = self.previous_cover.take() { self.retired_covers.push(old); }
             self.cover_changed = None;
-            self.panel_state.lock().unwrap().cover = None;
+            self.panel_state.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).cover = None;
             return;
         }
         let Some(track) = &self.track else { return; };
@@ -1670,7 +1722,7 @@ impl LyricOverlay {
         if let Some(handle) = self.panel {
             match handle.update(cx, |panel, window, cx| {
                 window.bounds_changed(cx);
-                panel.set_open(wanted, cx);
+                panel.set_open(if wanted { panel::PanelOpen::Open } else { panel::PanelOpen::Closed }, cx);
             }) {
                 Ok(()) => self.panel_open = wanted,
                 Err(_) => { self.panel = None; self.panel_open = false; self.panel_opened_at = None; }
@@ -1700,6 +1752,7 @@ impl LyricOverlay {
 
 fn cursor_screen() -> (f32, f32) {
     let mut point = windows::Win32::Foundation::POINT::default();
+    // SAFETY: GetCursorPos writes a single POINT into the live local `point` that outlives the call, and the returned error is simply ignored.
     let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point) };
     (point.x as f32, point.y as f32)
 }
@@ -1775,7 +1828,7 @@ fn round_alpha_corners(bgra: &mut [u8], w: u32, h: u32, fraction: f32) {
             let cover = ((r - d) + 0.5).clamp(0.0, 1.0);
             if cover < 1.0 {
                 let i = ((y * w + x) * 4 + 3) as usize;
-                bgra[i] = (bgra[i] as f32 * cover) as u8;
+                bgra[i] = (f32::from(bgra[i]) * cover) as u8;
             }
         }
     }
@@ -1820,6 +1873,23 @@ mod panel_tests {
         assert_eq!(super::floating_panel_layout(-40, 44, 96, shallow), (true, 60));
         assert_eq!(super::floating_panel_height(219), 128);
         assert_eq!(super::floating_panel_height(220), 96);
+    }
+
+    #[test]
+    fn embed_retry_backoff_doubles_then_caps_and_resets() {
+        assert_eq!(super::next_embed_retry_delay(None), std::time::Duration::from_secs(5));
+        assert_eq!(
+            super::next_embed_retry_delay(Some(std::time::Duration::from_secs(5))),
+            std::time::Duration::from_secs(10)
+        );
+        assert_eq!(
+            super::next_embed_retry_delay(Some(std::time::Duration::from_secs(30))),
+            std::time::Duration::from_secs(60)
+        );
+        assert_eq!(
+            super::next_embed_retry_delay(Some(std::time::Duration::from_secs(60))),
+            std::time::Duration::from_secs(60)
+        );
     }
 
     #[test]

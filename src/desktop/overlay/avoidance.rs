@@ -98,6 +98,7 @@ fn read_taskbar_centered() -> bool {
 
     let mut value = 0u32;
     let mut bytes = size_of::<u32>() as u32;
+    // SAFETY: RegGetValueW only reads the two NUL-terminated wide literals and writes a u32 into `value`, whose declared byte count is exactly `size_of::<u32>()`.
     let status = unsafe {
         RegGetValueW(
             HKEY_CURRENT_USER,
@@ -137,6 +138,7 @@ fn uia_occupancy_loop() {
     };
     use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
 
+    // SAFETY: CoInitializeEx is passed no pointers here and its HRESULT is only inspected for success, so it cannot violate the caller's memory invariants.
     let _com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
     let mut automation: Option<IUIAutomation> = None;
 
@@ -161,6 +163,7 @@ fn uia_occupancy_loop() {
             && taskbar_avoidance_active();
         if active {
             if automation.is_none() {
+                // SAFETY: CoCreateInstance reads the CLSID reference and writes the interface pointer into a typed out-parameter matching `IUIAutomation`, with a null outer unknown.
                 automation = unsafe {
                     CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()
                 };
@@ -168,6 +171,7 @@ fn uia_occupancy_loop() {
             if let Some(ref uia) = automation {
                 if let Some(info) = taskbar_target_info().or_else(taskbar_rect_ex) {
                     let bar = HWND(info.hwnd as *mut core::ffi::c_void);
+                    // SAFETY: IsWindow only inspects the handle value of an HWND already checked non-null and never dereferences it, so an expired window simply yields FALSE.
                     if !bar.0.is_null() && unsafe { IsWindow(Some(bar)) }.as_bool() {
                         if let Some(rel) = read_uia_occupied_relative(uia, bar, info.rect, info.edge) {
                             let (axis_start, axis_end) = if info.edge.is_vertical() {
@@ -246,16 +250,20 @@ fn read_uia_occupied_relative(
     }
 
     let mut owner_pid = 0u32;
+    // SAFETY: GetWindowThreadProcessId writes the owning process id into the live local `owner_pid` and the optional thread-id out-pointer is passed as null.
     unsafe { GetWindowThreadProcessId(bar, Some(&mut owner_pid)) };
     if owner_pid == 0 {
         return None;
     }
 
+    // SAFETY: ElementFromHandle receives a plain HWND value and returns a ref-counted COM pointer, so no raw pointer or caller memory is handed across the boundary.
     let root = unsafe { automation.ElementFromHandle(bar) }.ok()?;
+    // SAFETY: CreatePropertyCondition only reads the temporary VARIANT that outlives this statement and returns a new ref-counted condition object.
     let explorer_only = unsafe {
         automation.CreatePropertyCondition(UIA_ProcessIdPropertyId, &VARIANT::from(owner_pid as i32))
     }
     .ok()?;
+    // SAFETY: CreatePropertyCondition only reads the temporary VARIANT built from a bool and produces a ref-counted condition object that copies the value.
     let visible = unsafe {
         automation.CreatePropertyCondition(UIA_IsOffscreenPropertyId, &VARIANT::from(false))
     }
@@ -269,21 +277,28 @@ fn read_uia_occupied_relative(
         UIA_ListItemControlTypeId.0,
         UIA_ComboBoxControlTypeId.0,
     ];
+    // SAFETY: CreatePropertyCondition reads the temporary VARIANT holding `interactive_types[0]`; the temporary lives to the end of the statement and is not retained.
     let mut interactive = unsafe {
         automation.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(interactive_types[0]))
     }
     .ok()?;
     for &ct in &interactive_types[1..] {
+        // SAFETY: CreatePropertyCondition reads the temporary VARIANT holding `ct`, which outlives the call, and returns an independent ref-counted condition object.
         let next = unsafe {
             automation.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(ct))
         }
         .ok()?;
+        // SAFETY: CreateOrCondition consumes two valid ref-counted condition interfaces that outlive the call and returns a condition that keeps its own references.
         interactive = unsafe { automation.CreateOrCondition(&interactive, &next) }.ok()?;
     }
+    // SAFETY: CreateAndCondition receives the live ref-counted `visible` and `interactive` interfaces and returns a new condition owning its own references.
     let vis_interactive = unsafe { automation.CreateAndCondition(&visible, &interactive) }.ok()?;
+    // SAFETY: CreateAndCondition receives the live ref-counted `explorer_only` and `vis_interactive` interfaces and returns a condition owning its own references.
     let controls_cond = unsafe { automation.CreateAndCondition(&explorer_only, &vis_interactive) }.ok()?;
 
+    // SAFETY: CreateCacheRequest takes no arguments and returns a fresh ref-counted cache request that the local `cache` binding keeps alive.
     let cache = unsafe { automation.CreateCacheRequest() }.ok()?;
+    // SAFETY: The block configures the live cache request above; each method only reads by-value enum arguments and returns an HRESULT that is checked.
     unsafe {
         cache.AddProperty(UIA_BoundingRectanglePropertyId).ok()?;
         cache.SetTreeScope(TreeScope_Element).ok()?;
@@ -292,21 +307,27 @@ fn read_uia_occupied_relative(
 
     let mut raw: Vec<(i32, i32)> = Vec::new();
     let extract_rect = |val: &VARIANT| -> Option<RECT> {
+        // SAFETY: `vt` is the VARIANT type-tag field, which is always initialized and valid to read regardless of which union member is currently active.
         let vt = unsafe { val.Anonymous.Anonymous.vt };
         if (vt.0 & VT_ARRAY.0) == 0 || (vt.0 & VT_R8.0) == 0 {
             return None;
         }
+        // SAFETY: The tag check above proved VT_ARRAY | VT_R8, so `parray` is the active union member and the resulting pointer is null-checked immediately.
         let psa = unsafe { val.Anonymous.Anonymous.Anonymous.parray };
         if psa.is_null() {
             return None;
         }
+        // SAFETY: `psa` was checked non-null and GetLBound only reads the array's recorded lower bound without touching the element buffer.
         let lbound = unsafe { SafeArrayGetLBound(psa, 1) }.ok()?;
+        // SAFETY: `psa` is the same non-null SAFEARRAY handle and GetUBound only reads its recorded upper bound without touching the elements.
         let ubound = unsafe { SafeArrayGetUBound(psa, 1) }.ok()?;
         if ubound - lbound + 1 < 4 {
             return None;
         }
         let mut data: *mut core::ffi::c_void = core::ptr::null_mut();
+        // SAFETY: SafeArrayAccessData locks a non-null SAFEARRAY and writes the data pointer into the live local `data`; the matching unlock happens below.
         unsafe { SafeArrayAccessData(psa, &mut data) }.ok()?;
+        // SAFETY: `data` is the f64 buffer just locked by SafeArrayAccessData, the VARIANT tag was verified as VT_ARRAY | VT_R8, and the bounds check guarantees at least four readable elements.
         let coords = unsafe { core::slice::from_raw_parts(data as *const f64, 4) };
         let res = if coords.iter().all(|v| v.is_finite()) && coords[2] > 0.0 && coords[3] > 0.0 {
             Some(RECT {
@@ -318,6 +339,7 @@ fn read_uia_occupied_relative(
         } else {
             None
         };
+        // SAFETY: SafeArrayUnaccessData releases exactly the lock taken above on the same non-null `psa`, and the slice is not used after this point.
         let _ = unsafe { SafeArrayUnaccessData(psa) };
         res
     };
@@ -339,17 +361,23 @@ fn read_uia_occupied_relative(
         }
     };
 
+    // SAFETY: FindAll is invoked on the live root element with a valid ref-counted condition interface and returns a new ref-counted element array.
     let hosts = unsafe { root.FindAll(TreeScope_Children, &explorer_only) }.ok()?;
+    // SAFETY: Length is called on the non-null array returned by FindAll and only reads its element count, which then bounds the GetElement indices.
     let host_count = unsafe { hosts.Length() }.ok()?;
     for hi in 0..host_count {
+        // SAFETY: GetElement is called on the live collection with `hi` constrained to `0..host_count`, so the index is in range and failures still surface as errors.
         let Ok(host) = (unsafe { hosts.GetElement(hi) }) else { continue };
         if let (Ok(ct_v), Ok(off_v)) = (
+            // SAFETY: GetCurrentPropertyValue is called on a live element taken from the collection and copies the requested property into an owned VARIANT.
             unsafe { host.GetCurrentPropertyValue(UIA_ControlTypePropertyId) },
+            // SAFETY: GetCurrentPropertyValue is called on the same live element and the off-screen flag is copied into an owned VARIANT that is dropped here.
             unsafe { host.GetCurrentPropertyValue(UIA_IsOffscreenPropertyId) },
         ) {
             let ct = i32::try_from(&ct_v).unwrap_or(-1);
             let off = bool::try_from(&off_v).unwrap_or(true);
             if !off && interactive_types.contains(&ct) {
+                // SAFETY: GetCurrentPropertyValue is called on the live element `host` and only reads the bounding-rectangle property into an owned VARIANT.
                 if let Ok(rect_v) = unsafe { host.GetCurrentPropertyValue(UIA_BoundingRectanglePropertyId) } {
                     if let Some(r) = extract_rect(&rect_v) {
                         push_rect(r);
@@ -357,10 +385,14 @@ fn read_uia_occupied_relative(
                 }
             }
         }
+        // SAFETY: FindAllBuildCache is called on the live element with a valid condition interface and cache request, all of which outlive the call.
         if let Ok(controls) = unsafe { host.FindAllBuildCache(TreeScope_Descendants, &controls_cond, &cache) } {
+            // SAFETY: Length is called on the non-null array produced by FindAllBuildCache and only reads its element count to bound the loop.
             let count = unsafe { controls.Length() }.unwrap_or(0);
             for idx in 0..count {
+                // SAFETY: GetElement is called on the live collection with `idx` bounded by the count read above, so the index stays inside the array.
                 if let Ok(ctrl) = unsafe { controls.GetElement(idx) } {
+                    // SAFETY: GetCachedPropertyValue is called on the live element `ctrl` and copies the cached bounding rectangle into an owned VARIANT.
                     if let Ok(rect_v) = unsafe { ctrl.GetCachedPropertyValue(UIA_BoundingRectanglePropertyId) } {
                         if let Some(r) = extract_rect(&rect_v) {
                             push_rect(r);
@@ -415,6 +447,7 @@ fn projected_interval(rect: RECT, edge: Edge, axis_start: i32, axis_end: i32) ->
 /// 返回空切片表示"未知"（没有可见控件），调用方应保持原位置而不是认为整条空闲。
 pub fn taskbar_occupied_intervals(bar: HWND, edge: Edge) -> Vec<(i32, i32)> {
     let mut bar_rect = RECT::default();
+    // SAFETY: GetWindowRect writes into the live local `bar_rect` declared just above and only reads the handle, returning an error for a dead window.
     if unsafe { GetWindowRect(bar, &mut bar_rect) }.is_err() {
         return Vec::new();
     }
@@ -429,6 +462,7 @@ pub fn taskbar_occupied_intervals(bar: HWND, edge: Edge) -> Vec<(i32, i32)> {
 
     // EnumChildWindows 遍历所有后代（含托盘图标按钮），上限防止 Explorer 异常时爆表。
     let mut children: Vec<HWND> = Vec::with_capacity(128);
+    // SAFETY: EnumChildWindows invokes `collect_child_proc` synchronously while `children` is still alive, and the LPARAM carries that same stack pointer.
     unsafe {
         let _ = EnumChildWindows(
             Some(bar),
@@ -442,12 +476,14 @@ pub fn taskbar_occupied_intervals(bar: HWND, edge: Edge) -> Vec<(i32, i32)> {
         let class = window_class(child);
         // 按钮容器单独处理（用其子按钮，或自绘时退回容器矩形）。
         if is_buttons_container(&class)
+            // SAFETY: IsWindowVisible only queries the window's style bits from a by-value HWND and never dereferences it, so a stale handle is harmless.
             || !unsafe { IsWindowVisible(child) }.as_bool()
             || !is_occupied_taskbar_class(&class)
         {
             continue;
         }
         let mut rect = RECT::default();
+        // SAFETY: GetWindowRect writes into the live local `rect` created just above, whose lifetime covers the call, and errors are skipped.
         if unsafe { GetWindowRect(child, &mut rect) }.is_err() {
             continue;
         }
@@ -472,7 +508,9 @@ pub fn taskbar_occupied_intervals(bar: HWND, edge: Edge) -> Vec<(i32, i32)> {
         }
         let has_child_button = children.iter().any(|&candidate| {
             candidate != child
+                // SAFETY: IsWindowVisible only inspects window styles for a by-value HWND and cannot touch memory owned by this process.
                 && unsafe { IsWindowVisible(candidate) }.as_bool()
+                // SAFETY: GetAncestor only reads the handle's parent link and returns another handle value, which is compared without ever being dereferenced.
                 && unsafe { GetAncestor(candidate, GA_PARENT) } == child
                 && is_occupied_taskbar_class(&window_class(candidate))
         });
@@ -480,6 +518,7 @@ pub fn taskbar_occupied_intervals(bar: HWND, edge: Edge) -> Vec<(i32, i32)> {
             continue;
         }
         let mut rect = RECT::default();
+        // SAFETY: GetWindowRect writes into the live local `rect` that outlives the call, and the value is only used after checking success.
         if unsafe { GetWindowRect(child, &mut rect) }.is_ok() {
             if let Some(span) = projected_interval(rect, edge, axis_start, axis_end) {
                 raw.push(span);
@@ -490,7 +529,9 @@ pub fn taskbar_occupied_intervals(bar: HWND, edge: Edge) -> Vec<(i32, i32)> {
     merge_intervals(&raw)
 }
 
+// SAFETY: Callers must pass a live `*mut Vec<HWND>` in `lparam` that outlives this synchronous call and is not aliased elsewhere; EnumChildWindows satisfies this because it invokes the callback inline.
 unsafe extern "system" fn collect_child_proc(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
+    // SAFETY: `lparam` carries the `&mut Vec<HWND>` handed to EnumChildWindows, which only uses it during the synchronous enumeration, so no other reference aliases it.
     let children = unsafe { &mut *(lparam.0 as *mut Vec<HWND>) };
     if children.len() < 512 {
         children.push(hwnd);
@@ -689,11 +730,11 @@ mod taskbar_avoidance_tests {
 
     #[test]
     fn cover_hit_test_supports_both_left_and_right_cover_positions() {
-        assert!(is_cover_hit_x(110, 100, 520, true, false, 60));
-        assert!(!is_cover_hit_x(200, 100, 520, true, false, 60));
-        assert!(is_cover_hit_x(500, 100, 520, true, true, 60));
-        assert!(!is_cover_hit_x(110, 100, 520, true, true, 60));
-        assert!(!is_cover_hit_x(110, 100, 520, false, false, 60));
+        assert!(is_cover_hit_x(110, 100, 520, CoverHitInputs { cover_interactive: true, cover_right: false }, 60));
+        assert!(!is_cover_hit_x(200, 100, 520, CoverHitInputs { cover_interactive: true, cover_right: false }, 60));
+        assert!(is_cover_hit_x(500, 100, 520, CoverHitInputs { cover_interactive: true, cover_right: true }, 60));
+        assert!(!is_cover_hit_x(110, 100, 520, CoverHitInputs { cover_interactive: true, cover_right: true }, 60));
+        assert!(!is_cover_hit_x(110, 100, 520, CoverHitInputs { cover_interactive: false, cover_right: false }, 60));
     }
 
     #[test]

@@ -75,23 +75,47 @@ pub static MATCH_STATE: Mutex<MatchState> = Mutex::new(MatchState {
 
 pub(crate) fn runtime() -> &'static tokio::runtime::Runtime {
     RUNTIME.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
+        let built = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
-            .build()
-            .expect("build tokio runtime")
+            .build();
+        match built {
+            Ok(runtime) => runtime,
+            // 工作线程创建失败（资源耗尽）时退化为当前线程运行时：block_on 仍然可用，
+            // 只是异步请求不再并行，总好过让取词线程直接崩掉。
+            Err(error) => {
+                crate::log_error!("build tokio runtime: {error}; falling back to a current-thread runtime");
+                match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                    Ok(runtime) => runtime,
+                    // 连兜底运行时都建不起来：进程已无法执行任何异步任务，记录原因后按
+                    // 致命初始化错误退出（与 main.rs 对不可恢复错误的处理方式一致）。
+                    Err(error) => {
+                        crate::log_error!("build fallback tokio runtime: {error}");
+                        std::process::exit(1)
+                    }
+                }
+            }
+        }
     })
 }
 
 pub(crate) fn client() -> &'static reqwest::Client {
     CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
+        let built = reqwest::Client::builder()
             .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) taskbar-lyrics-rs/0.1")
             .pool_max_idle_per_host(2)
             .pool_idle_timeout(std::time::Duration::from_secs(30))
             .timeout(std::time::Duration::from_secs(15))
-            .build()
-            .expect("build reqwest client")
+            .build();
+        match built {
+            Ok(client) => client,
+            // TLS 后端/解析器初始化失败时在线歌词整体不可用，且 reqwest 没有可用的降级
+            // 客户端（Client::new 同样会 panic）；记录原因后按致命初始化错误退出。
+            Err(error) => {
+                crate::log_error!("build reqwest client: {error}");
+                std::process::exit(1)
+            }
+        }
     })
 }
 
@@ -302,7 +326,7 @@ pub(crate) fn store_cache_from(key: &str, lyrics: Arc<Lyrics>, song_id: Option<u
         song_id,
     };
     {
-        let mut cache = LYRICS_CACHE.lock().unwrap();
+        let mut cache = LYRICS_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         insert_memory(&mut cache, key.to_string(), entry);
     }
     let dir = disk_cache_dir();
@@ -342,12 +366,12 @@ fn cache_file_name(key: &str) -> String {
 
 /// 内存缓存命中则直接返回；否则先读磁盘（启动时无需网络），读到后回填内存。
 pub fn cache_get(key: &str) -> Option<Arc<Lyrics>> {
-    if let Some(entry) = LYRICS_CACHE.lock().unwrap().get(key) {
+    if let Some(entry) = LYRICS_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(key) {
         return Some(entry.lyrics.clone());
     }
     let cached = read_disk_cache(&disk_cache_dir(), key)?;
     let lyrics = Arc::new(cached.lyrics);
-    let mut cache = LYRICS_CACHE.lock().unwrap();
+    let mut cache = LYRICS_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     insert_memory(
         &mut cache,
         key.to_string(),
@@ -362,7 +386,7 @@ pub fn cache_get(key: &str) -> Option<Arc<Lyrics>> {
 
 /// 与 cache_get 相同，但当调用方已有记忆 ID 时拒绝与之冲突的旧缓存（用户改选后强制重取）。
 pub(crate) fn cache_get_checked(key: &str, remembered_id: Option<u64>) -> Option<Arc<Lyrics>> {
-    if let Some(entry) = LYRICS_CACHE.lock().unwrap().get(key) {
+    if let Some(entry) = LYRICS_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(key) {
         if !cache_id_conflicts(entry.song_id, remembered_id) {
             return Some(entry.lyrics.clone());
         }
@@ -372,7 +396,7 @@ pub(crate) fn cache_get_checked(key: &str, remembered_id: Option<u64>) -> Option
         return None;
     }
     let lyrics = Arc::new(cached.lyrics);
-    let mut cache = LYRICS_CACHE.lock().unwrap();
+    let mut cache = LYRICS_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     insert_memory(
         &mut cache,
         key.to_string(),
@@ -393,13 +417,13 @@ fn cache_id_conflicts(cached: Option<u64>, remembered: Option<u64>) -> bool {
 }
 
 pub fn source_for(lyrics: &Arc<Lyrics>) -> String {
-    LYRICS_CACHE.lock().unwrap().values().find(|entry| Arc::ptr_eq(&entry.lyrics, lyrics))
+    LYRICS_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).values().find(|entry| Arc::ptr_eq(&entry.lyrics, lyrics))
         .map(|entry| entry.source.clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| "Unknown".into())
 }
 
 /// 高级页"清除缓存"：清空内存缓存及磁盘上的歌词缓存文件。
 pub fn clear_cache() -> String {
-    LYRICS_CACHE.lock().unwrap().clear();
+    LYRICS_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clear();
     let directory = disk_cache_dir();
     let removed = crate::lyric_cache::clear(&directory);
     let remaining = crate::lyric_cache::list_entries(&directory).len();
@@ -437,7 +461,7 @@ pub static MATCH_DIAG: Mutex<Option<MatchDiagnosis>> = Mutex::new(None);
 /// 在后台线程复跑取词链并写入 MATCH_DIAG。
 pub fn diagnose_into_static(title: String, artist: String, song_id: Option<u64>) {
     let diag = diagnose_blocking(&title, &artist, song_id);
-    *MATCH_DIAG.lock().unwrap() = Some(diag);
+    *MATCH_DIAG.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(diag);
 }
 
 /// 复跑一遍取词链但不落缓存，返回诊断明细。
@@ -576,6 +600,7 @@ fn norm_key(s: &str) -> String {
 /// 读到的文本交给 lyrics::build，因而同样支持增强 LRC 逐词与重复时间戳译文。
 pub fn local_lyrics(title: &str, artist: &str) -> Option<Lyrics> {
     let dir = local_lyrics_dir();
+    // ohmyrust:allow BLOCKING_IN_ASYNC_FILE reason="纯同步函数：本地目录扫描为有界短时 IO，调用方为后台线程或专用 runtime 的串行同步路径"
     let entries = std::fs::read_dir(&dir).ok()?;
     let t = norm_key(title);
     let full = norm_key(&format!("{title} - {artist}"));
@@ -601,6 +626,7 @@ pub fn local_lyrics(title: &str, artist: &str) -> Option<Lyrics> {
             continue;
         };
         if best.as_ref().is_none_or(|(s, _)| score > *s) {
+            // ohmyrust:allow BLOCKING_IN_ASYNC_FILE reason="纯同步函数：本地目录扫描为有界短时 IO，调用方为后台线程或专用 runtime 的串行同步路径"
             if let Ok(bytes) = std::fs::read(&path) {
                 best = Some((score, bytes));
             }
@@ -906,8 +932,15 @@ fn is_bracket_close(c: char) -> bool {
     matches!(c, ')' | ']' | '}' | '）' | '】')
 }
 
+/// 方括号内版本标记的处理策略：保留版本标记原文，或随括号限定词一并删除。
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum BracketVersionPolicy {
+    PreserveVersion,
+    StripVersion,
+}
+
 /// 替换括号内容：噪声标签直接删除；版本标记按 preserve_version 决定保留或删除。
-fn replace_brackets(text: &str, preserve_version: bool) -> String {
+fn replace_brackets(text: &str, preserve_version: BracketVersionPolicy) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::new();
     let mut index = 0;
@@ -937,7 +970,7 @@ fn replace_brackets(text: &str, preserve_version: bool) -> String {
                 .iter()
                 .any(|keyword| contains_keyword(&lower, keyword));
             let versioned = version_markers(&inner);
-            if !noisy && preserve_version && !versioned.is_empty() {
+            if !noisy && preserve_version == BracketVersionPolicy::PreserveVersion && !versioned.is_empty() {
                 out.push(' ');
                 out.push_str(&inner);
                 out.push(' ');
@@ -994,7 +1027,7 @@ fn collapse_spaced_char_runs(text: &str) -> String {
     out.join(" ")
 }
 
-fn normalize_common(text: &str, preserve_version: bool) -> String {
+fn normalize_common(text: &str, preserve_version: BracketVersionPolicy) -> String {
     let lower: String = to_simplified(text)
         .chars()
         .flat_map(|c| c.to_lowercase())
@@ -1018,12 +1051,12 @@ fn normalize_common(text: &str, preserve_version: bool) -> String {
 
 /// 标题比较用归一化：保留方括号内的版本标记，用于版本冲突检测与相似度。
 pub fn normalize_title(text: &str) -> String {
-    normalize_common(text, true)
+    normalize_common(text, BracketVersionPolicy::PreserveVersion)
 }
 
 /// 搜索与歌手比较用归一化：去掉所有括号限定词。
 pub fn normalize_for_search(text: &str) -> String {
-    normalize_common(text, false)
+    normalize_common(text, BracketVersionPolicy::StripVersion)
 }
 
 fn jaro(left: &[char], right: &[char]) -> f64 {
@@ -1231,7 +1264,7 @@ pub fn score_match(
         total *= 0.8;
     }
     if cross_script {
-        total = total.min(CROSS_SCRIPT_MAX_SCORE as f64 / 100.0);
+        total = total.min(f64::from(CROSS_SCRIPT_MAX_SCORE) / 100.0);
     }
     (total * 100.0).round().clamp(0.0, 100.0) as i32
 }

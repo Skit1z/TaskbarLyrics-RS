@@ -218,7 +218,7 @@ fn chart_card(
                 .child(gpui::div().w(px(8.0)).h(px(3.0)).rounded(px(1.5)).bg(rgba(*color)))
                 .child(
                     gpui::div()
-                        .text_size(px(10.5))
+                        .text_size(px(11.0))
                         .text_color(rgb(c.text_sub))
                         .child((*name).to_string()),
                 ),
@@ -226,7 +226,7 @@ fn chart_card(
     }
     legend = legend.child(
         gpui::div()
-            .text_size(px(10.5))
+            .text_size(px(11.0))
             .text_color(rgb(c.text_sub))
             .child(range_label.to_string()),
     );

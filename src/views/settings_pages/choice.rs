@@ -24,12 +24,26 @@ struct ChoiceState {
     arrow: Motion,
 }
 
+/// 选择下拉浮层的展开状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PopupOpen {
+    Open,
+    Closed,
+}
+
+impl PopupOpen {
+    fn is_open(self) -> bool {
+        matches!(self, Self::Open)
+    }
+}
+
 impl ChoiceState {
     fn is_open(&self) -> bool {
         self.registration.is_some()
     }
 
-    fn set_open(&mut self, open: bool, selected: Option<usize>, cx: &mut Context<Self>) {
+    fn set_open(&mut self, state: PopupOpen, selected: Option<usize>, cx: &mut Context<Self>) {
+        let open = state.is_open();
         if self.is_open() == open {
             return;
         }
@@ -70,7 +84,7 @@ pub(super) fn choice<T: PartialEq + Clone + 'static>(
         |window, cx| {
             let list = cx.focus_handle();
             cx.on_focus_out(&list, window, |state: &mut ChoiceState, _, _, cx| {
-                state.set_open(false, None, cx)
+                state.set_open(PopupOpen::Closed, None, cx)
             })
             .detach();
             ChoiceState {
@@ -112,7 +126,7 @@ pub(super) fn choice<T: PartialEq + Clone + 'static>(
     let change_open = {
         let state = state.clone();
         move |open, _: &mut Window, cx: &mut App| {
-            state.update(cx, |state, cx| state.set_open(open, selected, cx));
+            state.update(cx, |state, cx| state.set_open(if open { PopupOpen::Open } else { PopupOpen::Closed }, selected, cx));
         }
     };
     let choose = {
@@ -122,7 +136,7 @@ pub(super) fn choice<T: PartialEq + Clone + 'static>(
         move |index: usize, window: &mut Window, cx: &mut App| {
             if let Some((_, value)) = options.get(index) {
                 state.update(cx, |state, cx| {
-                    state.set_open(false, selected, cx);
+                    state.set_open(PopupOpen::Closed, selected, cx);
                     state.trigger.focus(window, cx);
                 });
                 on_select(value.clone(), cx);
@@ -154,12 +168,13 @@ pub(super) fn choice<T: PartialEq + Clone + 'static>(
                 .rounded(px(7.0))
                 .bg(theme.secondary)
                 .when(open, |trigger| trigger.bg(theme.secondary_hover))
-                .hover(move |trigger| trigger.bg(theme.secondary_hover))
+                .when(!options.is_empty(), |trigger| trigger.hover(move |trigger| trigger.bg(theme.secondary_hover)))
+                .when(options.is_empty(), |trigger| trigger.opacity(0.55))
                 .text_color(theme.foreground)
                 .text_size(px(12.0))
                 .font_family(crate::fonts::FAMILY)
                 .font_weight(FontWeight::MEDIUM)
-                .cursor_pointer()
+                .when(!options.is_empty(), |trigger| trigger.cursor_pointer())
                 .border_color(if open || trigger_focus.is_focused(window) {
                     theme.ring
                 } else {
@@ -242,6 +257,8 @@ pub(super) fn choice<T: PartialEq + Clone + 'static>(
                 .occlude()
                 .on_mouse_down_out({
                     let change_open = change_open.clone();
+                    let trigger_focus = trigger_focus.clone();
+                    let list_focus = list_focus.clone();
                     move |event, window, cx| {
                         if !bounds.contains(&event.position) {
                             change_open(false, window, cx);
@@ -274,6 +291,20 @@ pub(super) fn choice<T: PartialEq + Clone + 'static>(
                         cx.notify();
                     });
                     cx.stop_propagation();
+                })
+                .on_key_down({
+                    let change_open = change_open.clone();
+                    let list_focus = list_focus.clone();
+                    move |ev: &gpui_kit::KeyDownEvent, window, cx| {
+                        if ev.keystroke.key.as_str() == "escape" {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                            change_open(false, window, cx);
+                            if list_focus.is_focused(window) {
+                                trigger_focus.focus(window, cx);
+                            }
+                        }
+                    }
                 });
         }
         for (index, (title, _)) in options.iter().enumerate() {

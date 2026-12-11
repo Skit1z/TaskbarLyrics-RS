@@ -16,10 +16,17 @@ fn family_state() -> &'static RwLock<&'static str> {
     FAMILY_STATE.get_or_init(|| RwLock::new(FAMILY))
 }
 
+/// 系统字体是否可用：可用时才选用请求字体，否则回退随包字体。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FontAvailability {
+    Available,
+    Unavailable,
+}
+
 /// 纯选择逻辑：空名或明确不可用时使用随包字体。
-fn choose_family(name: &str, available: bool) -> &str {
+fn choose_family(name: &str, available: FontAvailability) -> &str {
     let name = name.trim();
-    if available && !name.is_empty() && !name.eq_ignore_ascii_case(FAMILY) {
+    if matches!(available, FontAvailability::Available) && !name.is_empty() && !name.eq_ignore_ascii_case(FAMILY) {
         name
     } else {
         FAMILY
@@ -37,6 +44,7 @@ fn system_font_available(name: &str) -> bool {
 
     let subkey = HSTRING::from(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts");
     let mut hkey = HKEY(std::ptr::null_mut());
+    // SAFETY: `hkey` is a live stack-local HKEY that the call only writes on success, and `subkey` is an HSTRING whose buffer outlives the call.
     unsafe {
         if RegOpenKeyExW(
             HKEY_LOCAL_MACHINE,
@@ -111,20 +119,20 @@ fn system_font_available(name: &str) -> bool {
 /// 选择字体家族；不可用时回退内置字体。配置载入与设置页切换都走这里。
 pub fn set_family(name: &str) {
     let available = system_font_available(name) || name.trim().eq_ignore_ascii_case(FAMILY);
-    let chosen = choose_family(name, available);
+    let chosen = choose_family(name, if available { FontAvailability::Available } else { FontAvailability::Unavailable });
     let leaked: &'static str = if chosen == FAMILY {
         FAMILY
     } else {
         static INTERNED: OnceLock<std::sync::Mutex<std::collections::HashMap<String, &'static str>>> = OnceLock::new();
-        let mut names = INTERNED.get_or_init(Default::default).lock().unwrap();
+        let mut names = INTERNED.get_or_init(Default::default).lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         names.entry(chosen.to_string()).or_insert_with(|| Box::leak(chosen.to_string().into_boxed_str()))
     };
-    *family_state().write().unwrap() = leaked;
+    *family_state().write().unwrap_or_else(|poisoned| poisoned.into_inner()) = leaked;
 }
 
 /// 当前生效的字体家族（`gpui::font` 可直接使用）。
 pub fn family() -> &'static str {
-    *family_state().read().unwrap()
+    *family_state().read().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// User-facing weight choice. Bold is the historic default (the original
@@ -161,7 +169,6 @@ impl FontWeight {
 // ui.rs source-compatible.
 static WEIGHT: AtomicU8 = AtomicU8::new(1); // FontWeight::Bold
 
-#[allow(dead_code)] // called from ui.rs/settings once the weight toggle is wired
 pub fn set_font_weight(weight: FontWeight) {
     WEIGHT.store(weight.code(), Ordering::Relaxed);
 }
@@ -212,8 +219,15 @@ pub fn ensure_weight(cx: &gpui_kit::App, weight: FontWeight) -> anyhow::Result<(
     REGISTERED_FACES.fetch_or(bit, Ordering::Relaxed);
     Ok(())
 }
-pub fn register(cx: &gpui_kit::App, bold: bool) -> anyhow::Result<()> {
-    ensure_weight(cx, if bold { FontWeight::Bold } else { FontWeight::Regular })
+/// 注册字脸的粗细：随包粗体面或常规面。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegisteredFace {
+    Bold,
+    Regular,
+}
+
+pub fn register(cx: &gpui_kit::App, face: RegisteredFace) -> anyhow::Result<()> {
+    ensure_weight(cx, match face { RegisteredFace::Bold => FontWeight::Bold, RegisteredFace::Regular => FontWeight::Regular })
 }
 
 #[cfg(test)]
@@ -231,10 +245,10 @@ mod tests {
 
     #[test]
     fn family_selection_falls_back_to_bundled_font() {
-        assert_eq!(choose_family("   ", true), FAMILY);
-        assert_eq!(choose_family("Not Installed", false), FAMILY);
-        assert_eq!(choose_family(FAMILY, false), FAMILY);
-        assert_eq!(choose_family("Microsoft YaHei UI", true), "Microsoft YaHei UI");
+        assert_eq!(choose_family("   ", FontAvailability::Available), FAMILY);
+        assert_eq!(choose_family("Not Installed", FontAvailability::Unavailable), FAMILY);
+        assert_eq!(choose_family(FAMILY, FontAvailability::Unavailable), FAMILY);
+        assert_eq!(choose_family("Microsoft YaHei UI", FontAvailability::Available), "Microsoft YaHei UI");
     }
 
     #[test]

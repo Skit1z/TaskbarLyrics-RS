@@ -1,6 +1,13 @@
 //! Taskbar playback control panel.
 use super::*;
 
+/// 控制面板打开状态：打开时淡入呈现，关闭时淡出收起。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PanelOpen {
+    Open,
+    Closed,
+}
+
 pub struct ControlPanel {
     pub(super) state: Arc<Mutex<PanelShared>>,
     pub(super) displayed_cover: Option<Arc<gpui::RenderImage>>,
@@ -34,12 +41,12 @@ impl gpui::Render for TextTooltip {
             .px(px(9.0))
             .py(px(5.0))
             .rounded(px(6.0))
-            .bg(rgba(if system_uses_light_theme() { 0xFFFFFFFF } else { 0x2B2B2BFF }))
+            .bg(rgba(if crate::settings::tool_window_is_light() { 0xFFFFFFFF } else { 0x2B2B2BFF }))
             .border_1()
-            .border_color(rgba(if system_uses_light_theme() { 0x00000026 } else { 0xFFFFFF1F }))
+            .border_color(rgba(if crate::settings::tool_window_is_light() { 0x00000026 } else { 0xFFFFFF1F }))
             .text_size(px(12.0))
             .line_height(px(18.0))
-            .text_color(rgb(if system_uses_light_theme() { 0x1C1D20 } else { 0xF6F7F8 }))
+            .text_color(rgb(if crate::settings::tool_window_is_light() { 0x1C1D20 } else { 0xF6F7F8 }))
             .child(self.0.clone())
     }
 }
@@ -50,11 +57,11 @@ impl ControlPanel {
             title: "Dance The Night (From Barbie The Album)".into(),
             artist: "Dua Lipa".into(), playing: true, cover: None,
             position_ms: 168_000, duration_ms: Some(175_000), source_name: "网易云音乐".into(),
-            light_ui: system_uses_light_theme(),
+            light_ui: crate::settings::tool_window_is_light(),
             hovered: false,
             dismiss_requested: false,
         })), cx);
-        panel.set_open(true, cx);
+        panel.set_open(PanelOpen::Open, cx);
         panel
     }
 
@@ -102,14 +109,15 @@ impl ControlPanel {
             presented_opacity: 0.0,
             full_presented: None,
             presented_frames: 0,
-            material: crate::material::Material::new(system_uses_light_theme(), false, 1.0)
+            material: crate::material::Material::new(crate::material::MaterialInputs { light: crate::settings::tool_window_is_light(), floating: false }, 1.0)
                 .map_err(|error| eprintln!("panel material: {error}")).ok(),
             seek_bounds: std::rc::Rc::new(std::cell::Cell::new(None)),
             focus_handle: cx.focus_handle(),
         }
     }
 
-    pub(super) fn set_open(&mut self, open: bool, cx: &mut Context<Self>) {
+    pub(super) fn set_open(&mut self, open: PanelOpen, cx: &mut Context<Self>) {
+        let open = matches!(open, PanelOpen::Open);
         if self.open_requested == open { return; }
         self.open_requested = open;
         self.presentation_generation = self.presentation_generation.wrapping_add(1);
@@ -128,7 +136,7 @@ impl ControlPanel {
             overlay::show_topmost(crate::PANEL_TITLE);
         }
         self.fade.target(if open { 1.0 } else { 0.0 }, 180, Easing::EaseOut,
-            Instant::now(), cx.reduce_motion());
+            Instant::now(), if crate::motion::reduces_motion(cx) { TargetTiming::Immediate } else { TargetTiming::Animated });
         cx.notify();
         self.start_frame_pump(cx);
     }
@@ -182,7 +190,7 @@ impl ControlPanel {
                 let ready = committed && panel.material.as_ref().is_some_and(|material| material.is_loaded());
                 panel.material_phase = if ready { MaterialPhase::Ready } else { MaterialPhase::Fallback };
                 panel.material_mix.target(if ready { 1.0 } else { 0.0 }, 180, Easing::EaseOut,
-                    Instant::now(), !panel.native_visible || cx.reduce_motion());
+                    Instant::now(), if !panel.native_visible || crate::motion::reduces_motion(cx) { TargetTiming::Immediate } else { TargetTiming::Animated });
                 if std::env::var_os("TLR_PANEL_TRACE").is_some() {
                     eprintln!("[panel] material_ready={ready} commit_ms={}", started.elapsed().as_millis());
                 }
@@ -196,24 +204,24 @@ impl ControlPanel {
         self.native_visible = false;
         self.presentation_generation = self.presentation_generation.wrapping_add(1);
         self.frame_pump_generation = self.frame_pump_generation.wrapping_add(1);
-        self.fade.target(0.0, 0, Easing::EaseOut, Instant::now(), true);
+        self.fade.target(0.0, 0, Easing::EaseOut, Instant::now(), TargetTiming::Immediate);
         if let Some(material) = &self.material { material.hide(); }
-        overlay::set_visible(crate::PANEL_TITLE, false);
+        overlay::set_visible(crate::PANEL_TITLE, overlay::Visibility::Hidden);
     }
 
 }
 
 pub(super) fn fmt_time(ms: u64) -> String {
-    format!("{}:{:02}", ms / 60_000, (ms % 60_000) / 1000)
+    format!("{:02}:{:02}", ms / 60_000, (ms % 60_000) / 1000)
 }
 
 impl Render for ControlPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.prepare_material(window.scale_factor(), cx);
         let now = Instant::now();
-        if cx.reduce_motion() {
+        if crate::motion::reduces_motion(cx) {
             self.fade.target(if self.open_requested { 1.0 } else { 0.0 }, 0,
-                Easing::EaseOut, now, true);
+                Easing::EaseOut, now, TargetTiming::Immediate);
         }
         if self.fade.active(now) || self.material_mix.active(now) { window.request_animation_frame(); }
         if !self.open_requested && !self.fade.active(now) {
@@ -222,8 +230,8 @@ impl Render for ControlPanel {
             return gpui::div().into_any_element();
         }
         if self.open_requested { self.last_paint.get_or_insert(now); }
-        let (title, artist, playing, cover, pos_ms, dur_ms, source_name, light) = {
-            let s = self.state.lock().unwrap();
+        let (title, artist, playing, cover, pos_ms, dur_ms, source_name) = {
+            let s = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             (
                 s.title.clone(),
                 s.artist.clone(),
@@ -232,12 +240,13 @@ impl Render for ControlPanel {
                 s.position_ms,
                 s.duration_ms,
                 s.source_name.clone(),
-                s.light_ui,
             )
         };
+        // 面板浅/深色板经 tool_window_is_light()（Apps 口径）取得明暗，仍走下方现有分支取值。
+        let light = crate::settings::tool_window_is_light();
         if let (true, MaterialPhase::Ready, Some(material), Some(owner)) = (self.native_visible, self.material_phase, &self.material,
             overlay::own_window(crate::PANEL_TITLE).or_else(|| overlay::own_window("TaskbarLyrics 控制面板预览"))) {
-            let _ = material.configure(light, false);
+            let _ = material.configure(crate::material::MaterialInputs { light, floating: false });
             let _ = material.update(owner, self.fade.value(now), window.scale_factor());
         }
         let same_cover = match (&self.displayed_cover, &cover) {
@@ -303,7 +312,7 @@ impl Render for ControlPanel {
                         if let Ok(mut s) = this.state.lock() {
                             s.dismiss_requested = true;
                         }
-                        this.set_open(false, cx);
+                        this.set_open(PanelOpen::Closed, cx);
                     }
                     "space" => MEDIA_CMD.store(1, Ordering::SeqCst),
                     "left" => {
@@ -327,12 +336,12 @@ impl Render for ControlPanel {
             .w_full()
             .bg(rgba(surface))
             .border_1()
-            .border_color(rgba(0x3A3A3A88))
+            .border_color(rgba(if light { 0x00000026 } else { 0x3A3A3A88 }))
             .rounded(px(12.0))
             .px_3()
             .py_3()
             .gap_2()
-            .font_family(FONT);
+            .font_family(crate::fonts::family());
 
         // 上排：封面 + 信息 + 圆形按钮
         let mut info_col = gpui::div()

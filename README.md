@@ -100,6 +100,17 @@ cargo build --release
 .\target\release\taskbar-lyrics-rs.exe
 ```
 
+## 代码审计
+
+仓库使用 [ohmyrust](https://github.com/agnogad/ohmyrust) 做静态健康检查，覆盖 `unsafe` 未注明原因、生产代码 `unwrap`、静默丢弃错误、裸 `bool` 参数等：
+
+```powershell
+cargo install ohmyrust
+ohmyrust audit --cwd .
+```
+
+当前基线是 0 error。规则、豁免写法、剩余告警的处理计划见 [docs/code-quality-audit.md](docs/code-quality-audit.md)。
+
 ## 致谢
 
 - [ANYNC/TaskbarLyrics](https://github.com/ANYNC/TaskbarLyrics)：原版项目与交互设计参考。

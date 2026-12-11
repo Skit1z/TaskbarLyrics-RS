@@ -1,6 +1,15 @@
 //! Explicit refresh budgets: scan/transition smoothness stays at 60 Hz; static labels have no animation loop.
 use std::time::Duration;
-pub fn lyric_frame_interval(transition: bool, scanning: bool, playing: bool) -> Option<Duration> {
+/// `lyric_frame_interval` 的命名输入：三个独立状态位用字段名区分，避免位置传参传错顺序。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LyricFrameInputs {
+    pub transition: bool,
+    pub scanning: bool,
+    pub playing: bool,
+}
+
+pub fn lyric_frame_interval(inputs: LyricFrameInputs) -> Option<Duration> {
+    let LyricFrameInputs { transition, scanning, playing } = inputs;
     if transition || (playing && scanning) { Some(Duration::from_micros(16_667)) }
     else if playing { Some(Duration::from_millis(100)) }
     else { None }
@@ -10,15 +19,26 @@ mod tests {
     use super::*;
     #[test]
     fn static_paused_lyrics_do_not_schedule_frames() {
-        assert_eq!(lyric_frame_interval(false, true, false), None);
-        assert_eq!(lyric_frame_interval(false, false, true), Some(Duration::from_millis(100)));
-        assert_eq!(lyric_frame_interval(true, false, false), Some(Duration::from_micros(16_667)));
-        assert_eq!(lyric_frame_interval(false, true, true), Some(Duration::from_micros(16_667)));
+        let inputs = |transition, scanning, playing| LyricFrameInputs { transition, scanning, playing };
+        assert_eq!(lyric_frame_interval(inputs(false, true, false)), None);
+        assert_eq!(lyric_frame_interval(inputs(false, false, true)), Some(Duration::from_millis(100)));
+        assert_eq!(lyric_frame_interval(inputs(true, false, false)), Some(Duration::from_micros(16_667)));
+        assert_eq!(lyric_frame_interval(inputs(false, true, true)), Some(Duration::from_micros(16_667)));
     }
 }
 
+/// `capture_needed` 的命名输入：四个独立状态位用字段名区分，避免位置传参传错顺序。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CaptureInputs {
+    pub preview: bool,
+    pub displayed: bool,
+    pub playing: bool,
+    pub visible: bool,
+}
+
 /// Debug previews explicitly request audio; ordinary playback only captures visible spectrum content.
-pub fn capture_needed(preview: bool, displayed: bool, playing: bool, visible: bool) -> bool {
+pub fn capture_needed(inputs: CaptureInputs) -> bool {
+    let CaptureInputs { preview, displayed, playing, visible } = inputs;
     preview || (displayed && playing && visible)
 }
 #[cfg(test)]
@@ -26,11 +46,12 @@ mod capture_tests {
     use super::*;
     #[test]
     fn disabled_hidden_and_paused_spectrum_never_capture() {
-        assert!(!capture_needed(false, false, true, true));
-        assert!(!capture_needed(false, true, false, true));
-        assert!(!capture_needed(false, true, true, false));
-        assert!(capture_needed(false, true, true, true));
-        assert!(capture_needed(true, false, false, false));
+        let inputs = |preview, displayed, playing, visible| CaptureInputs { preview, displayed, playing, visible };
+        assert!(!capture_needed(inputs(false, false, true, true)));
+        assert!(!capture_needed(inputs(false, true, false, true)));
+        assert!(!capture_needed(inputs(false, true, true, false)));
+        assert!(capture_needed(inputs(false, true, true, true)));
+        assert!(capture_needed(inputs(true, false, false, false)));
     }
 }
 
@@ -41,7 +62,16 @@ pub fn record_frame() {
         FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
-pub fn trace_frames(playing: bool, panel: bool, fetching: bool) {
+/// `trace_frames` 的命名输入：三个独立状态位用字段名区分，避免位置传参传错顺序。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TraceInputs {
+    pub playing: bool,
+    pub panel: bool,
+    pub fetching: bool,
+}
+
+pub fn trace_frames(inputs: TraceInputs) {
+    let TraceInputs { playing, panel, fetching } = inputs;
     if std::env::var_os("TLR_PERF_TRACE").is_some() {
         eprintln!("[perf] frames_per_2s={} playing={playing} panel={panel} fetching={fetching}", FRAMES.swap(0, std::sync::atomic::Ordering::Relaxed));
     }
@@ -63,6 +93,7 @@ pub fn prefer_efficiency_cores() {
         StateMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
     };
     // Unsupported OS builds and rejected requests keep normal OS scheduling.
+    // SAFETY: The pointer is taken from a fully initialized stack PROCESS_POWER_THROTTLING_STATE whose size_of is passed as the length, and failure only means normal OS scheduling stays in effect.
     let _ = unsafe {
         SetProcessInformation(
             GetCurrentProcess(),
@@ -79,6 +110,7 @@ fn has_mixed_cpu_efficiency_classes() -> bool {
     };
 
     let mut bytes = 0;
+    // SAFETY: A null buffer with zero length is the documented way to query the required size, and bytes is a live stack u32 that receives that size.
     let _ = unsafe { GetSystemCpuSetInformation(None, 0, &mut bytes, None, None) };
     let record_size = size_of::<SYSTEM_CPU_SET_INFORMATION>();
     if bytes == 0 {
@@ -86,6 +118,7 @@ fn has_mixed_cpu_efficiency_classes() -> bool {
     }
     let mut storage = vec![SYSTEM_CPU_SET_INFORMATION::default(); (bytes as usize).div_ceil(record_size)];
     let capacity = bytes;
+    // SAFETY: storage owns ceil(capacity/record_size) records, which is at least capacity bytes, so the pointer and byte length handed to the query stay inside that allocation.
     if !unsafe {
         GetSystemCpuSetInformation(Some(storage.as_mut_ptr()), capacity, &mut bytes, None, None)
     }.as_bool() || bytes > capacity {
@@ -97,12 +130,14 @@ fn has_mixed_cpu_efficiency_classes() -> bool {
     let mut first_class = None;
     while bytes as usize - offset >= record_size {
         // Windows prefixes each variable-sized record with its own byte count.
+        // SAFETY: base points at the storage buffer, offset advances only by whole records while at least record_size bytes remain, and read_unaligned tolerates the 4-byte record alignment.
         let record = unsafe { base.add(offset).cast::<SYSTEM_CPU_SET_INFORMATION>().read_unaligned() };
         let size = record.Size as usize;
         if size < record_size || size > bytes as usize - offset {
             return false;
         }
         if record.Type == CpuSetInformation {
+            // SAFETY: record is a by-value copy whose Type field was just checked to be CpuSetInformation, so the union variant read here is the one the OS actually populated.
             let class = unsafe { record.Anonymous.CpuSet.EfficiencyClass };
             if *first_class.get_or_insert(class) != class {
                 return true;
@@ -117,6 +152,7 @@ fn has_mixed_cpu_efficiency_classes() -> bool {
 pub fn trim_working_set() {
     use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
     use windows::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: EmptyWorkingSet receives the current-process pseudo-handle, which is always valid and must not be closed, and a failure is deliberately ignored.
     let _ = unsafe { EmptyWorkingSet(GetCurrentProcess()) };
 }
 
@@ -191,12 +227,13 @@ impl ProcessMonitor {
 fn logical_cpu_count() -> f64 {
     use windows::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
     let mut info = SYSTEM_INFO::default();
+    // SAFETY: info is a fully default-initialized stack SYSTEM_INFO, a valid writable destination that GetSystemInfo fills exactly once with no extra pointer obligations.
     unsafe { GetSystemInfo(&mut info) };
-    (info.dwNumberOfProcessors.max(1)) as f64
+    f64::from(info.dwNumberOfProcessors.max(1))
 }
 
 fn filetime_to_u64(ft: windows::Win32::Foundation::FILETIME) -> u64 {
-    ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
+    (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime)
 }
 
 fn query_current_process_metrics() -> Option<(u64, f32, f32)> {
@@ -206,11 +243,13 @@ fn query_current_process_metrics() -> Option<(u64, f32, f32)> {
     };
     use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
 
+    // SAFETY: GetCurrentProcess returns a process pseudo-handle that is always valid for this process and must never be closed, so no ownership is transferred here.
     let handle = unsafe { GetCurrentProcess() };
     let mut created = FILETIME::default();
     let mut exited = FILETIME::default();
     let mut kernel = FILETIME::default();
     let mut user = FILETIME::default();
+    // SAFETY: handle is the live pseudo-handle and all four outputs are separate initialized stack FILETIMEs that the callee writes once; failure short-circuits through the ? operator.
     unsafe {
         GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user).ok()?;
     }
@@ -219,6 +258,7 @@ fn query_current_process_metrics() -> Option<(u64, f32, f32)> {
         cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
         ..Default::default()
     };
+    // SAFETY: mem is a stack PROCESS_MEMORY_COUNTERS_EX whose cb is set to its own size, which is larger than the PROCESS_MEMORY_COUNTERS prefix the callee writes.
     unsafe {
         GetProcessMemoryInfo(
             handle,

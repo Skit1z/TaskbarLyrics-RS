@@ -1,0 +1,8 @@
+{
+  "ci": null,
+  "linker": null,
+  "lints": "beautiful-rust",
+  "updated_at": "2026-12-10T01:22:49Z",
+  "waivers": [],
+  "workspace": false
+}

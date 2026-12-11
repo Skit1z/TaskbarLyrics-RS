@@ -189,7 +189,7 @@ pub fn eviction_keys(
 pub fn cache_key_hash(key: &str) -> String {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for byte in key.as_bytes() {
-        hash ^= *byte as u64;
+        hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     format!("{hash:016x}")
@@ -256,12 +256,16 @@ pub fn write_record<T: Serialize>(
     std::fs::write(&temporary, &text)?;
     let target = dir.join(cache_file_name(key));
     if target.exists() {
-        let _ = std::fs::remove_file(&target);
+        if let Err(error) = std::fs::remove_file(&target) {
+            crate::log_warn!("remove stale cache entry {}: {error}", target.display());
+        }
     }
     match std::fs::rename(&temporary, &target) {
         Ok(()) => Ok(record),
         Err(error) => {
-            let _ = std::fs::remove_file(&temporary);
+            if let Err(cleanup_error) = std::fs::remove_file(&temporary) {
+                crate::log_warn!("remove temporary cache file {}: {cleanup_error}", temporary.display());
+            }
             Err(error)
         }
     }
@@ -332,7 +336,9 @@ pub fn sweep(dir: &Path, policy: &CachePolicy, now: u64) -> Vec<String> {
     let victims = eviction_keys(&entries, policy, now);
     for entry in &entries {
         if victims.contains(&entry.key) {
-            let _ = std::fs::remove_file(&entry.file);
+            if let Err(error) = std::fs::remove_file(&entry.file) {
+                crate::log_warn!("remove evicted cache file {}: {error}", entry.file.display());
+            }
         }
     }
     victims

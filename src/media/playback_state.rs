@@ -1,5 +1,5 @@
 //! Shared playback and overlay state, independent of window ownership.
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU8};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU8, Ordering};
 use std::sync::OnceLock;
 
 // ===== 用户设置（原子量，设置窗口/托盘共同读写；唯一事实来源，随 config 落盘） =====
@@ -19,6 +19,10 @@ pub static REFETCH: AtomicBool = AtomicBool::new(false);
 pub static REQUEST_DIAG: AtomicBool = AtomicBool::new(false);
 /// Actual taskbar visibility, maintained independently of media/network requests.
 pub static TASKBAR_HIDDEN: AtomicBool = AtomicBool::new(true);
+/// 减少动效偏好（系统减动效）：UI tick 经 setter 写入，频谱平滑等处读取。
+pub static REDUCED_MOTION: AtomicBool = AtomicBool::new(false);
+// ohmyrust:allow RAW_BOOL_PARAM reason="镜像 AtomicBool 存储的 setter，bool 即存储表示"
+pub fn set_reduced_motion(reduced: bool) { REDUCED_MOTION.store(reduced, Ordering::SeqCst); }
 
 pub(crate) static CAPTURE_THREAD: OnceLock<std::thread::Thread> = OnceLock::new();
 pub fn wake_capture() { if let Some(thread) = CAPTURE_THREAD.get() { thread.unpark(); } }

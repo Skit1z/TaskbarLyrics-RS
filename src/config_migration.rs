@@ -43,7 +43,9 @@ pub fn migrate() {
         return;
     }
     if let Some(parent) = target.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        if let Err(error) = std::fs::create_dir_all(parent) {
+            crate::log_warn!("create config directory {}: {error}", parent.display());
+        }
     }
     match serde_json::to_string_pretty(&mapped) {
         Ok(text) => {
@@ -172,7 +174,10 @@ pub fn map_legacy(root: &Value) -> Value {
                 }).collect();
                 if mapped.len() == 4 && crate::online_sources::LyricSource::ALL.iter().all(|s| mapped.iter().filter(|p| p.source == *s).count() == 1) {prefs.providers = mapped;}
             }
-            preferences.insert(key.clone(), serde_json::to_value(prefs).unwrap());
+            match serde_json::to_value(prefs) {
+                Ok(value) => { preferences.insert(key.clone(), value); }
+                Err(error) => crate::log_warn!("legacy player settings for {key} could not be converted: {error}"),
+            }
         }
         out.insert("player_settings".into(), preferences.into());
     }
@@ -253,7 +258,7 @@ fn copy_bool(out: &mut Map<String, Value>, root: &Value, legacy: &str, snake: &s
 
 fn copy_int(out: &mut Map<String, Value>, root: &Value, legacy: &str, snake: &str) {
     if let Some(value) = number(root, legacy) {
-        out.insert(snake.into(), json!(value.clamp(i32::MIN as f64, i32::MAX as f64) as i32));
+        out.insert(snake.into(), json!(value.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32));
     }
 }
 
@@ -261,7 +266,7 @@ fn copy_uint(out: &mut Map<String, Value>, root: &Value, legacy: &str, snake: &s
     if let Some(value) = number(root, legacy) {
         out.insert(
             snake.into(),
-            json!(value.clamp(0.0, u32::MAX as f64) as u32),
+            json!(value.clamp(0.0, f64::from(u32::MAX)) as u32),
         );
     }
 }

@@ -46,12 +46,12 @@ static CONTEXT_MENU_REQUEST: std::sync::Mutex<Option<(i32, i32)>> = std::sync::M
 
 /// 记录一次托盘右键菜单请求（托盘事件线程调用）。
 pub fn request_context_menu(x: i32, y: i32) {
-    *CONTEXT_MENU_REQUEST.lock().unwrap() = Some((x, y));
+    *CONTEXT_MENU_REQUEST.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((x, y));
 }
 
 /// 取走待打开的自绘菜单坐标（gpui 主线程调用）。
 pub fn take_context_menu_request() -> Option<(i32, i32)> {
-    CONTEXT_MENU_REQUEST.lock().unwrap().take()
+    CONTEXT_MENU_REQUEST.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take()
 }
 
 /// 托盘图标当前的物理矩形；图标收进溢出面板或注册失败时返回 None。
@@ -63,6 +63,7 @@ pub fn icon_rect() -> Option<windows::Win32::Foundation::RECT> {
         uID: 0,
         guidItem: windows::core::GUID::from_u128(*TRAY_GUID),
     };
+    // SAFETY: `identifier` is a fully initialized NOTIFYICONIDENTIFIER whose cbSize is set, it is only read during the call, and the resulting RECT is returned by value.
     unsafe { Shell_NotifyIconGetRect(&identifier).ok() }
 }
 
@@ -79,7 +80,7 @@ static PENDING_NOTIFICATION: std::sync::Mutex<Option<Notification>> = std::sync:
 
 /// 记录一条通知（title/message 按原版 ShowNotification 的参数顺序）。
 pub fn notify(title: &str, message: &str, command: u8) {
-    *PENDING_NOTIFICATION.lock().unwrap() = Some(Notification {
+    *PENDING_NOTIFICATION.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Notification {
         title: title.to_string(),
         message: message.to_string(),
         command,
@@ -96,7 +97,7 @@ pub fn notify_info(title: &str, message: &str) {
 // A fresh identity for each process avoids Windows pinning a fixed GUID to an old executable path.
 static TRAY_GUID: std::sync::LazyLock<u128> = std::sync::LazyLock::new(|| {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()
-        ^ ((std::process::id() as u128) << 96)
+        ^ ((u128::from(std::process::id())) << 96)
 });
 
 fn copy_wide(dst: &mut [u16], text: &str) {
@@ -107,19 +108,23 @@ fn copy_wide(dst: &mut [u16], text: &str) {
 /// tray-icon 的隐藏窗口类；找到本进程的那个窗口后把 hWnd 一并交给 Shell，
 /// 即使某些 Windows 版本在 NIF_GUID 下仍校验 hWnd，气泡也能落在实际图标上。
 #[cfg(target_os = "windows")]
+// SAFETY: EnumWindows invokes this callback with `lparam` set to the `&mut (u32, Option<HWND>)` supplied by tray_window_handle, so the pointee is valid, aligned and uniquely borrowed while it runs.
 unsafe extern "system" fn find_tray_window(
     hwnd: windows::Win32::Foundation::HWND,
     lparam: windows::Win32::Foundation::LPARAM,
 ) -> windows::core::BOOL {
     use windows::core::BOOL;
     use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetWindowThreadProcessId};
+    // SAFETY: `lparam` is the pointer to the live `(u32, Option<HWND>)` stack tuple passed by tray_window_handle, and this callback runs synchronously while that value is exclusively borrowed.
     let state = unsafe { &mut *(lparam.0 as *mut (u32, Option<windows::Win32::Foundation::HWND>)) };
     let mut pid = 0u32;
+    // SAFETY: `hwnd` is a live window handle handed over by EnumWindows and `pid` is a local out-parameter owned by this stack frame.
     unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
     if pid != state.0 {
         return BOOL(1);
     }
     let mut name = [0u16; 64];
+    // SAFETY: `name` is a local sixty-four element buffer whose exact length is passed, so GetClassNameW writes at most that many u16 units and returns how many it stored.
     let len = unsafe { GetClassNameW(hwnd, &mut name) };
     if len > 0 && String::from_utf16_lossy(&name[..len as usize]).eq_ignore_ascii_case("tray_icon_app") {
         state.1 = Some(hwnd);
@@ -134,7 +139,9 @@ fn tray_window_handle() -> Option<windows::Win32::Foundation::HWND> {
     use windows::Win32::Foundation::LPARAM;
     use windows::Win32::System::Threading::GetCurrentProcessId;
     use windows::Win32::UI::WindowsAndMessaging::EnumWindows;
+    // SAFETY: GetCurrentProcessId takes no pointers and always succeeds for the calling process, so the value needs no further validation before being stored in the tuple.
     let mut state = (unsafe { GetCurrentProcessId() }, None);
+    // SAFETY: `state` is a stack tuple that outlives this synchronous EnumWindows call, its address is passed as LPARAM, and find_tray_window expects exactly that pointee type.
     unsafe {
         let _ = EnumWindows(
             Some(find_tray_window),
@@ -157,6 +164,7 @@ fn guid_icon_registered() -> bool {
         guidItem: GUID::from_u128(*TRAY_GUID),
         ..Default::default()
     };
+    // SAFETY: `data` is a zero-initialized NOTIFYICONDATAW with cbSize and hWnd filled in, and NIM_MODIFY only reads it for the duration of this synchronous call.
     unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool()
 }
 
@@ -182,6 +190,7 @@ pub fn show_balloon(title: &str, message: &str) -> bool {
         data.Anonymous = NOTIFYICONDATAW_0 { uTimeout: 5_000 };
         copy_wide(&mut data.szInfoTitle, &crate::i18n::text(title));
         copy_wide(&mut data.szInfo, &crate::i18n::text(message));
+        // SAFETY: `data` was fully populated with cbSize, hWnd, the GUID and the copied NIF_INFO strings, and Shell_NotifyIconW only reads it before returning its BOOL result.
         if unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool() {
             return true;
         }
@@ -189,6 +198,7 @@ pub fn show_balloon(title: &str, message: &str) -> bool {
         data.uFlags = NIF_INFO;
         data.guidItem = GUID::zeroed();
         data.uID = 1;
+        // SAFETY: `data` is the same initialized NOTIFYICONDATAW with uFlags and uID adjusted to the tray-icon fallback identity, and it stays valid until this call returns.
         unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool()
     }
     #[cfg(not(target_os = "windows"))]
@@ -200,7 +210,7 @@ pub fn show_balloon(title: &str, message: &str) -> bool {
 
 /// 取走待展示通知（只取一次）。
 pub fn take_notification() -> Option<Notification> {
-    PENDING_NOTIFICATION.lock().unwrap().take()
+    PENDING_NOTIFICATION.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take()
 }
 
 /// 菜单 id → 频谱模式（0..3）。
@@ -547,7 +557,7 @@ mod tests {
     fn balloon_text_is_bounded_by_native_buffers() {
         let mut title = [0u16; 4];
         copy_wide(&mut title, "Hello");
-        assert_eq!(&title, &[b'H' as u16, b'e' as u16, b'l' as u16, 0]);
+        assert_eq!(&title, &[u16::from(b'H'), u16::from(b'e'), u16::from(b'l'), 0]);
         let mut body = [0u16; 8];
         copy_wide(&mut body, "中文气泡");
         assert_eq!(String::from_utf16_lossy(&body[..4]), "中文气泡");

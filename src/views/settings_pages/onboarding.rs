@@ -14,7 +14,7 @@ use gpui_kit::{
     px, rgb, rgba, Context, IntoElement, InteractiveElement, ParentElement, SharedString, Styled,
 };
 
-use crate::settings::{colors, SettingsWindow};
+use crate::settings::{colors, LayoutWidth, SettingsInput, SettingsWindow};
 
 /// 引导页当前选中的播放器（仅影响说明文案，不写入配置）。
 static SELECTED_PLAYER: AtomicUsize = AtomicUsize::new(0);
@@ -65,16 +65,22 @@ fn primary_button(
         .on_click(cx.listener(move |state, _, _, cx| action(state, cx))).into_any_element()
 }
 
-/// 始终保留的「检查更新」按钮：有下载操作时用描边样式，单独出现时用主按钮样式。
-fn check_update_button(
+/// 「检查更新」按钮的样式与可用性输入。
+#[derive(Clone, Copy, Debug)]
+struct CheckUpdateButtonInput {
     primary: bool,
     enabled: bool,
+}
+
+/// 始终保留的「检查更新」按钮：有下载操作时用描边样式，单独出现时用主按钮样式。
+fn check_update_button(
+    input: CheckUpdateButtonInput,
     cx: &mut Context<SettingsWindow>,
 ) -> gpui::AnyElement {
     let button = Button::new("about-check-update")
         .label(crate::i18n::text("检查更新"))
-        .disabled(!enabled);
-    let button = if primary { button.primary() } else { button.outline() };
+        .disabled(!input.enabled);
+    let button = if input.primary { button.primary() } else { button.outline() };
     button
         .on_click(cx.listener(|_, _, _, cx| {
             crate::updater::trigger_check_async();
@@ -96,13 +102,15 @@ fn player_icon(key: &str, size: f32) -> gpui::AnyElement {
 fn divider() -> gpui::AnyElement {
     gpui::div()
         .h(px(1.0))
-        .bg(rgba(colors().card_border << 8 | 0xFF))
+        .bg(rgba(colors().card_border << 8 | 0x80))
         .into_any_element()
 }
 
 /// 开始使用：选择播放器 → 查看该播放器的配置说明。
-pub(crate) fn getting_started_page(narrow: bool, cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
+pub(crate) fn getting_started_page(this: &SettingsWindow, width: LayoutWidth, cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
     let c = colors();
+    let app: &gpui::App = cx;
+    let query = this.input_value(SettingsInput::OnboardingSearch, app).to_string().to_lowercase();
     let selected = SELECTED_PLAYER.load(Ordering::SeqCst).min(PLAYERS.len() - 1);
     let (name, key, needs_plugin) = PLAYERS[selected];
 
@@ -111,8 +119,8 @@ pub(crate) fn getting_started_page(narrow: bool, cx: &mut Context<SettingsWindow
         .flex()
         .flex_col()
         .flex_none()
-        .when(!narrow, |d| d.w(px(228.0)).border_r_1().border_color(rgba(c.card_border << 8 | 0xFF)))
-        .when(narrow, |d| d.w_full())
+        .when(!width.is_narrow(), |d| d.w(px(228.0)).border_r_1().border_color(rgba(c.card_border << 8 | 0xFF)))
+        .when(width.is_narrow(), |d| d.w_full())
         .px(px(12.0))
         .pt(px(20.0))
         .pb(px(12.0))
@@ -137,45 +145,32 @@ pub(crate) fn getting_started_page(narrow: bool, cx: &mut Context<SettingsWindow
                     .py_0p5()
                     .rounded_full()
                     .bg(rgba(c.sidebar_item_active))
-                    .text_size(px(10.5))
+                    .text_size(px(11.0))
                     .text_color(rgb(c.text_sub))
                     .child(PLAYERS.len().to_string()),
             ),
     );
 
-    // 搜索框：无 cx 的函数签名下用静态样式还原输入框外观（占位文案可见）。
+    // 搜索框：真实 Input（状态在 SettingsWindow），输入即过滤下方播放器列表。
     selector = selector.child(
         gpui::div()
-            .h(px(32.0))
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .px_3()
-            .rounded(px(6.0))
-            .border_1()
-            .border_color(rgba(c.card_border << 8 | 0xFF))
-            .bg(rgb(c.bg))
-            .child(
-                gpui::div()
-                    .text_size(px(14.0))
-                    .text_color(rgb(c.text_sub))
-                    .child("⌕"),
-            )
-            .child(
-                gpui::div()
-                    .text_size(px(11.5))
-                    .text_color(rgb(c.text_sub))
-                    .child(crate::i18n::text("搜索播放器…")),
-            ),
+            .w_full()
+            .child(this.input(SettingsInput::OnboardingSearch)),
     );
 
     let mut list = gpui::div().flex().flex_col().gap_1();
+    let mut shown = 0usize;
     for (i, (player_name, player_key, _)) in PLAYERS.iter().enumerate() {
-        if i == PLAYERS.len() - 1 {
+        if !query.is_empty()
+            && !player_name.to_lowercase().contains(&query)
+            && !player_key.contains(&query)
+        {
+            continue;
+        }
+        if i == PLAYERS.len() - 1 && shown > 0 {
             list = list.child(gpui::div().py_1().child(divider()));
         }
+        shown += 1;
         let active = i == selected;
         let idx = i;
         list = list.child(
@@ -190,10 +185,18 @@ pub(crate) fn getting_started_page(narrow: bool, cx: &mut Context<SettingsWindow
                 .px_2()
                 .rounded(px(6.0))
                 .when(active, |row| row.bg(rgba(c.selected_bg)))
-                .hover(|row| row.bg(rgba(c.sidebar_item_hover)))
+                .when(!active, |row| row.hover(|row| row.bg(rgba(c.sidebar_item_hover))))
+                .cursor_pointer()
                 .tab_index(0).focus_visible(|s| s.border_1().border_color(crate::settings::focus_color())).on_click( move |_, window, _| {
                     SELECTED_PLAYER.store(idx, Ordering::SeqCst);
                     window.refresh();
+                })
+                .on_key_down(move |ev: &gpui::KeyDownEvent, window, _| {
+                    if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                        window.prevent_default();
+                        SELECTED_PLAYER.store(idx, Ordering::SeqCst);
+                        window.refresh();
+                    }
                 })
                 .child(player_icon(player_key, 22.0))
                 .child(
@@ -213,6 +216,14 @@ pub(crate) fn getting_started_page(narrow: bool, cx: &mut Context<SettingsWindow
                             .child("✓"),
                     )
                 }),
+        );
+    }
+    if shown == 0 {
+        list = list.child(
+            gpui::div()
+                .text_size(px(11.0))
+                .text_color(rgb(c.text_sub))
+                .child(crate::i18n::text("没有匹配的播放器，换个关键词试试。")),
         );
     }
     selector = selector.child(list);
@@ -250,8 +261,8 @@ pub(crate) fn getting_started_page(narrow: bool, cx: &mut Context<SettingsWindow
     let mut detail = gpui::div()
         .flex()
         .flex_col()
-        .when(narrow, |d| d.w_full().flex_none())
-        .when(!narrow, |d| d.flex_1())
+        .when(width.is_narrow(), |d| d.w_full().flex_none())
+        .when(!width.is_narrow(), |d| d.flex_1())
         .min_w_0()
         .gap_3()
         .px(px(28.0))
@@ -286,13 +297,13 @@ pub(crate) fn getting_started_page(narrow: bool, cx: &mut Context<SettingsWindow
                                     .py_0p5()
                                     .rounded_full()
                                     .bg(rgba((badge.1 << 8) | 0x30))
-                                    .text_size(px(10.5))
+                                    .text_size(px(11.0))
                                     .text_color(rgb(badge.1))
                                     .child(badge.0),
                             )
                             .child(
                                 gpui::div()
-                                    .text_size(px(10.5))
+                                    .text_size(px(11.0))
                                     .text_color(rgb(c.text_sub))
                                     .child(crate::i18n::text("选择播放器后查看对应配置说明")),
                             ),
@@ -321,13 +332,13 @@ pub(crate) fn getting_started_page(narrow: bool, cx: &mut Context<SettingsWindow
                 .bg(rgb(c.bg))
                 .child(
                     gpui::div()
-                        .text_size(px(10.5))
+                        .text_size(px(11.0))
                         .text_color(rgb(c.text_sub))
                         .child(crate::i18n::text(label)),
                 )
                 .child(
                     gpui::div()
-                        .text_size(px(11.5))
+                        .text_size(px(12.0))
                         .text_color(rgb(value_color))
                         .child(value),
                 ),
@@ -339,7 +350,7 @@ pub(crate) fn getting_started_page(narrow: bool, cx: &mut Context<SettingsWindow
     // 配置步骤。
     detail = detail.child(
         gpui::div()
-            .text_size(px(12.5))
+            .text_size(px(13.0))
             .text_color(rgb(c.text_main))
             .child(crate::i18n::text("配置步骤")),
     );
@@ -369,7 +380,7 @@ pub(crate) fn getting_started_page(narrow: bool, cx: &mut Context<SettingsWindow
                 .child(
                     gpui::div()
                         .flex_1().min_w_0()
-                        .text_size(px(11.5))
+                        .text_size(px(11.0))
                         .text_color(rgb(c.text_sub))
                         .child(text),
                 ),
@@ -395,15 +406,15 @@ pub(crate) fn getting_started_page(narrow: bool, cx: &mut Context<SettingsWindow
     );
     detail = detail.child(
         gpui::div()
-            .text_size(px(10.5))
+            .text_size(px(11.0))
             .text_color(rgb(c.text_sub))
             .child(crate::i18n::text("选择仅用于查看说明，不改变播放器设置。")),
     );
 
     gpui::div()
         .flex()
-        .when(narrow, |d| d.flex_col())
-        .when(!narrow, |d| d.flex_row())
+        .when(width.is_narrow(), |d| d.flex_col())
+        .when(!width.is_narrow(), |d| d.flex_row())
         .items_stretch()
         .w_full()
         .rounded(px(10.0))
@@ -418,7 +429,7 @@ pub(crate) fn getting_started_page(narrow: bool, cx: &mut Context<SettingsWindow
 }
 
 /// 关于：当前项目（TaskbarLyrics RS）的版本、目标与技术信息。
-pub(crate) fn about_page(narrow: bool, window: &mut gpui::Window, cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
+pub(crate) fn about_page(width: LayoutWidth, window: &mut gpui::Window, cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
     let c = colors();
     let mut col = gpui::div().flex().flex_col().w_full().gap(px(16.0));
 
@@ -605,7 +616,7 @@ pub(crate) fn about_page(narrow: bool, window: &mut gpui::Window, cx: &mut Conte
                 available.is_some(),
             ),
         };
-    let changelog_url = release_url.clone();
+    let changelog_url = release_url;
     let ignored = matches!(
         &update_state,
         crate::updater::UpdateUiState::Available(info)
@@ -677,7 +688,7 @@ pub(crate) fn about_page(narrow: bool, window: &mut gpui::Window, cx: &mut Conte
             cx.notify();
         }));
         // 下载按钮从「检查更新」左侧引出，检查按钮始终保留在最右侧。
-        update_row = update_row.child(check_update_button(false, !ready, cx));
+        update_row = update_row.child(check_update_button(CheckUpdateButtonInput { primary: false, enabled: !ready }, cx));
     } else if is_busy {
         let busy_label = match &update_state {
             crate::updater::UpdateUiState::Checking => "检查中…",
@@ -688,11 +699,11 @@ pub(crate) fn about_page(narrow: bool, window: &mut gpui::Window, cx: &mut Conte
         };
         update_row = update_row.child(primary_button(busy_label, cx, |_, _| {}));
         if !checking {
-            update_row = update_row.child(check_update_button(false, false, cx));
+            update_row = update_row.child(check_update_button(CheckUpdateButtonInput { primary: false, enabled: false }, cx));
         }
     } else {
         // 没有可下载版本时，检查按钮保持主按钮样式；已关闭提醒的版本也走这里。
-        update_row = update_row.child(check_update_button(true, true, cx));
+        update_row = update_row.child(check_update_button(CheckUpdateButtonInput { primary: true, enabled: true }, cx));
     }
 
     let mut update_section = gpui::div()
@@ -702,7 +713,7 @@ pub(crate) fn about_page(narrow: bool, window: &mut gpui::Window, cx: &mut Conte
         .px(px(20.0))
         .py(px(14.0))
         .border_t_1()
-        .border_color(rgba(c.card_border << 8 | 0xFF))
+        .border_color(rgba(c.card_border << 8 | 0x80))
         .bg(rgba(c.bg << 8 | 0xFF))
         .child(update_row);
     if let Some(ratio) = download_ratio {
@@ -792,7 +803,7 @@ pub(crate) fn about_page(narrow: bool, window: &mut gpui::Window, cx: &mut Conte
         .w_full()
         .rounded(px(10.0))
         .border_1()
-        .border_color(rgba(c.card_border << 8 | 0xFF))
+        .border_color(rgba(c.card_border << 8 | 0x80))
         .bg(rgb(c.card_bg))
         .shadow_sm()
         .child(
@@ -823,8 +834,8 @@ pub(crate) fn about_page(narrow: bool, window: &mut gpui::Window, cx: &mut Conte
         .child(
             gpui::div()
                 .flex()
-                .when(narrow, |d| d.flex_col())
-                .when(!narrow, |d| d.flex_row())
+                .when(width.is_narrow(), |d| d.flex_col())
+                .when(!width.is_narrow(), |d| d.flex_row())
                 .child(
                     gpui::div()
                         .flex()

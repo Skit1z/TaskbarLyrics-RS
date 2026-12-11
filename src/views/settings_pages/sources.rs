@@ -5,19 +5,26 @@ use gpui::component::{ActiveTheme, Disableable, Sizable};
 use gpui::base::StyledExt;
 use gpui::component::button::{Button, ButtonVariants};
 use gpui::component::switch::Switch;
-use gpui::{px, rgb, rgba, Context, FontWeight, IntoElement, ParentElement, SharedString, Styled};
+use gpui::{px, rgb, rgba, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString, Styled};
 use crate::settings::SettingsWindow;
-use super::card_with;
+use super::{card_base, card_with};
 
 fn source_name(key: &str) -> String {
     crate::config::peek(|c| c.custom_sources.get(key).cloned())
         .unwrap_or_else(|| crate::smtc::friendly_player_name(key))
 }
 
-pub(crate) fn set_enabled(key: &str, enabled: bool) {
+/// 播放来源的启用状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SourceEnabled {
+    Enabled,
+    Disabled,
+}
+
+pub(crate) fn set_enabled(key: &str, enabled: SourceEnabled) {
     crate::config::with(false, |c| {
         c.materialize_sources();
-        c.source_enabled.insert(key.to_string(), enabled);
+        c.source_enabled.insert(key.to_string(), enabled == SourceEnabled::Enabled);
     });
 }
 
@@ -112,7 +119,15 @@ pub(crate) fn sources_page(this: &mut SettingsWindow, cx: &mut Context<SettingsW
     let keys = cfg.source_keys();
     let c = crate::settings::colors();
     let mut root = gpui::div().v_flex().gap(px(16.0)).w_full().min_w_0().text_size(px(12.0))
-        .text_color(rgb(c.text_main));
+        .text_color(rgb(c.text_main))
+        .on_key_down(cx.listener(|state, ev: &gpui::KeyDownEvent, _, cx| {
+            if ev.keystroke.key.as_str() == "escape" {
+                let mut changed = false;
+                if state.source_add_open() { state.toggle_source_add(); changed = true; }
+                if state.source_detail().is_some() { state.show_source_detail(None); changed = true; }
+                if changed { cx.notify(); }
+            }
+        }));
     let mut players_card = card_with(
         "播放器",
         "播放中的播放器优先，再按顺序选择。仅识别已启用的来源；其他播放器可从媒体会话添加。",
@@ -135,7 +150,7 @@ pub(crate) fn sources_page(this: &mut SettingsWindow, cx: &mut Context<SettingsW
                     .child(crate::i18n::text(if on {"已启用"} else {"已关闭"}))))
             .child(Switch::new(SharedString::new(format!("source-enable-{key}")))
                 .accessibility_label(name).checked(on).on_change({let key = key.clone(); cx.listener(move |_, on, _, cx| {
-                    set_enabled(&key, *on); cx.notify();
+                    set_enabled(&key, if *on { SourceEnabled::Enabled } else { SourceEnabled::Disabled }); cx.notify();
                 })}));
         let mut row = gpui::div().h_flex().gap_2().flex_wrap()
             .child(Button::new(SharedString::new(format!("source-up-{key}"))).label(crate::i18n::text("上移")).small().secondary()
@@ -182,23 +197,25 @@ pub(crate) fn sources_page(this: &mut SettingsWindow, cx: &mut Context<SettingsW
     );
     root = root.child(players_card);
     if this.source_add_open() {
-        root = root.child(Switch::new("source-add-recognition").label(crate::i18n::text("播放器识别")).checked(this.source_recognition())
-            .on_change(cx.listener(|state, on, _, cx| {state.set_source_recognition(*on); cx.notify();})))
+        let mut add_card = card_base().flex().flex_col().gap(px(12.0))
+            .child(gpui::div().text_size(px(14.0)).font_weight(FontWeight::BOLD).text_color(rgb(c.text_main)).child(crate::i18n::text("添加播放器")));
+        add_card = add_card.child(Switch::new("source-add-recognition").label(crate::i18n::text("播放器识别")).checked(this.source_recognition())
+            .on_change(cx.listener(|state, on, _, cx| {state.set_source_recognition(if *on { crate::settings::SourceRecognition::Enabled } else { crate::settings::SourceRecognition::Disabled }); cx.notify();})))
             .child(icon_picker(None, cx)).child(provider_controls(this, None, cx));
-        if let Some(path) = this.source_icon() {root = root.child(gpui::img(std::path::PathBuf::from(path)).size_8());}
-        let sessions = crate::smtc::APP_IDS.lock().unwrap().clone();
-        root = root.child(crate::i18n::text("选择正在运行的媒体会话，再设置显示名称。没有会话时，请先打开播放器并播放。"));
+        if let Some(path) = this.source_icon() {add_card = add_card.child(gpui::img(std::path::PathBuf::from(path)).size_8());}
+        let sessions = crate::smtc::APP_IDS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+        add_card = add_card.child(crate::i18n::text("选择正在运行的媒体会话，再设置显示名称。没有会话时，请先打开播放器并播放。"));
         for id in sessions.into_iter().filter(|id| !crate::smtc::is_blocked_system_source(id)) {
             let selected = this.source_selected() == Some(id.as_str());
-            root = root.child(Button::new(SharedString::new(format!("source-session-{id}")))
+            add_card = add_card.child(Button::new(SharedString::new(format!("source-session-{id}")))
                 .label(format!("{}{} · {id}", if selected {"✓ "} else {""}, crate::smtc::friendly_player_name(&id)))
                 .on_click(cx.listener(move |state, _, _, cx| {state.select_source(id.clone()); cx.notify();})));
         }
-        root = root.child(this.input(SettingsInput::SourceName))
+        add_card = add_card.child(this.input(SettingsInput::SourceName))
             .child(Button::new("source-add-confirm").label(crate::i18n::text("添加所选播放器")).disabled(this.source_selected().is_none())
                 .on_click(cx.listener(|state, _, window, cx| {
                     if let Some(id) = state.source_selected().map(str::to_owned) {
-                        if !crate::smtc::APP_IDS.lock().unwrap().iter().any(|v| v == &id) {
+                        if !crate::smtc::APP_IDS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).iter().any(|v| v == &id) {
                             state.set_source_message("该会话已结束，请重新选择。".into()); cx.notify(); return;
                         } else {state.set_source_message("无法添加：请选择有效且尚未添加的会话，名称最多 80 字。".into()); cx.notify();}
                         if add_source(&id, &state.input_value(SettingsInput::SourceName, cx)) {
@@ -213,11 +230,14 @@ pub(crate) fn sources_page(this: &mut SettingsWindow, cx: &mut Context<SettingsW
                         }
                     }
                 })));
+        root = root.child(add_card);
     }
     if let Some(key) = this.source_detail().map(str::to_owned) {
-        root = root.child(gpui::div().mt_4().text_lg().child(crate::i18n::text(format!("{} · {}", crate::i18n::text("播放器设置"), source_name(&key)))))
+        let mut detail_card = card_base().flex().flex_col().gap(px(12.0))
+            .child(gpui::div().text_size(px(14.0)).font_weight(FontWeight::BOLD).text_color(rgb(c.text_main)).child(crate::i18n::text(format!("{} · {}", crate::i18n::text("播放器设置"), source_name(&key)))));
+        detail_card = detail_card
             .child(Switch::new("source-detail-recognition").label(crate::i18n::text("播放器识别")).checked(cfg.source_is_enabled(&key))
-                .on_change({let key = key.clone(); cx.listener(move |_, on, _, cx| {set_enabled(&key, *on); cx.notify();})}))
+                .on_change({let key = key.clone(); cx.listener(move |_, on, _, cx| {set_enabled(&key, if *on { SourceEnabled::Enabled } else { SourceEnabled::Disabled }); cx.notify();})}))
             .child(crate::i18n::text("歌词同步偏移"))
             .child(this.input(SettingsInput::SourceOffset))
             .child(crate::i18n::text("正数提前、负数延后；范围 ±5000 ms，与单曲偏移相加。"))
@@ -236,26 +256,28 @@ pub(crate) fn sources_page(this: &mut SettingsWindow, cx: &mut Context<SettingsW
             })}))
             .child(provider_controls(this, Some(key.clone()), cx));
         if cfg.custom_sources.contains_key(&key) {
-            root = root.child(this.input(SettingsInput::SourceName)).child(Button::new("source-name-save").label(crate::i18n::text("保存名称")).on_click({let key = key.clone(); cx.listener(move |state, _, _, cx| {
+            detail_card = detail_card.child(this.input(SettingsInput::SourceName)).child(Button::new("source-name-save").label(crate::i18n::text("保存名称")).on_click({let key = key.clone(); cx.listener(move |state, _, _, cx| {
                 let name = state.input_value(SettingsInput::SourceName, cx).trim().to_string();
                 if name.is_empty() || name.chars().count() > 80 || name.chars().any(char::is_control) {
                     state.set_source_message("名称不能为空，最多 80 字，不能包含控制字符。".into());
                 } else {crate::config::with(false, |c| {c.custom_sources.insert(key.clone(), name);}); state.set_source_message("已保存名称。".into());}
                 cx.notify();
-            })})).child(icon_picker(Some(key.clone()), cx));
+            })})).child(icon_picker(Some(key), cx));
         }
-        root = root.child(Button::new("source-detail-close").label(crate::i18n::text("收起设置")).on_click(cx.listener(|state, _, _, cx| {state.show_source_detail(None); cx.notify();})));
+        detail_card = detail_card.child(Button::new("source-detail-close").label(crate::i18n::text("收起设置")).on_click(cx.listener(|state, _, _, cx| {state.show_source_detail(None); cx.notify();})));
+        root = root.child(detail_card);
     }
-    root = root.child(gpui::div().mt_4().text_lg().child(crate::i18n::text("歌词匹配")))
+    let mut bottom_card = card_base().flex().flex_col().gap(px(12.0))
+        .child(gpui::div().text_size(px(14.0)).font_weight(FontWeight::BOLD).text_color(rgb(c.text_main)).child(crate::i18n::text("歌词匹配")))
         .child(crate::i18n::text("匹配记忆优先，本地歌词可单独启用；在线歌词按当前播放器的信任顺序选择。"))
         .child(Switch::new("source-enable-local").label(crate::i18n::text("启用本地歌词")).checked(cfg.enable_local_lyrics)
             .on_change(cx.listener(|_, on, _, cx| {crate::config::with(false, |c| c.enable_local_lyrics = *on); crate::playback_state::REFETCH.store(true, std::sync::atomic::Ordering::SeqCst); cx.notify();})))
         .child(Switch::new("source-search-fallback").label(crate::i18n::text("启用在线标题搜索兜底")).checked(cfg.search_fallback)
             .on_change(cx.listener(|_, on, _, cx| {crate::config::with(true, |c| c.search_fallback = *on); cx.notify();})))
         .child(Button::new("source-track-offset").label(crate::i18n::text("调整当前歌曲偏移…")).on_click(cx.listener(|state, _, window, cx| state.navigate(6, window, cx))))
-        .child(gpui::div().mt_4().text_lg().child(crate::i18n::text("本地歌词文件夹")))
+        .child(gpui::div().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(c.text_main)).child(crate::i18n::text("本地歌词文件夹")))
         .child(this.input(SettingsInput::SourceDirectory));
-    root = root.child(gpui::div().h_flex().gap_2()
+    bottom_card = bottom_card.child(gpui::div().h_flex().gap_2()
         .child(Button::new("source-dir-save").label(crate::i18n::text("保存文件夹")).on_click(cx.listener(|state, _, _, cx| {
             let message = match save_directory(&state.input_value(SettingsInput::SourceDirectory, cx)) {Ok(()) => "已保存本地歌词文件夹。".into(), Err(e) => e};
             state.set_source_message(message); cx.notify();
@@ -276,6 +298,7 @@ pub(crate) fn sources_page(this: &mut SettingsWindow, cx: &mut Context<SettingsW
                 }
             }).detach();
         }))));
+    root = root.child(bottom_card);
     if !this.source_message().is_empty() {root = root.child(crate::i18n::text(this.source_message()));}
     root.text_color(cx.theme().foreground).into_any_element()
 }

@@ -13,6 +13,7 @@ pub(crate) fn capture_bgra(x: i32, y: i32, width: i32, height: i32) -> Option<im
     if width < 1 || height < 1 || i64::from(width) * i64::from(height) > 2_000_000 {
         return None;
     }
+    // SAFETY: every GDI object created here is released before the block ends, and `bits` addresses the DIB section's width*height*4 bytes which BitBlt has already written before the slice is formed.
     unsafe {
         let screen = GetDC(None);
         if screen.is_invalid() {
@@ -95,7 +96,9 @@ pub(crate) fn capture_foreground_client(
         return None;
     }
     let mut origin = POINT { x, y };
+    // SAFETY: GetForegroundWindow takes no arguments and returns the current foreground window handle or null, which is only compared against hwnd and never dereferenced.
     if unsafe { GetForegroundWindow() } != hwnd
+        // SAFETY: `hwnd` is the caller-supplied window and `origin` is a live local POINT, and ClientToScreen converts it in place and reports failure through the BOOL checked here.
         || !unsafe { ClientToScreen(hwnd, &mut origin) }.as_bool()
     {
         return None;
@@ -106,6 +109,7 @@ pub(crate) fn capture_foreground_client(
                 x: origin.x + col * width / 6,
                 y: origin.y + row * height / 6,
             };
+            // SAFETY: `point` is a stack POINT, WindowFromPoint may return null and GetAncestor accepts that, and the result is only compared against hwnd without being used.
             let root = unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) };
             if root != hwnd {
                 return None;

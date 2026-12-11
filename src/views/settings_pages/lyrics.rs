@@ -12,7 +12,9 @@ use gpui_kit::{
     px, rgb, rgba, Context, IntoElement, InteractiveElement, ParentElement, Styled,
 };
 
-use crate::settings::{card_title, colors, SettingsWindow};
+use crate::settings::{card_title, colors, LayoutWidth, SettingsWindow, SwitchState};
+
+use super::RadioMark;
 
 // ===== 显示规则写入 config.lyric_policy；仅编辑器展开状态留在页面内 =====
 
@@ -33,6 +35,13 @@ enum FallbackKind {
     Metadata,
     /// 不显示
     Hidden,
+}
+
+/// 无播放时是否自动隐藏（由配置的 hide_when_idle 映射）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HideWhenIdle {
+    Hide,
+    KeepVisible,
 }
 
 #[derive(Clone, Copy)]
@@ -105,7 +114,7 @@ impl Slot {
 }
 
 /// 频谱模式 → 页内规则（对齐原版 getFallbackRules 的降级推导）。
-fn state_from_mode(mode: u8, hide_when_idle: bool) -> UiState {
+fn state_from_mode(mode: u8, hide_when_idle: HideWhenIdle) -> UiState {
     UiState {
         primary: if mode >= 3 {
             PrimaryMode::Spectrum
@@ -133,7 +142,7 @@ fn state_from_mode(mode: u8, hide_when_idle: bool) -> UiState {
             },
             expanded: false,
         },
-        hide_when_idle,
+        hide_when_idle: hide_when_idle == HideWhenIdle::Hide,
         last_mode: Some(mode),
     }
 }
@@ -160,14 +169,14 @@ fn spectrum_mode_for(s: &UiState) -> u8 {
 /// 读取并与托盘改动同步的页内状态。
 fn sync_ui_state() -> UiState {
     let (runtime, policy, hide) = crate::config::peek(|c| (c.spectrum_mode, c.lyric_policy, c.hide_when_idle));
-    let mut guard = UI_STATE.lock().unwrap();
+    let mut guard = UI_STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(p) = policy {
         guard.primary = match p.primary { 1 => PrimaryMode::Spectrum, 2 => PrimaryMode::Text, _ => PrimaryMode::Lyrics };
         for (slot, value) in [(Slot::Searching, p.searching), (Slot::Instrumental, p.instrumental), (Slot::NotFound, p.not_found)] {
             slot.get_mut(&mut guard).kind = match value { 1 => FallbackKind::Spectrum, 2 => FallbackKind::Metadata, 3 => FallbackKind::Hidden, _ => FallbackKind::TextOnly };
         }
     } else if guard.last_mode != Some(runtime) {
-        *guard = state_from_mode(runtime, hide);
+        *guard = state_from_mode(runtime, if hide { HideWhenIdle::Hide } else { HideWhenIdle::KeepVisible });
     }
     guard.hide_when_idle = hide;
 
@@ -177,14 +186,14 @@ fn sync_ui_state() -> UiState {
 /// 修改页内状态：原子量 + config 一起推进，保证托盘与落盘同步。
 fn apply_ui_state(mutate: impl FnOnce(&mut UiState)) {
     let mode = {
-        let mut guard = UI_STATE.lock().unwrap();
+        let mut guard = UI_STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         mutate(&mut guard);
         let mode = spectrum_mode_for(&guard);
         guard.last_mode = Some(mode);
         mode
     };
     crate::playback_state::SPECTRUM_MODE.store(mode, Ordering::SeqCst);
-    let state = *UI_STATE.lock().unwrap();
+    let state = *UI_STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let code = |k| match k { FallbackKind::TextOnly => 0, FallbackKind::Spectrum => 1, FallbackKind::Metadata => 2, FallbackKind::Hidden => 3 };
     crate::config::with(true, |c| {
         c.spectrum_mode = mode;
@@ -229,38 +238,18 @@ fn green_status(text: &str) -> gpui::AnyElement {
         .into_any_element()
 }
 
-fn radio_dot(selected: bool) -> gpui::AnyElement {
-    gpui::div()
-        .flex_none()
-        .w(px(14.0))
-        .h(px(14.0))
-        .rounded_full()
-        .border_1()
-        .border_color(if selected {
-            selected_border()
-        } else {
-            border_color()
-        })
-        .when(selected, |dot| {
-            dot.flex().items_center().justify_center().child(
-                gpui::div()
-                    .w(px(8.0))
-                    .h(px(8.0))
-                    .rounded_full()
-                    .bg(rgb(colors().text_main)),
-            )
-        })
-        .into_any_element()
-}
-
 fn mode_card(
     cx: &mut Context<SettingsWindow>,
     badge: &'static str,
     title: &'static str,
     desc: &'static str,
-    selected: bool,
+    mark: RadioMark,
     on_click: impl Fn() + 'static,
 ) -> gpui::AnyElement {
+    let selected = mark.is_selected();
+    let action = std::rc::Rc::new(on_click);
+    let click_action = action.clone();
+    let key_action = action;
     gpui::div()
         .flex()
         .flex_row()
@@ -277,13 +266,22 @@ fn mode_card(
             border_color()
         })
         .when(selected, |card| card.bg(rgba(colors().selected_bg)))
-        .hover(|card| card.bg(rgba(colors().sidebar_item_hover)))
-        .id(gpui_kit::SharedString::new(format!("lyrics-mode-{title}"))).tab_index(0).focus_visible(|s| s.border_1().border_color(crate::settings::focus_color())).on_click(
+        .when(!selected, |card| card.hover(|card| card.bg(rgba(colors().sidebar_item_hover))))
+        .cursor_pointer()
+        .id(gpui_kit::SharedString::new(format!("lyrics-mode-{title}"))).tab_index(0).focus_visible(|s| s.border_1().border_color(crate::settings::focus_color()))
+        .on_click(
             cx.listener(move |_, _, _, cx| {
-                on_click();
+                click_action();
                 cx.notify();
             }),
         )
+        .on_key_down(cx.listener(move |_, ev: &gpui::KeyDownEvent, window, cx| {
+            if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                window.prevent_default();
+                key_action();
+                cx.notify();
+            }
+        }))
         .child(
             gpui::div()
                 .flex_none()
@@ -305,60 +303,56 @@ fn mode_card(
                 .gap_0p5()
                 .flex_1()
                 .min_w_0()
-                .child(gpui::div().text_size(px(12.5)).child(title))
+                .child(gpui::div().text_size(px(13.0)).child(title))
                 .child(
                     gpui::div()
-                        .text_size(px(10.5))
+                        .text_size(px(11.0))
                         .text_color(rgb(colors().text_sub))
                         .child(crate::i18n::text(desc)),
                 ),
         )
-        .child(gpui::div().flex_none().child(radio_dot(selected)))
+        .child(super::radio_dot(if selected { super::RadioMark::Selected } else { super::RadioMark::Unselected }))
         .into_any_element()
 }
 
 fn chip(
     cx: &mut Context<SettingsWindow>,
     label: &'static str,
-    selected: bool,
+    mark: RadioMark,
     on_click: impl Fn() + 'static,
 ) -> gpui::AnyElement {
-    gpui::div()
-        .flex_none()
-        .px_2()
-        .py_1()
-        .rounded(px(6.0))
-        .border_1()
-        .border_color(if selected {
-            selected_border()
-        } else {
-            border_color()
-        })
-        .when(selected, |s| s.bg(rgba(colors().selected_bg)))
-        .hover(|s| s.bg(rgba(colors().sidebar_item_hover)))
-        .text_size(px(11.0))
-        .text_color(if selected {
-            rgb(colors().text_main)
-        } else {
-            rgb(colors().text_sub)
-        })
-        .id(gpui_kit::SharedString::new(format!("lyrics-command-342-{}", label))).tab_index(0).focus_visible(|s| s.border_1().border_color(crate::settings::focus_color())).on_click(
-            cx.listener(move |_, _, _, cx| {
-                on_click();
-                cx.notify();
-            }),
-        )
-        .child(crate::i18n::text(label))
-        .into_any_element()
+    super::selectable_item(
+        format!("lyrics-command-342-{}", label),
+        crate::i18n::text(label),
+        mark,
+        super::ItemBorder::Bordered,
+        cx,
+        move |_, _, cx| {
+            on_click();
+            cx.notify();
+        },
+    )
+}
+
+/// 开关行是否可操作：不可用时仅作说明展示（降调且不可点）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowAvailability {
+    Available,
+    Disabled,
 }
 
 fn switch_row(
     cx: &mut Context<SettingsWindow>,
     title: &'static str,
     desc: &'static str,
-    on: bool,
+    state: SwitchState,
+    availability: RowAvailability,
     on_click: impl Fn() + 'static,
 ) -> gpui::AnyElement {
+    let on = state.is_on();
+    let action = std::rc::Rc::new(on_click);
+    let click_action = action.clone();
+    let key_action = action;
     gpui::div()
         .flex()
         .flex_row()
@@ -370,6 +364,7 @@ fn switch_row(
         .border_1()
         .border_color(border_color())
         .bg(rgb(colors().card_bg))
+        .when(matches!(availability, RowAvailability::Disabled), |d| d.opacity(0.55))
         .shadow_sm()
         .child(
             gpui::div()
@@ -378,7 +373,7 @@ fn switch_row(
                 .gap_0p5()
                 .flex_1()
                 .min_w_0()
-                .child(gpui::div().text_size(px(12.5)).child(crate::i18n::text(title)))
+                .child(gpui::div().text_size(px(13.0)).child(crate::i18n::text(title)))
                 .child(
                     gpui::div()
                         .text_size(px(11.0))
@@ -387,11 +382,11 @@ fn switch_row(
                 ),
         )
         .child(
-            // 原版开关：42×23 中性色轨道 + 17px 滑块，不写“开启/关闭”文字。
+            // 原版开关：42×26 中性色轨道 + 20px 滑块，不写“开启/关闭”文字。
             gpui::div()
                 .flex_none()
                 .w(px(42.0))
-                .h(px(23.0))
+                .h(px(26.0))
                 .rounded_full()
                 .border_1()
                 .border_color(rgba(colors().card_border << 8 | 0xFF))
@@ -402,16 +397,27 @@ fn switch_row(
                 .when(on, |d| d.justify_end())
                 .when(!on, |d| d.justify_start())
                 .id(gpui_kit::SharedString::new(format!("lyrics-switch-{title}")))
-                .tab_index(0)
-                .focus_visible(|s| s.border_1().border_color(crate::settings::focus_color()))
-                .on_click(cx.listener(move |_, _, _, cx| {
-                    on_click();
-                    cx.notify();
-                }))
+                .when(matches!(availability, RowAvailability::Available), |track| {
+                    track
+                        .cursor_pointer()
+                        .tab_index(0)
+                        .focus_visible(|s| s.border_1().border_color(crate::settings::focus_color()))
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            click_action();
+                            cx.notify();
+                        }))
+                        .on_key_down(cx.listener(move |_, ev: &gpui::KeyDownEvent, window, cx| {
+                            if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                                window.prevent_default();
+                                key_action();
+                                cx.notify();
+                            }
+                        }))
+                })
                 .child(
                     gpui::div()
-                        .w(px(17.0))
-                        .h(px(17.0))
+                        .w(px(20.0))
+                        .h(px(20.0))
                         .rounded_full()
                         .bg(rgb(colors().card_bg)),
                 ),
@@ -420,15 +426,15 @@ fn switch_row(
 }
 
 /// 预览缩略：TL 封面占位 + 示例文字，或 24 根静态频谱柱的简化版。
-fn preview_thumb(kind: FallbackKind, narrow: bool) -> gpui::AnyElement {
+fn preview_thumb(kind: FallbackKind, width: LayoutWidth) -> gpui::AnyElement {
     let mut thumb = gpui::div()
         .flex()
         .flex_row()
         .items_center()
         .gap_1()
         .h(px(28.0))
-        .when(narrow, |d| d.w_full())
-        .when(!narrow, |d| d.flex_1())
+        .when(width.is_narrow(), |d| d.w_full())
+        .when(!width.is_narrow(), |d| d.flex_1())
         .min_w_0()
         .px_2()
         .rounded(px(4.0))
@@ -490,7 +496,7 @@ fn fallback_row(
     cx: &mut Context<SettingsWindow>,
     slot: Slot,
     state: UiState,
-    narrow: bool,
+    width: LayoutWidth,
 ) -> gpui::AnyElement {
     let rule = *slot.get(&state);
     let mut row = gpui::div().id(gpui::SharedString::new(format!("fallback-row-{slot:?}")))
@@ -506,12 +512,12 @@ fn fallback_row(
 
     let mut summary = gpui::div()
         .flex()
-        .when(narrow, |d| d.flex_col().items_start())
-        .when(!narrow, |d| d.flex_row().items_center())
+        .when(width.is_narrow(), |d| d.flex_col().items_start())
+        .when(!width.is_narrow(), |d| d.flex_row().items_center())
         .justify_between()
         .gap_2()
-        .child(gpui::div().text_size(px(12.5)).child(crate::i18n::text(slot.title())))
-        .child(preview_thumb(rule.kind, narrow));
+        .child(gpui::div().text_size(px(13.0)).child(crate::i18n::text(slot.title())))
+        .child(preview_thumb(rule.kind, width));
 
     if matches!(slot, Slot::Searching) {
         summary = summary.child(
@@ -534,7 +540,7 @@ fn fallback_row(
             ("文字", FallbackKind::Metadata),
         ] {
             let s = slot;
-            modes = modes.child(chip(cx, label, rule.kind == kind, move || {
+            modes = modes.child(chip(cx, label, if rule.kind == kind { RadioMark::Selected } else { RadioMark::Unselected }, move || {
                 apply_ui_state(|st| {
                     s.get_mut(st).kind = kind;
                     s.get_mut(st).expanded = false;
@@ -548,7 +554,7 @@ fn fallback_row(
     summary = summary.child(chip(
         cx,
         if rule.expanded { "收起" } else { "更改" },
-        rule.expanded,
+        if rule.expanded { RadioMark::Selected } else { RadioMark::Unselected },
         move || apply_ui_state(|st| {
             let rule = s.get_mut(st);
             rule.expanded = !rule.expanded;
@@ -572,20 +578,29 @@ fn fallback_row(
                     .gap_2()
                     .px_2()
                     .py_1()
+                    .min_h(px(28.0))
                     .rounded(px(6.0))
                     .border_1()
                     .border_color(border_color())
+                    .cursor_pointer()
                     .id(gpui_kit::SharedString::new(format!("lyrics-fallback-{s:?}-{kind:?}"))).tab_index(0).focus_visible(|s| s.border_1().border_color(crate::settings::focus_color())).on_click(
                         cx.listener(move |_, _, _, cx| {
                             apply_ui_state(|st| s.get_mut(st).kind = kind);
                             cx.notify();
                         }),
                     )
-                    .child(radio_dot(rule.kind == kind))
-                    .child(gpui::div().text_size(px(11.5)).child(crate::i18n::text(label)))
+                    .on_key_down(cx.listener(move |_, ev: &gpui::KeyDownEvent, window, cx| {
+                        if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                            window.prevent_default();
+                            apply_ui_state(|st| s.get_mut(st).kind = kind);
+                            cx.notify();
+                        }
+                    }))
+                    .child(super::radio_dot(if rule.kind == kind { super::RadioMark::Selected } else { super::RadioMark::Unselected }))
+                    .child(gpui::div().text_size(px(12.0)).child(crate::i18n::text(label)))
                     .child(
                         gpui::div()
-                            .text_size(px(10.5))
+                            .text_size(px(11.0))
                             .text_color(rgb(colors().text_sub))
                             .child(hint),
                     ),
@@ -598,7 +613,7 @@ fn fallback_row(
 
 // ===== 歌词页 =====
 
-pub(crate) fn lyrics_page(narrow: bool, cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
+pub(crate) fn lyrics_page(width: LayoutWidth, cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
     let state = sync_ui_state();
     let translation = crate::playback_state::SHOW_TRANSLATION.load(Ordering::SeqCst);
     let word_scan = crate::playback_state::WORD_SCAN_ON.load(Ordering::SeqCst);
@@ -636,15 +651,15 @@ pub(crate) fn lyrics_page(narrow: bool, cx: &mut Context<SettingsWindow>) -> gpu
             .child(
                 gpui::div()
                     .flex()
-                    .when(narrow, |d| d.flex_col())
-                    .when(!narrow, |d| d.flex_row())
+                    .when(width.is_narrow(), |d| d.flex_col())
+                    .when(!width.is_narrow(), |d| d.flex_row())
                     .gap_2()
                     .child(mode_card(
                         cx,
                         "TL",
                         "歌词",
                         "优先同步歌词，无歌词时自动切换",
-                        state.primary == PrimaryMode::Lyrics,
+                        if state.primary == PrimaryMode::Lyrics { RadioMark::Selected } else { RadioMark::Unselected },
                         || apply_ui_state(|s| s.primary = PrimaryMode::Lyrics),
                     ))
                     .child(mode_card(
@@ -652,7 +667,7 @@ pub(crate) fn lyrics_page(narrow: bool, cx: &mut Context<SettingsWindow>) -> gpu
                         "≈",
                         "频谱",
                         "始终显示音频频谱，不搜索歌词",
-                        state.primary == PrimaryMode::Spectrum,
+                        if state.primary == PrimaryMode::Spectrum { RadioMark::Selected } else { RadioMark::Unselected },
                         || apply_ui_state(|s| s.primary = PrimaryMode::Spectrum),
                     ))
                     .child(mode_card(
@@ -660,7 +675,7 @@ pub(crate) fn lyrics_page(narrow: bool, cx: &mut Context<SettingsWindow>) -> gpu
                         "Aa",
                         "文字",
                         "始终显示歌名、歌手或固定文字",
-                        state.primary == PrimaryMode::Text,
+                        if state.primary == PrimaryMode::Text { RadioMark::Selected } else { RadioMark::Unselected },
                         || apply_ui_state(|s| s.primary = PrimaryMode::Text),
                     )),
             ),
@@ -683,7 +698,7 @@ pub(crate) fn lyrics_page(narrow: bool, cx: &mut Context<SettingsWindow>) -> gpu
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .child(gpui::div().text_size(px(12.5)).child(crate::i18n::text("没有歌词时显示")))
+                .child(gpui::div().text_size(px(13.0)).child(crate::i18n::text("没有歌词时显示")))
                 .child(
                     gpui::div()
                         .text_size(px(11.0))
@@ -691,9 +706,9 @@ pub(crate) fn lyrics_page(narrow: bool, cx: &mut Context<SettingsWindow>) -> gpu
                         .child(crate::i18n::text("检索中、纯音乐或未找到歌词时的替代内容")),
                 ),
         )
-        .child(fallback_row(cx, Slot::Searching, state, narrow))
-        .child(fallback_row(cx, Slot::Instrumental, state, narrow))
-        .child(fallback_row(cx, Slot::NotFound, state, narrow));
+        .child(fallback_row(cx, Slot::Searching, state, width))
+        .child(fallback_row(cx, Slot::Instrumental, state, width))
+        .child(fallback_row(cx, Slot::NotFound, state, width));
     col = col.child(fallback_card);
 
     // 卡片：歌词行为
@@ -719,7 +734,8 @@ pub(crate) fn lyrics_page(narrow: bool, cx: &mut Context<SettingsWindow>) -> gpu
         cx,
         "显示歌词翻译",
         "当前行下方显示翻译或下一行预览",
-        translation,
+        if translation { SwitchState::On } else { SwitchState::Off },
+        if state.primary != PrimaryMode::Lyrics { RowAvailability::Disabled } else { RowAvailability::Available },
         || {
             let now = !crate::playback_state::SHOW_TRANSLATION.load(Ordering::SeqCst);
             crate::playback_state::SHOW_TRANSLATION.store(now, Ordering::SeqCst);
@@ -730,7 +746,8 @@ pub(crate) fn lyrics_page(narrow: bool, cx: &mut Context<SettingsWindow>) -> gpu
         cx,
         "逐字扫描",
         "关闭后按整行变色（网易云 YRC 逐词源仍可用）",
-        word_scan,
+        if word_scan { SwitchState::On } else { SwitchState::Off },
+        if state.primary != PrimaryMode::Lyrics { RowAvailability::Disabled } else { RowAvailability::Available },
         || {
             let now = !crate::playback_state::WORD_SCAN_ON.load(Ordering::SeqCst);
             crate::playback_state::WORD_SCAN_ON.store(now, Ordering::SeqCst);
@@ -761,7 +778,7 @@ pub(crate) fn lyrics_page(narrow: bool, cx: &mut Context<SettingsWindow>) -> gpu
                     .gap_2()
                     .child(
                         gpui::div()
-                            .text_size(px(11.5))
+                            .text_size(px(11.0))
                             .text_color(rgb(colors().text_sub))
                             .child(crate::i18n::text(if spectrum_on {
                                 "频谱默认关闭；启用后仅在需要显示时读取扬声器或耳机当前播放的声音。"
@@ -777,7 +794,7 @@ pub(crate) fn lyrics_page(narrow: bool, cx: &mut Context<SettingsWindow>) -> gpu
                             .rounded_full()
                             .border_1()
                             .border_color(border_color())
-                            .text_size(px(10.5))
+                            .text_size(px(11.0))
                             .text_color(if spectrum_on {
                                 rgb(0x22C55E)
                             } else {
@@ -791,7 +808,7 @@ pub(crate) fn lyrics_page(narrow: bool, cx: &mut Context<SettingsWindow>) -> gpu
                     ),
             );
     col = col.child(gpui::div().flex().gap_3()
-        .when(narrow, |d| d.flex_col()).when(!narrow, |d| d.flex_row())
+        .when(width.is_narrow(), |d| d.flex_col()).when(!width.is_narrow(), |d| d.flex_row())
         .child(gpui::div().flex_1().min_w_0().child(behavior))
         .child(gpui::div().flex_1().min_w_0().child(audio)));
 
@@ -811,7 +828,8 @@ pub(crate) fn lyrics_page(narrow: bool, cx: &mut Context<SettingsWindow>) -> gpu
         cx,
         "启动时显示歌词",
         "启动应用后自动显示歌词区域",
-        visible,
+        if visible { SwitchState::On } else { SwitchState::Off },
+        RowAvailability::Available,
         || {
             let now = !crate::playback_state::LYRICS_VISIBLE.load(Ordering::SeqCst);
             crate::playback_state::LYRICS_VISIBLE.store(now, Ordering::SeqCst);
@@ -822,7 +840,8 @@ pub(crate) fn lyrics_page(narrow: bool, cx: &mut Context<SettingsWindow>) -> gpu
         cx,
         "无播放时自动隐藏",
         "未检测到播放媒体时隐藏歌词区域；暂停播放不会隐藏",
-        state.hide_when_idle,
+        if state.hide_when_idle { SwitchState::On } else { SwitchState::Off },
+        RowAvailability::Available,
         || {
             apply_ui_state(|s| s.hide_when_idle = !s.hide_when_idle);
         },
@@ -835,8 +854,8 @@ pub(crate) fn lyrics_page(narrow: bool, cx: &mut Context<SettingsWindow>) -> gpu
 // ===== 歌词匹配页 =====
 
 pub(crate) fn matching_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElement {
-    let diag = crate::netease::MATCH_DIAG.lock().unwrap().clone();
-    let track = crate::netease::MATCH_STATE.lock().unwrap().clone();
+    let diag = crate::netease::MATCH_DIAG.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+    let track = crate::netease::MATCH_STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
     let mut col = gpui::div().flex().flex_col().gap(px(16.0));
 
     let mut card = gpui::div()
@@ -869,13 +888,9 @@ pub(crate) fn matching_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElemen
         );
 
     // 优先使用诊断结果（保留 score / variant），否则退回自动检索共享状态。
-    let candidates = if diag
-        .as_ref()
-        .is_some_and(|d| !d.candidates.is_empty())
-    {
-        diag.as_ref().unwrap().candidates.clone()
-    } else {
-        track.candidates.clone()
+    let candidates = match &diag {
+        Some(d) if !d.candidates.is_empty() => d.candidates.clone(),
+        _ => track.candidates.clone(),
     };
     let title = if track.title.is_empty() {
         diag
@@ -896,7 +911,7 @@ pub(crate) fn matching_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElemen
             })
             .unwrap_or_default()
     } else {
-        track.artist.clone()
+        track.artist
     };
 
     if candidates.is_empty() {
@@ -922,7 +937,7 @@ pub(crate) fn matching_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElemen
                 )
                 .child(
                     gpui::div()
-                        .text_size(px(11.5))
+                        .text_size(px(11.0))
                         .text_color(rgb(colors().text_sub))
                         .child(crate::i18n::text("尚未查找。点击“查找歌词”查看当前歌曲的匹配结果。")),
                 ),
@@ -1004,13 +1019,13 @@ pub(crate) fn matching_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElemen
                                             .py_0p5()
                                             .rounded(px(4.0))
                                             .bg(rgba(colors().selected_bg))
-                                            .text_size(px(10.0))
+                                            .text_size(px(11.0))
                                             .text_color(rgb(0x22C55E))
                                             .child(crate::i18n::text(format!("{} 分", cand.score))),
                                     )
                                     .child(
                                         gpui::div()
-                                            .text_size(px(10.0))
+                                            .text_size(px(11.0))
                                             .text_color(rgb(colors().text_sub))
                                             .child(cand.variant.clone()),
                                     ),
@@ -1023,7 +1038,7 @@ pub(crate) fn matching_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElemen
         if let Some(d) = &diag {
             card = card.child(
                 gpui::div()
-                    .text_size(px(10.5))
+                    .text_size(px(11.0))
                     .text_color(rgb(colors().text_sub))
                     .child(crate::i18n::text(format!("最终结果：{}", d.source))),
             );
@@ -1033,7 +1048,7 @@ pub(crate) fn matching_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElemen
 
     col = col.child(
         gpui::div()
-            .text_size(px(10.5))
+            .text_size(px(11.0))
             .text_color(rgb(colors().text_sub))
             .child(crate::i18n::text("本次匹配使用当前捕获的 SMTC 元数据，不会自动修改歌词缓存或设置；“使用并记住”会创建指定记录，清除歌词缓存时会一并删除。")),
     );
@@ -1056,7 +1071,7 @@ pub(crate) fn matching_page(cx: &mut Context<SettingsWindow>) -> gpui::AnyElemen
                     .border_color(border_color())
                     .bg(rgb(colors().card_bg))
                     .shadow_sm()
-                    .child(gpui::div().text_size(px(11.5)).child(o.label))
+                    .child(gpui::div().text_size(px(12.0)).child(o.label))
                     .child(crate::settings::action_button_notify("移除", cx, move || {
                         crate::config::with(false, |c| {
                             c.lyric_overrides.retain(|x| x.key != key);
@@ -1076,26 +1091,26 @@ mod tests {
 
     #[test]
     fn mode_to_rules_matches_spectrum_modes() {
-        let s = state_from_mode(0, false);
+        let s = state_from_mode(0, HideWhenIdle::KeepVisible);
         assert_eq!(s.primary, PrimaryMode::Lyrics);
         assert_eq!(spectrum_mode_for(&s), 0);
 
-        let s = state_from_mode(1, false);
+        let s = state_from_mode(1, HideWhenIdle::KeepVisible);
         assert_eq!(s.instrumental.kind, FallbackKind::Spectrum);
         assert_eq!(spectrum_mode_for(&s), 1);
 
-        let s = state_from_mode(2, false);
+        let s = state_from_mode(2, HideWhenIdle::KeepVisible);
         assert_eq!(s.not_found.kind, FallbackKind::Spectrum);
         assert_eq!(spectrum_mode_for(&s), 2);
 
-        let s = state_from_mode(3, false);
+        let s = state_from_mode(3, HideWhenIdle::KeepVisible);
         assert_eq!(s.primary, PrimaryMode::Spectrum);
         assert_eq!(spectrum_mode_for(&s), 3);
     }
 
     #[test]
     fn primary_text_disables_spectrum_and_rules_keep_own_settings() {
-        let mut s = state_from_mode(2, true);
+        let mut s = state_from_mode(2, HideWhenIdle::Hide);
         s.primary = PrimaryMode::Text;
         assert_eq!(spectrum_mode_for(&s), 0);
         // 切回歌词模式后原有替代规则仍保留。

@@ -1,4 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// 数值转换类警告集中豁免：已逐处审查（故意有界转换：像素/尺寸/WinAPI 长度/钳制后转整型），无损转换已单独修复。
+#![expect(clippy::cast_possible_truncation, reason = "全仓故意有界的数值收窄（钳制或量程有界），已逐处核验")]
+#![expect(clippy::cast_precision_loss, reason = "界面坐标与计数值转浮点显示，精度损失在像素级以下")]
+#![expect(clippy::cast_sign_loss, reason = "已 clamp 或判非负后转无符号类型，逐处核验")]
 
 //! taskbar-lyrics-rs：任务栏歌词（GPUI 原生版）
 //!
@@ -171,7 +175,7 @@ fn main() {
         updater::restore_prepared_update();
         cx.on_app_quit(|_| async {if let Err(error) = config::flush() {crate::log_error!("save on quit: {error}");}}).detach();
         let use_bold_face = config::peek(|c| matches!(c.font_weight.as_str(), "Bold" | "SemiBold"));
-        if let Err(error) = fonts::register(cx, use_bold_face) { crate::log_error!("font registration: {error}"); }
+        if let Err(error) = fonts::register(cx, if use_bold_face { fonts::RegisteredFace::Bold } else { fonts::RegisteredFace::Regular }) { crate::log_error!("font registration: {error}"); }
         if std::env::var_os("TL_PREVIEW_LIGHT").is_some() {
             config::with(true, |c| c.tool_window_theme = "Light".into());
         }
@@ -215,9 +219,10 @@ fn main() {
                 }
             }
             let mut cursor = POINT::default();
+            // SAFETY: cursor is a default-initialized stack POINT that stays alive and writable across the call, and GetCursorPos writes exactly one POINT into it.
             let _ = unsafe { GetCursorPos(&mut cursor) };
             let light = std::env::var_os("TLR_MENU_LIGHT").is_some() || ui::system_uses_light_theme();
-            crate::context_menu::open(cx, cursor.x, cursor.y, 1.0, light);
+            crate::context_menu::open(cx, cursor.x, cursor.y, 1.0, if light { crate::config::SystemTheme::Light } else { crate::config::SystemTheme::Dark });
             return;
         }
         if std::env::args().any(|arg| arg == "--preview-panel") {

@@ -1,4 +1,3 @@
-#![allow(clippy::items_after_test_module)]
 //! 频谱：WASAPI 环回采集默认输出设备 → FFT → 对数频带映射 → 自适应峰值 / 噪声门 /
 //! 输出曲线 → 后端与前端两段 attack-release → 共享条值（覆盖层渲染 + 调试窗口）。
 //! 23 个参数全部来自 `config::SpectrumTuningParams`（对齐原版 SpectrumTuningSettings），
@@ -28,23 +27,28 @@ static DEBUG_DEMAND: AtomicBool = AtomicBool::new(false);
 static SETTINGS_DEMAND: AtomicBool = AtomicBool::new(false);
 use crate::playback_state::{CAPTURE_THREAD, wake_capture};
 
+// ohmyrust:allow RAW_BOOL_PARAM reason="镜像 AtomicBool 存储的 setter，bool 即存储表示"
 pub fn set_display_demand(value: bool) {
     if DISPLAY_DEMAND.swap(value, Ordering::Relaxed) != value { wake_capture(); }
 }
+// ohmyrust:allow RAW_BOOL_PARAM reason="镜像 AtomicBool 存储的 setter，bool 即存储表示"
 pub fn set_settings_demand(value: bool) {
     if SETTINGS_DEMAND.swap(value, Ordering::Relaxed) != value { wake_capture(); }
 }
 fn capture_needed() -> bool {
-    crate::performance::capture_needed(
-        DEBUG_DEMAND.load(Ordering::Relaxed) || SETTINGS_DEMAND.load(Ordering::Relaxed),
-        DISPLAY_DEMAND.load(Ordering::Relaxed), PLAYING.load(Ordering::Relaxed),
-        crate::playback_state::LYRICS_VISIBLE.load(Ordering::Relaxed) && !crate::playback_state::TASKBAR_HIDDEN.load(Ordering::Relaxed))
+    crate::performance::capture_needed(crate::performance::CaptureInputs {
+        preview: DEBUG_DEMAND.load(Ordering::Relaxed) || SETTINGS_DEMAND.load(Ordering::Relaxed),
+        displayed: DISPLAY_DEMAND.load(Ordering::Relaxed),
+        playing: PLAYING.load(Ordering::Relaxed),
+        visible: crate::playback_state::LYRICS_VISIBLE.load(Ordering::Relaxed) && !crate::playback_state::TASKBAR_HIDDEN.load(Ordering::Relaxed),
+    })
 }
 
 /// 自适应峰值持有量（原版 _adaptivePeak）。
 static ADAPTIVE_PEAK: Mutex<f64> = Mutex::new(0.06);
 
 /// 播放状态变化：暂停时停止取频谱并让条值平滑回落到 0。
+// ohmyrust:allow RAW_BOOL_PARAM reason="镜像 AtomicBool 存储的 setter，bool 即存储表示"
 pub fn set_playing(playing: bool) {
     if PLAYING.swap(playing, Ordering::SeqCst) != playing { wake_capture(); }
 }
@@ -64,16 +68,27 @@ pub fn start() {
     if STARTED.swap(true, Ordering::SeqCst) {
         return;
     }
-    std::thread::Builder::new()
+    let spawned = std::thread::Builder::new()
         .name("spectrum-capture".into())
         .spawn(|| {
             let _ = CAPTURE_THREAD.set(std::thread::current());
             let mut backoff = CAPTURE_RETRY_BASE_MS;
             loop {
                 while !capture_needed() {
-                    BARS.lock().unwrap().clear();
-                    RAW_BARS.lock().unwrap().clear();
-                    std::thread::park_timeout(std::time::Duration::from_secs(2));
+                    // 停采时复用 decay_silence 的前端 fall 平滑回落，全部吸附为 0 后才清空并长 park，
+                    // 与预览路径（process_frame 暂停分支）的回落手感一致。
+                    let has_bar = {
+                        let bars = BARS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        bars.iter().any(|value| *value > 0.0)
+                    };
+                    if has_bar {
+                        decay_silence();
+                        std::thread::park_timeout(std::time::Duration::from_millis(33));
+                    } else {
+                        BARS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clear();
+                        RAW_BARS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clear();
+                        std::thread::park_timeout(std::time::Duration::from_secs(2));
+                    }
                 }
                 match run_capture_session() {
                     Ok(()) => backoff = CAPTURE_RETRY_BASE_MS,
@@ -84,13 +99,16 @@ pub fn start() {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(backoff));
             }
-        })
-        .expect("spawn spectrum capture thread");
+        });
+    // 采集线程拉不起来时只记录原因：条值保持为空，渲染层自然隐藏频谱。
+    if let Err(error) = spawned {
+        crate::log_warn!("spawn spectrum capture thread: {error}");
+    }
 }
 
 /// 平滑后的条值快照。
 pub fn bars() -> Vec<f32> {
-    BARS.lock().unwrap().clone()
+    BARS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
 }
 
 /// 频谱是否有可见信号。静音或衰减到底时不值得按频谱帧率重绘。
@@ -104,9 +122,9 @@ const VISIBLE_BAR: f32 = 0.01;
 /// 调试窗口：(采样率, 平滑条值, 原始条值)。
 pub fn debug_snapshot() -> (u32, Vec<f32>, Vec<f32>) {
     (
-        *SAMPLE_RATE.lock().unwrap(),
-        BARS.lock().unwrap().clone(),
-        RAW_BARS.lock().unwrap().clone(),
+        *SAMPLE_RATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
+        BARS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone(),
+        RAW_BARS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone(),
     )
 }
 
@@ -123,6 +141,7 @@ fn current_default_device_id() -> anyhow::Result<String> {
     };
     use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 
+    // SAFETY: COM is already initialized on this capture thread, and CoCreateInstance returns an owned, reference-counted IMMDeviceEnumerator; each interface method returns HRESULT-checked Results, and the PWSTR from GetId is released with CoTaskMemFree immediately after being copied.
     unsafe {
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
@@ -145,11 +164,18 @@ fn run_capture_session() -> anyhow::Result<()> {
     };
 
     // windows 0.61：CoInitializeEx 返回 HRESULT
+    // SAFETY: `CoInitializeEx` only associates this thread with a COM apartment and dereferences no pointers here; the HRESULT is converted to `Result`, and a failure exits via `?` before any matching `CoUninitialize` is armed.
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
     struct ComSession;
-    impl Drop for ComSession { fn drop(&mut self) { unsafe { windows::Win32::System::Com::CoUninitialize() }; } }
+    impl Drop for ComSession {
+        fn drop(&mut self) {
+            // SAFETY: `CoUninitialize` is this thread's counterpart to the successful `CoInitializeEx` above, runs exactly once because `_com` is a single stack value whose drop runs on the same thread, and takes no pointers at all.
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
+    }
     let _com = ComSession;
 
+    // SAFETY: Every Win32 call in this block is HRESULT/`Result`-checked and keeps its pointers scoped: `GetMixFormat` returns a unique CoTaskMem block that is dereferenced only while alive and freed once, `GetBuffer` reports `frames[0]` frames of `channels` samples and is read only when the format is float, non-silent and non-null (`n * channels` stays inside that region), and each successful `GetBuffer` is matched by one `ReleaseBuffer` before the next.
     unsafe {
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
@@ -165,9 +191,16 @@ fn run_capture_session() -> anyhow::Result<()> {
         let format = &*format_ptr;
         let sample_rate = format.nSamplesPerSec;
         let channels = format.nChannels.max(1);
-        let is_float = format.wFormatTag == 3 // WAVE_FORMAT_IEEE_FLOAT
-            || format.wFormatTag == 0xFFFE; // EXTENSIBLE 通常也是 float 混音格式
-        *SAMPLE_RATE.lock().unwrap() = sample_rate;
+        // 只有 32 位 IEEE 浮点才能按 f32 解释采样。EXTENSIBLE（0xFFFE）的 SubFormat
+        // 也可能是 16 位 PCM，若仍按 4 字节/采样读取会越界访问音频缓冲。
+        let is_float = format.wBitsPerSample == 32
+            && (format.wFormatTag == 3 // WAVE_FORMAT_IEEE_FLOAT
+                || format.wFormatTag == 0xFFFE); // WAVE_FORMAT_EXTENSIBLE
+        if !is_float {
+            let (tag, bits) = (format.wFormatTag, format.wBitsPerSample);
+            eprintln!("[spectrum] unsupported mix format (tag={tag}, bits={bits}), falling back to silence");
+        }
+        *SAMPLE_RATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = sample_rate;
 
         // 200ms 环回缓冲
         let initialized = client.Initialize(
@@ -231,7 +264,7 @@ fn run_capture_session() -> anyhow::Result<()> {
             if n > 0 && is_float && flags[0] & 2 == 0 && !data.is_null() {
                 let samples = std::slice::from_raw_parts(data as *const f32, n * channels as usize);
                 // 多声道下混单声道并直接写入固定容量环形缓冲，避免 Vec::drain 搬移
-                let inv_ch = 1.0 / channels as f32;
+                let inv_ch = 1.0 / f32::from(channels);
                 for chunk in samples.chunks_exact(channels as usize) {
                     let sum: f32 = chunk.iter().sum();
                     ring[ring_pos] = sum * inv_ch;
@@ -378,20 +411,20 @@ impl BackendWorkspace {
             gain_step: t.band_gain_step,
         };
         if self.key.as_ref() == Some(&key) { return; }
-        let nyquist = (sample_rate as f64 / 2.0).max(1000.0);
+        let nyquist = (f64::from(sample_rate) / 2.0).max(1000.0);
         let max_available = 20_000.0f64.min(nyquist * 0.92);
         let max_f = t.max_frequency.clamp(t.min_frequency + 1.0, max_available.max(t.min_frequency + 1.0));
         let min_f = t.min_frequency.clamp(20.0, max_f - 1.0).min(max_f - 1.0);
         let fft_len = (bins.saturating_sub(1) * 2).max(1) as f64;
         self.weights.clear();
         self.weights.extend((0..bins).map(|bin| {
-            let freq = bin as f64 * sample_rate as f64 / fft_len;
+            let freq = bin as f64 * f64::from(sample_rate) / fft_len;
             (t.frequency_weight_base + (freq.max(2.0) / min_f).log2() * t.frequency_weight_slope).max(0.75)
         }));
         self.bands.clear();
         for (band, (start_f, end_f)) in band_edges(key.count, min_f, max_f, key.bias).into_iter().enumerate() {
-            let start = ((start_f * fft_len / sample_rate as f64).floor() as usize).max(1).min(bins);
-            let end = (((end_f * fft_len / sample_rate as f64).ceil() as usize)
+            let start = ((start_f * fft_len / f64::from(sample_rate)).floor() as usize).max(1).min(bins);
+            let end = (((end_f * fft_len / f64::from(sample_rate)).ceil() as usize)
                 .min(bins.saturating_sub(1)) + 1).min(bins).max(start);
             self.bands.push(PlannedBand {
                 bins: start..end, gain: (t.low_band_gain + band as f64 * t.band_gain_step) as f32,
@@ -411,11 +444,11 @@ impl BackendWorkspace {
         for (value, band) in output.iter_mut().zip(&self.bands) {
             if band.bins.is_empty() { continue; }
             let mut weighted = 0.0f64;
-            for bin in band.bins.clone() { weighted += mags[bin] as f64 * self.weights[bin]; }
+            for bin in band.bins.clone() { weighted += f64::from(mags[bin]) * self.weights[bin]; }
             *value = (weighted / band.bins.len() as f64) as f32 * band.gain;
             peak = peak.max(*value);
         }
-        *adaptive_peak = (peak as f64).max(*adaptive_peak * t.peak_decay).clamp(t.peak_floor, t.peak_ceiling);
+        *adaptive_peak = f64::from(peak).max(*adaptive_peak * t.peak_decay).clamp(t.peak_floor, t.peak_ceiling);
         let denom = adaptive_peak.max(1e-6);
         let noise_floor = t.noise_floor as f32;
         for value in output.iter_mut() {
@@ -438,9 +471,18 @@ fn smooth_bars(current: &mut Vec<f32>, target: &[f32], rise: f64, fall: f64) {
     if current.len() != target.len() {
         current.resize(target.len(), 0.0);
     }
+    // 减少动效时跳过平滑、直接取目标值；<0.001 的吸附对两条路径统一保留。
+    let reduced_motion = crate::playback_state::REDUCED_MOTION.load(Ordering::SeqCst);
     for (value, goal) in current.iter_mut().zip(target.iter()) {
-        let k = if *goal > *value { rise } else { fall };
-        *value += (*goal - *value) * k as f32;
+        if reduced_motion {
+            *value = *goal;
+        } else {
+            let k = if *goal > *value { rise } else { fall };
+            *value += (*goal - *value) * k as f32;
+        }
+    }
+    for value in current.iter_mut() {
+        if *value < 0.001 { *value = 0.0; }
     }
 }
 
@@ -449,8 +491,8 @@ fn decay_silence() {
     let t = tuning();
     let count = t.bar_count.clamp(8,32) as usize;
     let zero = [0.0; 32];
-    let mut raw = RAW_BARS.lock().unwrap(); raw.resize(count,0.0); raw.fill(0.0); drop(raw);
-    let mut bars = BARS.lock().unwrap();
+    let mut raw = RAW_BARS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()); raw.resize(count,0.0); raw.fill(0.0); drop(raw);
+    let mut bars = BARS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     smooth_bars(&mut bars, &zero[..count], t.frontend_rise, t.frontend_fall);
     for value in bars.iter_mut() { if *value < 0.001 { *value = 0.0; } }
 }
@@ -458,19 +500,19 @@ fn decay_silence() {
 fn process_frame(samples: &[f32], sample_rate: u32) {
     let t = tuning();
     let count = t.bar_count.clamp(8, 32) as usize;
-    let mut adaptive = *ADAPTIVE_PEAK.lock().unwrap();
+    let mut adaptive = *ADAPTIVE_PEAK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
 
     if !PLAYING.load(Ordering::SeqCst) && !DEBUG_DEMAND.load(Ordering::Relaxed) && !SETTINGS_DEMAND.load(Ordering::Relaxed) {
         // 暂停回落：清零原始值，条值按前端 fall 平滑归零，不跑 FFT。
         adaptive = t.peak_initial.max(t.peak_floor);
         let zero = [0.0f32; 32];
         let zeros = &zero[..count];
-        let mut raw = RAW_BARS.lock().unwrap();
+        let mut raw = RAW_BARS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         raw.resize(count, 0.0); raw.fill(0.0); drop(raw);
-        let mut bars = BARS.lock().unwrap();
+        let mut bars = BARS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         smooth_bars(&mut bars, zeros, t.frontend_rise, t.frontend_fall);
         drop(bars);
-        *ADAPTIVE_PEAK.lock().unwrap() = adaptive;
+        *ADAPTIVE_PEAK.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = adaptive;
         return;
     }
 
@@ -480,12 +522,12 @@ fn process_frame(samples: &[f32], sample_rate: u32) {
         BACKEND_WORKSPACE.with(|backend| {
             let mut backend = backend.borrow_mut();
             let output = backend.calculate(mags, sample_rate, &t, &mut adaptive);
-            let mut raw = RAW_BARS.lock().unwrap();
+            let mut raw = RAW_BARS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             raw.resize(output.len(), 0.0); raw.copy_from_slice(output); drop(raw);
-            smooth_bars(&mut BARS.lock().unwrap(), output, t.frontend_rise, t.frontend_fall);
+            smooth_bars(&mut BARS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()), output, t.frontend_rise, t.frontend_fall);
         });
     });
-    *ADAPTIVE_PEAK.lock().unwrap() = adaptive;
+    *ADAPTIVE_PEAK.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = adaptive;
 }
 
 // ===== 频谱调试窗口（托盘"频谱调试"，原版 SpectrumTuningWindow 对位） =====
@@ -536,7 +578,7 @@ impl SpectrumDebug {
             });
             cx.subscribe(&slider, move |_, _, ev: &SliderEvent, cx| {
                 if let Some(v) = slider_end(ev) {
-                    crate::config::set_spectrum_param(param, v as f64);
+                    crate::config::set_spectrum_param(param, f64::from(v));
                     cx.notify();
                 }
             })
@@ -608,7 +650,7 @@ impl Render for SpectrumDebug {
             .overflow_y_scroll()
             .bg(rgb(0x0A0A0A))
             .text_color(rgb(0xF8FAFC))
-            .font_family("Microsoft YaHei UI");
+            .font_family(crate::fonts::family());
 
         col = col.child(
             gpui::div()
@@ -715,12 +757,14 @@ impl Render for SpectrumDebug {
 
 /// 打开/关闭频谱调试窗口（托盘命令 31）。
 pub fn toggle_debug_window(cx: &mut gpui::App) {
+    // SAFETY: `DEBUG_HANDLE` is only ever read or written by this function, which runs solely on the gpui foreground thread from tray/button event handlers, so no other thread can alias it; `.copied()` leaves no reference behind.
     let existing = unsafe {
-        #[allow(static_mut_refs)]
+        #[expect(static_mut_refs, reason = "the debug HANDLE is read once on the UI thread and copied out before the guard drops")]
         DEBUG_HANDLE.as_ref().copied()
     };
     if let Some(handle) = existing {
         if handle.update(cx, |_, window, _| window.remove_window()).is_ok() {
+            // SAFETY: Clearing the same `static mut DEBUG_HANDLE` on the gpui foreground thread; the window was just removed successfully, and `AnyWindowHandle` is a plain `Copy` id that owns no resource to double-free.
             unsafe { DEBUG_HANDLE = None };
             return;
         }
@@ -743,6 +787,7 @@ pub fn toggle_debug_window(cx: &mut gpui::App) {
     if let Ok((handle, _)) = gpui_kit::open_window(opts, cx, |window, cx| {
         cx.new(|cx| SpectrumDebug::new(window, cx))
     }) {
+        // SAFETY: Storing the freshly created window handle into the same `static mut DEBUG_HANDLE` from the gpui foreground thread that is the only reader/writer of it, so the write cannot race with any borrow.
         unsafe { DEBUG_HANDLE = Some(handle) };
     }
 }

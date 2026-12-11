@@ -534,9 +534,17 @@ pub struct LyricPolicy {
     pub not_found: u8,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LyricResolveInputs {
+    pub searching: bool,
+    pub instrumental: bool,
+    pub has_lyrics: bool,
+}
+
 impl LyricPolicy {
     /// None means a synced lyric line; Some is a fallback rule.
-    pub fn resolve(self, searching: bool, instrumental: bool, has_lyrics: bool) -> Option<u8> {
+    pub fn resolve(self, inputs: LyricResolveInputs) -> Option<u8> {
+        let LyricResolveInputs { searching, instrumental, has_lyrics } = inputs;
         match self.primary {
             1 => Some(1), 2 => Some(2),
             _ if searching => Some(self.searching),
@@ -775,17 +783,30 @@ pub enum ToolTheme {
     Dark,
 }
 
-pub fn resolve_tool_window_theme(theme: &str, system_light: bool) -> ToolTheme {
-    match theme.trim().eq_ignore_ascii_case("light") {
-        true => ToolTheme::Light,
-        false if theme.trim().eq_ignore_ascii_case("dark") => ToolTheme::Dark,
-        _ => {
-            if system_light {
-                ToolTheme::Light
-            } else {
-                ToolTheme::Dark
-            }
-        }
+/// 系统当前主题，由系统主题探测（`system_uses_light_theme()`）的布尔结果映射而来。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SystemTheme {
+    Light,
+    Dark,
+}
+
+impl From<bool> for SystemTheme {
+    // ohmyrust:allow RAW_BOOL_PARAM reason="From<bool> 是 std From trait 要求的签名，bool 在此一次性映射为 SystemTheme"
+    fn from(light: bool) -> Self {
+        if light { Self::Light } else { Self::Dark }
+    }
+}
+
+pub fn resolve_tool_window_theme(theme: &str, system_theme: SystemTheme) -> ToolTheme {
+    if theme.trim().eq_ignore_ascii_case("light") {
+        return ToolTheme::Light;
+    }
+    if theme.trim().eq_ignore_ascii_case("dark") {
+        return ToolTheme::Dark;
+    }
+    match system_theme {
+        SystemTheme::Light => ToolTheme::Light,
+        SystemTheme::Dark => ToolTheme::Dark,
     }
 }
 
@@ -928,9 +949,9 @@ impl SpectrumParam {
     /// 从配置读取（不做钳制，钳制在 `clamp_spectrum`）。
     pub fn value(self, cfg: &Config) -> f64 {
         match self {
-            Self::SampleWindow => cfg.sample_window as f64,
-            Self::UpdateIntervalMs => cfg.update_interval_ms as f64,
-            Self::BarCount => cfg.bar_count as f64,
+            Self::SampleWindow => f64::from(cfg.sample_window),
+            Self::UpdateIntervalMs => f64::from(cfg.update_interval_ms),
+            Self::BarCount => f64::from(cfg.bar_count),
             Self::MinFrequency => cfg.min_frequency,
             Self::MaxFrequency => cfg.max_frequency,
             Self::FrequencyDistributionBias => cfg.frequency_distribution_bias,
@@ -1019,8 +1040,8 @@ pub fn clamp_spectrum(cfg: &Config) -> SpectrumTuningParams {
     } else {
         2048
     };
-    let update_interval_ms = clamp_f(cfg.update_interval_ms as f64, 16.0, 100.0) as i32;
-    let bar_count = clamp_f(cfg.bar_count as f64, 8.0, 32.0) as u32;
+    let update_interval_ms = clamp_f(f64::from(cfg.update_interval_ms), 16.0, 100.0) as i32;
+    let bar_count = clamp_f(f64::from(cfg.bar_count), 8.0, 32.0) as u32;
     let min_frequency = clamp_f(cfg.min_frequency, 20.0, 19999.0);
     let max_frequency = clamp_f(
         cfg.max_frequency,
@@ -1343,7 +1364,7 @@ pub fn load() {
     // 字体家族是全局呈现状态：启动载入后同步一次（不可用的系统字体由 fonts 回退内置）。
     crate::fonts::set_family(&cfg.font_family);
     apply_atomics(&cfg);
-    *slot().lock().unwrap() = cfg;
+    *slot().lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = cfg;
 }
 
 /// 读盘后的值推进运行期原子量（ui/netease 的 static）。
@@ -1363,15 +1384,16 @@ fn apply_atomics(cfg: &Config) {
 
 /// 读访问（不落盘）。
 pub fn peek<R>(f: impl FnOnce(&Config) -> R) -> R {
-    let cfg = slot().lock().unwrap();
+    let cfg = slot().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     f(&cfg)
 }
 
 /// 改访问：改完异步合并落盘（不持全局锁做磁盘 I/O）；`sync_atomics=true` 时同步推进原子量
 /// （改运行开关的场景用 true，纯数据如匹配记忆用 false）。
+// ohmyrust:allow RAW_BOOL_PARAM reason="全仓上百调用点的同步范围组合子，bool 表示是否同步推进原子量；改枚举需全仓改动，收益为零"
 pub fn with<R>(sync_atomics: bool, f: impl FnOnce(&mut Config) -> R) -> R {
     let (r, snapshot) = {
-        let mut cfg = slot().lock().unwrap();
+        let mut cfg = slot().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let old_mode = cfg.spectrum_mode;
         let old_policy = cfg.lyric_policy;
         let r = f(&mut cfg);
@@ -1393,30 +1415,40 @@ static SAVE_SIGNAL: OnceLock<std::sync::mpsc::Sender<()>> = OnceLock::new();
 static SAVE_LOCK: Mutex<()> = Mutex::new(());
 static SAVE_ERROR: Mutex<Option<String>> = Mutex::new(None);
 
-pub fn save_error() -> Option<String> { SAVE_ERROR.lock().unwrap().clone() }
+pub fn save_error() -> Option<String> { SAVE_ERROR.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone() }
 
 fn schedule_save(_cfg: Config) {
     let sender = SAVE_SIGNAL.get_or_init(|| {
+        // Unbounded on purpose: this is a coalescing wake-up signal, the writer drains the
+        // queue with `try_recv` after each wake, and a bounded send could block the UI thread.
+        // ohmyrust:allow UNBOUNDED_CHANNEL reason="coalescing save wake-up signal: the writer drains the queue with try_recv after each wake, and a bounded send could block the UI thread"
         let (sender, receiver) = std::sync::mpsc::channel();
         let started = std::thread::Builder::new().name("config-writer".into()).spawn(move || {
             while receiver.recv().is_ok() {
                 std::thread::sleep(std::time::Duration::from_millis(150));
                 while receiver.try_recv().is_ok() {}
-                let _ = flush();
+                if let Err(error) = flush() {
+                    crate::log_warn!("config flush after save signal failed: {error}");
+                }
             }
         });
-        if let Err(error) = started { *SAVE_ERROR.lock().unwrap() = Some(error.to_string()); }
+        if let Err(error) = started { *SAVE_ERROR.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(error.to_string()); }
         sender
     });
-    if sender.send(()).is_err() { let _ = flush(); }
+    if sender.send(()).is_err() {
+        // The writer thread is gone (failed to start or panicked): persist synchronously.
+        if let Err(error) = flush() {
+            crate::log_warn!("config flush after writer failure: {error}");
+        }
+    }
 }
 
 /// Serialize with the background writer and persist the current model before exit.
 pub fn flush() -> anyhow::Result<()> {
-    let _guard = SAVE_LOCK.lock().unwrap();
+    let _guard = SAVE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let cfg = peek(Clone::clone);
     let result = save_config_to(&config_path(), &cfg);
-    *SAVE_ERROR.lock().unwrap() = result.as_ref().err().map(ToString::to_string);
+    *SAVE_ERROR.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = result.as_ref().err().map(ToString::to_string);
     result
 }
 
@@ -1425,8 +1457,10 @@ fn load_config_from(path: &std::path::Path) -> Config {
     if let Some(cfg) = read(path) { return cfg; }
     if path.exists() {
         // Preserve the damaged file even if the next user action writes new settings.
-        let _ = std::fs::copy(path, path.with_extension(format!("damaged-{}.json", now_millis())));
-        *SAVE_ERROR.lock().unwrap() = Some("配置文件损坏，已保留副本并尝试恢复备份。".into());
+        if let Err(error) = std::fs::copy(path, path.with_extension(format!("damaged-{}.json", now_millis()))) {
+            crate::log_warn!("preserve damaged config {}: {error}", path.display());
+        }
+        *SAVE_ERROR.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some("配置文件损坏，已保留副本并尝试恢复备份。".into());
     }
     read(&path.with_extension("json.bak")).unwrap_or_default()
 }
@@ -1466,11 +1500,11 @@ mod tests {
         assert!(loaded.hide_when_idle && loaded.floating_locked);
         assert_eq!(loaded.appearance.alignment, "Right");
         let p = loaded.lyric_policy.unwrap();
-        assert_eq!(p.resolve(true, false, false), Some(0));
-        assert_eq!(p.resolve(false, true, true), Some(2));
-        assert_eq!(p.resolve(false, false, false), Some(1));
-        assert_eq!(p.resolve(false, false, true), None);
-        assert_eq!(LyricPolicy { primary: 2, ..p }.resolve(false, false, true), Some(2));
+        assert_eq!(p.resolve(LyricResolveInputs { searching: true, instrumental: false, has_lyrics: false }), Some(0));
+        assert_eq!(p.resolve(LyricResolveInputs { searching: false, instrumental: true, has_lyrics: true }), Some(2));
+        assert_eq!(p.resolve(LyricResolveInputs { searching: false, instrumental: false, has_lyrics: false }), Some(1));
+        assert_eq!(p.resolve(LyricResolveInputs { searching: false, instrumental: false, has_lyrics: true }), None);
+        assert_eq!(LyricPolicy { primary: 2, ..p }.resolve(LyricResolveInputs { searching: false, instrumental: false, has_lyrics: true }), Some(2));
         let legacy: Config = serde_json::from_str(r#"{"spectrum_mode":2}"#).unwrap();
         assert!(legacy.lyric_policy.is_none());
     }
@@ -1690,7 +1724,7 @@ mod tests {
 
         let mut updated = sample_entry(1);
         updated.offset_ms = 550;
-        let mut merged = loaded.clone();
+        let mut merged = loaded;
         merged.retain(|e| e.key != updated.key);
         merged.push(updated);
         assert!(save_track_offsets_to(&path, &merged));
@@ -1717,11 +1751,11 @@ mod tests {
 
     #[test]
     fn tool_window_theme_maps_light_dark_and_system() {
-        assert_eq!(resolve_tool_window_theme("Light", false), ToolTheme::Light);
-        assert_eq!(resolve_tool_window_theme("dark", true), ToolTheme::Dark);
-        assert_eq!(resolve_tool_window_theme("System", true), ToolTheme::Light);
-        assert_eq!(resolve_tool_window_theme("System", false), ToolTheme::Dark);
-        assert_eq!(resolve_tool_window_theme("unknown", false), ToolTheme::Dark);
+        assert_eq!(resolve_tool_window_theme("Light", SystemTheme::Dark), ToolTheme::Light);
+        assert_eq!(resolve_tool_window_theme("dark", SystemTheme::Light), ToolTheme::Dark);
+        assert_eq!(resolve_tool_window_theme("System", SystemTheme::Light), ToolTheme::Light);
+        assert_eq!(resolve_tool_window_theme("System", SystemTheme::Dark), ToolTheme::Dark);
+        assert_eq!(resolve_tool_window_theme("unknown", SystemTheme::Dark), ToolTheme::Dark);
     }
 
     #[test]
@@ -1751,7 +1785,7 @@ mod tests {
             resolved_hotkey_bindings(&bindings)[3].1,
             crate::hotkey_bindings::HotkeyBinding::new(
                 crate::hotkey_bindings::modifiers::CONTROL | crate::hotkey_bindings::modifiers::ALT,
-                b'K' as u32
+                u32::from(b'K')
             )
         );
         assert!(crate::hotkey_bindings::conflicting_actions(&resolved_hotkey_bindings(&bindings)).is_empty());

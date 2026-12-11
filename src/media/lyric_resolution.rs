@@ -62,13 +62,13 @@ pub enum ResolutionStatus {
 
 #[derive(Debug, Clone)]
 pub struct ResolutionReport {
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "diagnostic field: final resolution status for callers that report the outcome")]
     pub status: ResolutionStatus,
     pub best: Option<SourceHit>,
     /// 是否因高分候选提前终止了其他源。
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "diagnostic field: records whether a high-score hit stopped the search early")]
     pub early_stop: bool,
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "diagnostic field: human-readable notes about the resolution path")]
     pub notes: Vec<String>,
 }
 
@@ -348,13 +348,22 @@ fn runtime() -> &'static tokio::runtime::Runtime {
 /// 同步门面，供 UI 后台线程调用。若已在 tokio runtime 中，则用独立线程避免嵌套 block_on 恐慌。
 pub fn resolve_online_blocking(query: SearchQuery, sources: &[LyricSource]) -> ResolutionReport {
     if tokio::runtime::Handle::try_current().is_ok() {
-        let query = query.clone();
         let sources = sources.to_vec();
         return std::thread::scope(move |scope| {
-            scope
-                .spawn(move || runtime().block_on(resolve_online(query, &sources)))
-                .join()
-                .expect("lyric resolution thread")
+            let handle = scope.spawn(move || runtime().block_on(resolve_online(query, &sources)));
+            match handle.join() {
+                Ok(report) => report,
+                // 解析线程 panic 时给出空结果，避免把崩溃传染到调用它的 UI 线程。
+                Err(_) => {
+                    crate::log_error!("lyric resolution thread panicked");
+                    ResolutionReport {
+                        status: ResolutionStatus::NoCandidate,
+                        best: None,
+                        early_stop: false,
+                        notes: vec!["歌词解析线程异常退出".to_string()],
+                    }
+                }
+            }
         });
     }
     runtime().block_on(resolve_online(query, sources))
@@ -378,13 +387,20 @@ pub fn fetch_lyrics_for_source(title: &str, artist: &str, song_id: Option<u64>, 
     if let Some(hit) = netease::cache_get_checked(&key, remembered) {
         return Some(hit);
     }
-    let fetched = fetch_uncached_with_sources(title, artist, song_id, &preferences.enabled_sources(), local_enabled)?;
+    let fetched = fetch_uncached_with_sources(title, artist, song_id, &preferences.enabled_sources(), if local_enabled { LocalLyricsPolicy::Enabled } else { LocalLyricsPolicy::Disabled })?;
     let lyrics = Arc::new(fetched.lyrics);
     netease::store_cache_from(&key, lyrics.clone(), fetched.song_id, &fetched.source);
     Some(lyrics)
 }
 
-fn fetch_uncached_with_sources(title: &str, artist: &str, song_id: Option<u64>, sources: &[crate::online_sources::LyricSource], local_enabled: bool) -> Option<FetchOutcome> {
+/// 本地歌词查找开关：启用时尝试本地 .lrc 文件，禁用时跳过。
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum LocalLyricsPolicy {
+    Enabled,
+    Disabled,
+}
+
+fn fetch_uncached_with_sources(title: &str, artist: &str, song_id: Option<u64>, sources: &[crate::online_sources::LyricSource], local_enabled: LocalLyricsPolicy) -> Option<FetchOutcome> {
     let duration_ms = netease::track_duration_ms();
     let remembered = crate::config::peek(|c| c.override_for(title, artist).map(|o| o.song_id));
 
@@ -399,7 +415,7 @@ fn fetch_uncached_with_sources(title: &str, artist: &str, song_id: Option<u64>, 
                 });
             }
         }
-        if let Some(lyrics) = local_enabled.then(|| netease::local_lyrics(title, artist)).flatten() {
+        if let Some(lyrics) = (local_enabled == LocalLyricsPolicy::Enabled).then(|| netease::local_lyrics(title, artist)).flatten() {
             return Some(FetchOutcome {
                 source: "Local".into(),
                 song_id: remembered,
@@ -470,7 +486,7 @@ mod tests {
     fn reordered_trust_and_higher_source_failure_do_not_select_by_response_speed() {
         let mut state = ResolutionState::with_order(&[LyricSource::Lrclib, LyricSource::QqMusic]);
         assert_eq!(state.apply(event_hits(LyricSource::QqMusic, &[100])), ResolutionDecision::Continue);
-        assert_eq!(state.apply(failed(LyricSource::Lrclib, true)), ResolutionDecision::CancelAll);
+        assert_eq!(state.apply(failed(LyricSource::Lrclib, FailureCause::TimedOut)), ResolutionDecision::CancelAll);
         assert_eq!(state.best.unwrap().source(), LyricSource::QqMusic);
     }
 
@@ -503,11 +519,19 @@ mod tests {
         }
     }
 
-    fn failed(source: LyricSource, timed_out: bool) -> ResolutionEvent {
+    /// 失败原因分类：超时失败或其它错误失败。
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    #[expect(dead_code, reason = "Other 保留与 TimedOut 对称的失败分类（failed() 为统一构造入口），当前无构造点")]
+    enum FailureCause {
+        TimedOut,
+        Other,
+    }
+
+    fn failed(source: LyricSource, timed_out: FailureCause) -> ResolutionEvent {
         ResolutionEvent::Failed {
             source,
             attempts: 2,
-            timed_out,
+            timed_out: timed_out == FailureCause::TimedOut,
             cancelled: false,
         }
     }
@@ -551,8 +575,8 @@ mod tests {
         assert!(report.notes.iter().any(|n| n.contains("拒绝")));
 
         let mut state = ResolutionState::default();
-        state.apply(failed(LyricSource::QqMusic, true));
-        state.apply(failed(LyricSource::Kugou, true));
+        state.apply(failed(LyricSource::QqMusic, FailureCause::TimedOut));
+        state.apply(failed(LyricSource::Kugou, FailureCause::TimedOut));
         assert_eq!(state.status(), ResolutionStatus::Timeout);
         assert_eq!(state.attempts.len(), 2);
         assert!(state

@@ -24,9 +24,18 @@ const SIDEBAR_W: f32 = 220.0;
 const COMPACT_SIDEBAR_W: f32 = 68.0;
 const SIDEBAR_COLLAPSE_WIDTH: f32 = 800.0;
 const SIDEBAR_EXPAND_WIDTH: f32 = 816.0;
+/// 内容区（扣除侧栏与横向内边距后）宽度低于此值时使用窄布局；全设置页统一口径。
+pub(crate) const LAYOUT_NARROW_CONTENT: f32 = 720.0;
 
-fn auto_compact_sidebar(width: f32, was_compact: bool) -> bool {
-    width < if was_compact { SIDEBAR_EXPAND_WIDTH } else { SIDEBAR_COLLAPSE_WIDTH }
+/// 侧栏上次自动收窄状态（滞回判定用）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SidebarPrior {
+    Compact,
+    Expanded,
+}
+
+fn auto_compact_sidebar(width: f32, was_compact: SidebarPrior) -> bool {
+    width < if was_compact == SidebarPrior::Compact { SIDEBAR_EXPAND_WIDTH } else { SIDEBAR_COLLAPSE_WIDTH }
 }
 const PAGE_ENTER: Duration = Duration::from_millis(220);
 const PAGE_EXIT: Duration = Duration::from_millis(180);
@@ -40,6 +49,7 @@ pub(crate) fn system_reduces_motion() -> bool {
     };
 
     let mut enabled = BOOL(1);
+    // SAFETY: `enabled` is a live stack-local BOOL handed to the call as its out-parameter, which is exactly the DWORD buffer SPI_GETCLIENTAREAANIMATION writes.
     let _ = unsafe {
         SystemParametersInfoW(
             SPI_GETCLIENTAREAANIMATION,
@@ -81,7 +91,7 @@ impl PageMotion {
     }
 }
 static FEEDBACK: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-pub fn feedback(message: impl Into<String>) { *FEEDBACK.lock().unwrap() = Some(message.into()); }
+pub fn feedback(message: impl Into<String>) { *FEEDBACK.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(message.into()); }
 pub(crate) fn focus_color() -> gpui::Rgba { rgb(colors().toggle_on) }
 
 /// 设置窗口当前色板：`tool_window_theme` 驱动（System 跟随 AppsUseLightTheme）。
@@ -101,38 +111,12 @@ pub(crate) struct ToolColors {
     pub(crate) success: u32,
 }
 
-pub(crate) fn system_uses_light_theme() -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        use windows::core::{HSTRING, PCWSTR};
-        use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
-        let subkey = HSTRING::from("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
-        let name = HSTRING::from("AppsUseLightTheme");
-        let mut value: u32 = 0;
-        let mut size = 4u32;
-        let ok = unsafe {
-            RegGetValueW(
-                HKEY_CURRENT_USER,
-                PCWSTR(subkey.as_ptr()),
-                PCWSTR(name.as_ptr()),
-                RRF_RT_REG_DWORD,
-                None,
-                Some(&mut value as *mut _ as _),
-                Some(&mut size),
-            )
-        };
-        ok.is_ok() && value == 1
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        true
-    }
-}
+
 
 /// 当前工具窗口主题解析结果（设置、自绘托盘菜单共用）。
 pub(crate) fn tool_window_is_light() -> bool {
     let theme = crate::config::peek(|c| c.tool_window_theme.clone());
-    crate::config::resolve_tool_window_theme(&theme, system_uses_light_theme())
+    crate::config::resolve_tool_window_theme(&theme, crate::config::SystemTheme::from(crate::ui::system_uses_light_theme()))
         == crate::config::ToolTheme::Light
 }
 
@@ -143,7 +127,7 @@ pub(crate) fn colors() -> ToolColors {
         if old == revision && checked.elapsed() < std::time::Duration::from_secs(2) { return colors; }
     }
     let theme = crate::config::peek(|c| c.tool_window_theme.clone());
-    let dark = crate::config::resolve_tool_window_theme(&theme, system_uses_light_theme())
+    let dark = crate::config::resolve_tool_window_theme(&theme, crate::config::SystemTheme::from(crate::ui::system_uses_light_theme()))
         == crate::config::ToolTheme::Dark;
     // 对齐原版 settings.css 的 oklch 灰阶：浅色背景 #FAFAFA / 侧栏 #F5F5F5 /
     // 卡片纯白；深色背景 #0A0A0A / 侧栏与卡片 #171717。强调色保持中性灰。
@@ -213,11 +197,44 @@ pub(crate) struct PageSliders {
 
 #[derive(Clone, Copy)]
 pub(crate) enum SettingsInput {
-    Color, OffsetSearch, SourceDirectory, SourceName, SourceOffset, Hotkey(usize),
+    Color, OffsetSearch, OnboardingSearch, SourceDirectory, SourceName, SourceOffset, Hotkey(usize),
+}
+
+/// 设置页布局宽度（窄屏堆叠 / 宽屏多列）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LayoutWidth {
+    Narrow,
+    Wide,
+}
+
+impl LayoutWidth {
+    pub(crate) fn is_narrow(self) -> bool {
+        matches!(self, Self::Narrow)
+    }
+}
+
+/// 播放器识别开关的目标状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SourceRecognition {
+    Enabled,
+    Disabled,
+}
+
+/// 设置页共享开关状态（外观/常规/歌词三页统一，避免各页重复定义）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SwitchState {
+    On,
+    Off,
+}
+
+impl SwitchState {
+    pub(crate) fn is_on(self) -> bool {
+        matches!(self, Self::On)
+    }
 }
 
 pub(crate) type PageRenderer = fn(
-    &mut SettingsWindow, usize, bool, &mut Window, &mut Context<SettingsWindow>,
+    &mut SettingsWindow, usize, LayoutWidth, &mut Window, &mut Context<SettingsWindow>,
 ) -> gpui::AnyElement;
 
 pub struct SettingsWindow {
@@ -242,6 +259,7 @@ pub struct SettingsWindow {
     spectrum_sliders: Vec<(SpectrumParam, Entity<SliderState>)>,
     /// 单曲偏移页：搜索框 + 过滤 + 分页。
     offset_search: Entity<InputState>,
+    onboarding_search: Entity<InputState>,
     offset_page: usize,
     offset_source: String,
     offset_sort: TrackOffsetSort,
@@ -273,7 +291,7 @@ thread_local! {
 pub(crate) fn sync_component_theme(cx: &mut gpui::App) {
     use gpui_kit::component::theme::{Theme, ThemeMode};
     let theme = crate::config::peek(|c| c.tool_window_theme.clone());
-    let dark = crate::config::resolve_tool_window_theme(&theme, system_uses_light_theme())
+    let dark = crate::config::resolve_tool_window_theme(&theme, crate::config::SystemTheme::from(crate::ui::system_uses_light_theme()))
         == crate::config::ToolTheme::Dark;
     if !cx.has_global::<Theme>() || Theme::global(cx).is_dark() != dark {
         Theme::change(
@@ -330,16 +348,19 @@ impl SettingsWindow {
     pub(crate) fn appearance_controls(
         &mut self, cx: &mut Context<Self>, build: fn(&mut Context<Self>) -> PageSliders,
     ) -> PageSliders {
-        if self.appearance_sliders.is_none() {
-            self.appearance_sliders = Some(build(cx));
+        if let Some(sliders) = self.appearance_sliders.as_ref() {
+            return sliders.clone();
         }
-        self.appearance_sliders.as_ref().expect("initialized sliders").clone()
+        let sliders = build(cx);
+        self.appearance_sliders = Some(sliders.clone());
+        sliders
     }
 
     fn input_state(&self, field: SettingsInput) -> &Entity<InputState> {
         match field {
             SettingsInput::Color => &self.color_input,
             SettingsInput::OffsetSearch => &self.offset_search,
+            SettingsInput::OnboardingSearch => &self.onboarding_search,
             SettingsInput::SourceDirectory => &self.source_dir,
             SettingsInput::SourceName => &self.source_name,
             SettingsInput::SourceOffset => &self.source_offset,
@@ -392,7 +413,6 @@ impl SettingsWindow {
 
     pub(crate) fn page(&self) -> usize { self.page }
     pub(crate) fn content_width(&self) -> f32 { self.content_width }
-    pub(crate) fn viewport_width(&self) -> f32 { self.viewport_width }
     pub(crate) fn scroll(&self) -> &gpui::ScrollHandle { &self.scroll }
 
     pub(crate) fn track_offset_page(&mut self, entries: &[crate::config::TrackOffsetEntry], search: &str, page_size: usize) -> crate::config::TrackOffsetPage {
@@ -438,7 +458,7 @@ impl SettingsWindow {
     pub(crate) fn set_source_icon(&mut self, icon: String) { self.source_icon = Some(icon); }
     pub(crate) fn take_source_icon(&mut self) -> Option<String> { self.source_icon.take() }
     pub(crate) fn source_recognition(&self) -> bool { self.source_recognition }
-    pub(crate) fn set_source_recognition(&mut self, enabled: bool) { self.source_recognition = enabled; }
+    pub(crate) fn set_source_recognition(&mut self, enabled: SourceRecognition) { self.source_recognition = enabled == SourceRecognition::Enabled; }
 
     fn restore_defaults(&mut self, window: &mut Window, cx: &mut Context<Self>) {
                     crate::config::with(true, |cfg| {
@@ -544,7 +564,7 @@ impl SettingsWindow {
             });
             cx.subscribe(&slider, move |_, _, event: &SliderEvent, cx| {
                 if let Some(v) = slider_value(event) {
-                    crate::config::set_spectrum_param(param, v as f64);
+                    crate::config::set_spectrum_param(param, f64::from(v));
                     cx.notify();
                 }
             })
@@ -558,6 +578,16 @@ impl SettingsWindow {
         cx.subscribe(&offset_search, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 this.offset_page = 1;
+                cx.notify();
+            }
+        })
+        .detach();
+
+        let onboarding_search = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(crate::i18n::text("搜索播放器…"))
+        });
+        cx.subscribe(&onboarding_search, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
                 cx.notify();
             }
         })
@@ -628,7 +658,7 @@ impl SettingsWindow {
                     .await;
                 let curr_ver = crate::updater::ui_state_version();
                 let res = this.update(cx, |state, cx| {
-                    let current = crate::config::save_error().or_else(|| FEEDBACK.lock().unwrap().clone());
+                    let current = crate::config::save_error().or_else(|| FEEDBACK.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone());
                     if current != last_feedback {last_feedback = current; cx.notify();}
                     if state.page == 9 && curr_ver != last_ver {
                         last_ver = curr_ver;
@@ -663,7 +693,7 @@ impl SettingsWindow {
                         .collect(),
                     None => Vec::new(),
                 };
-                *crate::smtc::APP_IDS.lock().unwrap() = ids;
+                *crate::smtc::APP_IDS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = ids;
                 let _ = this.update(cx, |_, cx| cx.notify());
             }
         })
@@ -702,7 +732,7 @@ impl SettingsWindow {
             page_viewport: Default::default(),
             outgoing_page: None,
             page_heading: cx.focus_handle(),
-            content_width: 900.0,
+            content_width: 0.0,
             viewport_width: 1180.0,
             appearance_sliders: None,
             page: 3, // 默认落在 显示与外观
@@ -710,6 +740,7 @@ impl SettingsWindow {
             scale_slider,
             spectrum_sliders,
             offset_search,
+            onboarding_search,
             offset_page: 1,
             offset_source: "All".into(),
             offset_sort: TrackOffsetSort::Updated,
@@ -767,8 +798,16 @@ fn nav_icon(index: usize, color: u32) -> gpui::AnyElement {
         .into_any_element()
 }
 
+/// 侧栏动画输入（收窄目标与是否立即生效）。
+#[derive(Clone, Copy, Debug)]
+struct AnimateSidebarInput {
+    compact: bool,
+    immediate: bool,
+}
+
 impl SettingsWindow {
-    fn animate_sidebar(&mut self, compact: bool, now: Instant, immediate: bool) {
+    fn animate_sidebar(&mut self, input: AnimateSidebarInput, now: Instant) {
+        let AnimateSidebarInput { compact, immediate } = input;
         self.sidebar_width.target(
             if compact { COMPACT_SIDEBAR_W } else { SIDEBAR_W },
             220, Easing::EaseOut, now, immediate,
@@ -841,12 +880,12 @@ impl Render for SettingsWindow {
         self.demo.update(cx, |demo, cx| demo.set_mode(demo_mode, window, cx));
         let now = Instant::now();
         let viewport_width = f32::from(window.viewport_size().width);
-        let auto_compact = auto_compact_sidebar(viewport_width, self.sidebar_auto_compact.unwrap_or(false));
+        let auto_compact = auto_compact_sidebar(viewport_width, if self.sidebar_auto_compact.unwrap_or(false) { SidebarPrior::Compact } else { SidebarPrior::Expanded });
         let compact = self.sidebar_collapsed || auto_compact;
         if self.sidebar_auto_compact != Some(auto_compact) {
             let initial = self.sidebar_auto_compact.replace(auto_compact).is_none();
             let immediate = initial || cx.reduce_motion() || system_reduces_motion();
-            self.animate_sidebar(compact, now, immediate);
+            self.animate_sidebar(AnimateSidebarInput { compact, immediate }, now);
         }
         let sidebar_width = self.sidebar_width.value(now);
         let label_opacity = self.sidebar_labels.value(now);
@@ -856,9 +895,10 @@ impl Render for SettingsWindow {
         // 收窄/展开后的几何布局要等宽度动画结束再切换：如果一按下按钮就套用收窄布局，
         // 图标会先跳到居中位置、再随宽度动画滑回去，看起来就是一次闪烁。
         let compact_layout = compact && compact_progress >= 0.999;
-        let narrow = viewport_width < 900.0;
         self.content_width = viewport_width - sidebar_width - 56.0;
         self.viewport_width = viewport_width;
+        // 窄/宽统一以内容宽判定（原 viewport<900 已由侧栏扣除后的内容宽取代）。
+        let layout_width = if self.content_width < LAYOUT_NARROW_CONTENT { LayoutWidth::Narrow } else { LayoutWidth::Wide };
 
         if self.page_motion.as_ref().is_some_and(|motion| {
             cx.reduce_motion() || now.saturating_duration_since(motion.started) >= TITLE_OUT + TITLE_IN
@@ -1005,6 +1045,14 @@ impl Render for SettingsWindow {
         }
 
         sidebar = sidebar.child(gpui::div().flex_1());
+        let restore_defaults_action: std::rc::Rc<dyn Fn(&mut Window, &mut Context<Self>)> = std::rc::Rc::new(|window, cx| {
+            let weak = cx.entity().downgrade();
+            window.open_alert_dialog(cx, move |dialog, _, _| dialog.confirm()
+                .title(crate::i18n::text("恢复默认设置？"))
+                .description(crate::i18n::text("重置外观、快捷键与播放行为，保留单曲偏移、匹配记忆、本地目录和自定义播放器。"))
+                .button_props(gpui::component::dialog::DialogButtonProps::default().ok_text(crate::i18n::text("恢复默认")).cancel_text(crate::i18n::text("取消")))
+                .on_ok({let weak = weak.clone(); move |_, window, cx| {let _ = weak.update(cx, |state, cx| state.restore_defaults(window, cx)); true}}));
+        });
         sidebar = sidebar.child(
             gpui::div()
                 .mb_2()
@@ -1026,14 +1074,14 @@ impl Render for SettingsWindow {
                 .text_color(rgb(colors().text_main))
                 .hover(|s| s.bg(rgba(colors().sidebar_item_active)))
                 .cursor_pointer()
-                .id(gpui_kit::SharedString::new("settings-command-633")).tab_index(0).focus_visible(|s| s.border_1().border_color(crate::settings::focus_color())).on_click( cx.listener(|_, _, window, cx| {
-                    let weak = cx.entity().downgrade();
-                    window.open_alert_dialog(cx, move |dialog, _, _| dialog.confirm()
-                        .title(crate::i18n::text("恢复默认设置？"))
-                        .description(crate::i18n::text("重置外观、快捷键与播放行为，保留单曲偏移、匹配记忆、本地目录和自定义播放器。"))
-                        .button_props(gpui::component::dialog::DialogButtonProps::default().ok_text(crate::i18n::text("恢复默认")).cancel_text(crate::i18n::text("取消")))
-                        .on_ok({let weak = weak.clone(); move |_, window, cx| {let _ = weak.update(cx, |state, cx| state.restore_defaults(window, cx)); true}}));
-                }))
+                .id(gpui_kit::SharedString::new("settings-command-633")).tab_index(0).focus_visible(|s| s.border_1().border_color(crate::settings::focus_color()))
+                .on_click({ let action = restore_defaults_action.clone(); cx.listener(move |_, _, window, cx| action(window, cx)) })
+                .on_key_down({ let action = restore_defaults_action.clone(); cx.listener(move |_, ev: &gpui::KeyDownEvent, window, cx| {
+                    if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                        window.prevent_default();
+                        action(window, cx);
+                    }
+                }) })
                 .child(
                     gpui::svg()
                         .data(RESET_ICON.as_bytes())
@@ -1065,7 +1113,7 @@ impl Render for SettingsWindow {
                 this.sidebar_collapsed = !this.sidebar_collapsed;
                 let immediate = cx.reduce_motion() || system_reduces_motion();
                 let now = Instant::now();
-                this.animate_sidebar(this.sidebar_collapsed, now, immediate);
+                this.animate_sidebar(AnimateSidebarInput { compact: this.sidebar_collapsed, immediate }, now);
                 cx.notify();
             })));
 
@@ -1170,10 +1218,10 @@ impl Render for SettingsWindow {
             .pt(px(22.0))
             .pb(px(30.0));
 
-        if let Some(message) = crate::config::save_error().or_else(|| FEEDBACK.lock().unwrap().clone()) {
+        if let Some(message) = crate::config::save_error().or_else(|| FEEDBACK.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()) {
             content = content.child(gpui::div().mb_3().child(crate::i18n::text(&message)));
         }
-        content = content.child((self.render_page)(self, page, narrow, window, cx));
+        content = content.child((self.render_page)(self, page, layout_width, window, cx));
 
         let page_viewport = self.page_viewport.clone();
         let body = gpui::div()
@@ -1367,7 +1415,7 @@ pub(crate) fn stepper_row(
                 .child(gpui::div().text_size(px(12.0)).child(crate::i18n::text(label)))
                 .child(
                     gpui::div()
-                        .text_size(px(10.5))
+                        .text_size(px(11.0))
                         .text_color(rgb(colors().text_sub))
                         .child(crate::i18n::text(desc)),
                 ),
@@ -1379,7 +1427,7 @@ pub(crate) fn stepper_row(
                 .flex_row()
                 .items_center()
                 .gap_2()
-                .child(action_button("−", move |_, _, _| {
+                .child(action_button("−", move |_, _| {
                     crate::config::with(true, |c| on_minus(c));
                 }))
                 .child(
@@ -1390,7 +1438,7 @@ pub(crate) fn stepper_row(
                         .text_color(rgb(colors().text_main))
                         .child(value_text),
                 )
-                .child(action_button("+", move |_, _, _| {
+                .child(action_button("+", move |_, _| {
                     crate::config::with(true, |c| on_plus(c));
                 })),
         )
@@ -1405,6 +1453,9 @@ pub(crate) fn action_button_notify(
 ) -> gpui::AnyElement {
     let c = colors();
     let primary_text = if c.toggle_on < 0x808080 { 0xFFFFFF } else { 0x171717 };
+    let action = std::rc::Rc::new(on_click);
+    let click_action = action.clone();
+    let key_action = action;
     gpui::div()
         .flex_none()
         .flex()
@@ -1416,12 +1467,21 @@ pub(crate) fn action_button_notify(
         .rounded(px(7.0))
         .bg(rgb(c.toggle_on))
         .hover(move |s| s.bg(rgba(c.toggle_on << 8 | 0xD9)))
+        .cursor_pointer()
         .text_size(px(11.0))
         .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(rgb(primary_text))
-        .id(gpui_kit::SharedString::new(format!("settings-command-2246-{}", label))).tab_index(0).focus_visible(|s| s.border_1().border_color(crate::settings::focus_color())).on_click( cx.listener(move |_, _, _, cx| {
-            on_click();
+        .id(gpui_kit::SharedString::new(format!("settings-command-2246-{}", label))).tab_index(0).focus_visible(|s| s.border_1().border_color(crate::settings::focus_color()))
+        .on_click(cx.listener(move |_, _, _, cx| {
+            click_action();
             cx.notify();
+        }))
+        .on_key_down(cx.listener(move |_, ev: &gpui::KeyDownEvent, window, cx| {
+            if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                window.prevent_default();
+                key_action();
+                cx.notify();
+            }
         }))
         .child(crate::i18n::text(label))
         .into_any_element()
@@ -1430,10 +1490,13 @@ pub(crate) fn action_button_notify(
 /// 小按钮（匹配页/来源页动作）
 pub(crate) fn action_button(
     label: &'static str,
-    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+    on_click: impl Fn(&mut gpui::Window, &mut gpui::App) + 'static,
 ) -> gpui::AnyElement {
     let c = colors();
     let primary_text = if c.toggle_on < 0x808080 { 0xFFFFFF } else { 0x171717 };
+    let action = std::rc::Rc::new(on_click);
+    let click_action = action.clone();
+    let key_action = action;
     gpui::div()
         .flex_none()
         .flex()
@@ -1445,10 +1508,18 @@ pub(crate) fn action_button(
         .rounded(px(7.0))
         .bg(rgb(c.toggle_on))
         .hover(move |s| s.bg(rgba(c.toggle_on << 8 | 0xD9)))
+        .cursor_pointer()
         .text_size(px(11.0))
         .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(rgb(primary_text))
-        .id(gpui_kit::SharedString::new(format!("settings-command-2268-{}", label))).tab_index(0).focus_visible(|s| s.border_1().border_color(crate::settings::focus_color())).on_click( on_click)
+        .id(gpui_kit::SharedString::new(format!("settings-command-2268-{}", label))).tab_index(0).focus_visible(|s| s.border_1().border_color(crate::settings::focus_color()))
+        .on_click(move |_, window, cx| click_action(window, cx))
+        .on_key_down(move |ev: &gpui::KeyDownEvent, window, cx| {
+            if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                window.prevent_default();
+                key_action(window, cx);
+            }
+        })
         .child(crate::i18n::text(label))
         .into_any_element()
 }
@@ -1502,7 +1573,7 @@ pub(crate) fn parse_hex_rgb(value: &str) -> gpui::Rgba {
     } else {
         (128, 128, 128)
     };
-    rgb((0xFFu32 << 24) | ((r as u32) << 16) | ((g as u32) << 8) | b as u32)
+    rgb((0xFFu32 << 24) | (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b))
 }
 
 pub(crate) fn available_displays() -> Vec<String> {
@@ -1518,14 +1589,14 @@ impl Drop for SettingsWindow {
 
 #[cfg(test)]
 mod responsive_sidebar_tests {
-    use super::auto_compact_sidebar;
+    use super::{auto_compact_sidebar, SidebarPrior};
 
     #[test]
     fn threshold_has_room_to_reverse_without_flicker() {
-        assert!(!auto_compact_sidebar(800.0, false));
-        assert!(auto_compact_sidebar(799.0, false));
-        assert!(auto_compact_sidebar(801.0, true));
-        assert!(auto_compact_sidebar(815.0, true));
-        assert!(!auto_compact_sidebar(816.0, true));
+        assert!(!auto_compact_sidebar(800.0, SidebarPrior::Expanded));
+        assert!(auto_compact_sidebar(799.0, SidebarPrior::Expanded));
+        assert!(auto_compact_sidebar(801.0, SidebarPrior::Compact));
+        assert!(auto_compact_sidebar(815.0, SidebarPrior::Compact));
+        assert!(!auto_compact_sidebar(816.0, SidebarPrior::Compact));
     }
 }

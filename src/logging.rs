@@ -174,7 +174,8 @@ fn rotate(dir: &Path, date: &str, rotation: u32) {
         candidate = dir.join(format!("{stem}-{extra}.log"));
     }
     // rename 保留原文件的修改时间，7 天清理据此判断，无需改写时间戳。
-    let _ = fs::rename(&from, &candidate);
+    // best-effort: 此处由 append_inner 持锁调用，再写日志会重入 logger 死锁，故丢弃结果。
+    let _best_effort = fs::rename(&from, &candidate);
 }
 
 /// 首次使用 app.log 时，若它属于更早的自然日则先归档。
@@ -218,7 +219,8 @@ fn cleanup_expired(dir: &Path, guard: &mut State, now: SystemTime) {
             continue;
         };
         if cutoff.is_some_and(|cutoff| modified < cutoff) {
-            let _ = fs::remove_file(path);
+            // best-effort: 由 append_inner 持锁调用，写日志会重入 logger 死锁。
+            let _best_effort = fs::remove_file(path);
         }
     }
 }
@@ -230,7 +232,7 @@ fn start_of_today(now: SystemTime) -> SystemTime {
 }
 
 fn date_string(time: SystemTime) -> String {
-    let secs = time.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+    let secs = i64::try_from(time.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()).unwrap_or(0);
     let (year, month, day) = civil_from_days(secs.div_euclid(86_400));
     format!("{year:04}-{month:02}-{day:02}")
 }
@@ -238,7 +240,7 @@ fn date_string(time: SystemTime) -> String {
 fn timestamp_string(time: SystemTime) -> String {
     let duration = time.duration_since(UNIX_EPOCH).unwrap_or_default();
     let secs = duration.as_secs();
-    let (year, month, day) = civil_from_days((secs / 86_400) as i64);
+    let (year, month, day) = civil_from_days(i64::try_from(secs / 86_400).unwrap_or(0));
     let within = secs % 86_400;
     format!(
         "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}.{:03}",
@@ -260,7 +262,7 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let mp = (5 * doy + 2) / 153;
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = mp + if mp < 10 { 3 } else { -9 };
-    (if m <= 2 { y + 1 } else { y }, m as u32, d as u32)
+    (if m <= 2 { y + 1 } else { y }, u32::try_from(m).unwrap_or(0), u32::try_from(d).unwrap_or(0))
 }
 
 /// 只写日志（stderr 静默）。

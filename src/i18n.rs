@@ -1,9 +1,30 @@
 //! Original TaskbarLyrics catalog and language detection policy (see assets/locales/LICENSE).
 use std::{collections::BTreeMap, sync::{LazyLock, atomic::{AtomicU8, Ordering}}};
 type Catalog = BTreeMap<String, BTreeMap<String, String>>;
-static CATALOG: LazyLock<Catalog> = LazyLock::new(|| serde_json::from_str(include_str!("../assets/locales/original.json")).expect("bundled language catalog"));
-static REVERSE: LazyLock<BTreeMap<String, String>> = LazyLock::new(|| CATALOG["Zh-CN"].iter().map(|(key, value)| (value.clone(), key.clone())).collect());
-static EXTRA_EN: LazyLock<BTreeMap<String, String>> = LazyLock::new(|| serde_json::from_str(include_str!("../assets/locales/extra-en.json")).expect("bundled extra English strings"));
+static CATALOG: LazyLock<Catalog> = LazyLock::new(|| {
+    match serde_json::from_str(include_str!("../assets/locales/original.json")) {
+        Ok(catalog) => catalog,
+        Err(error) => {
+            crate::log_error!("bundled language catalog is invalid: {error}");
+            Catalog::new()
+        }
+    }
+});
+static REVERSE: LazyLock<BTreeMap<String, String>> = LazyLock::new(|| {
+    CATALOG
+        .get("Zh-CN")
+        .map(|section| section.iter().map(|(key, value)| (value.clone(), key.clone())).collect())
+        .unwrap_or_default()
+});
+static EXTRA_EN: LazyLock<BTreeMap<String, String>> = LazyLock::new(|| {
+    match serde_json::from_str(include_str!("../assets/locales/extra-en.json")) {
+        Ok(strings) => strings,
+        Err(error) => {
+            crate::log_error!("bundled extra English strings are invalid: {error}");
+            BTreeMap::new()
+        }
+    }
+});
 static LANGUAGE: AtomicU8 = AtomicU8::new(0);
 pub const LANGUAGES: [(&str, &str); 4] = [("", "自动检测"), ("Zh-CN", "简体中文"), ("EN", "English"), ("Zh-Hant", "繁體中文")];
 pub fn normalize(value: &str) -> &str { if LANGUAGES.iter().any(|(key, _)| *key == value) {value} else {""} }
@@ -17,10 +38,12 @@ pub fn apply_preference(value: &str) {
     let detected;
     let selected = if value.is_empty() {
         #[cfg(windows)] {
+            // SAFETY: This declaration copies the documented kernel32 signature exactly; the callee only writes up to `count` UTF-16 units into `buffer` and never retains the pointer.
             #[link(name="kernel32")] unsafe extern "system" {fn GetUserDefaultLocaleName(buffer: *mut u16, count: i32) -> i32;}
             let mut buffer = [0u16; 85];
+            // SAFETY: `buffer` is a live stack array of 85 `u16` values, so the pointer, alignment and writable length all match the `85` passed as `count`, and the returned length is bounds-checked before slicing.
             let length = unsafe {GetUserDefaultLocaleName(buffer.as_mut_ptr(), 85)};
-            detected = if length > 1 {String::from_utf16_lossy(&buffer[..length as usize - 1])} else {"en-US".into()};
+            detected = if length > 1 {String::from_utf16_lossy(&buffer[..usize::try_from(length).unwrap_or(1) - 1])} else {"en-US".into()};
         }
         #[cfg(not(windows))] { detected = "en-US".to_string(); }
         detect(&detected)
@@ -28,7 +51,7 @@ pub fn apply_preference(value: &str) {
     LANGUAGE.store(match selected {"EN" => 1, "Zh-Hant" => 2, _ => 0}, Ordering::SeqCst);
 }
 pub fn language() -> &'static str {match LANGUAGE.load(Ordering::SeqCst) {1 => "EN", 2 => "Zh-Hant", _ => "Zh-CN"}}
-pub fn t(key: &str) -> String { CATALOG[language()].get(key).cloned().unwrap_or_else(|| key.to_string()) }
+pub fn t(key: &str) -> String { CATALOG.get(language()).and_then(|section| section.get(key)).cloned().unwrap_or_else(|| key.to_string()) }
 pub fn text(value: impl AsRef<str>) -> String {
     let value = value.as_ref();
     if language() == "Zh-CN" {return value.to_string();}
@@ -38,17 +61,22 @@ pub fn text(value: impl AsRef<str>) -> String {
         for (template, translated) in EXTRA_EN.iter() {
             if template.contains('{') {if let Some(result) = format_translation(template, translated, value) {return result;}}
         }
-        for (key, template) in &CATALOG["Zh-CN"] {
-            if template.contains('{') {if let Some(result) = format_translation(template, &CATALOG["EN"][key], value) {return result;}}
+        if let (Some(source), Some(english)) = (CATALOG.get("Zh-CN"), CATALOG.get("EN")) {
+            for (key, template) in source {
+                if !template.contains('{') {continue;}
+                if let Some(result) = english.get(key).and_then(|translated| format_translation(template, translated, value)) {return result;}
+            }
         }
         return value.to_string();
     }
     #[cfg(windows)] {
+        // SAFETY: This declaration mirrors LCMapStringW as documented: `source` must hold `length` UTF-16 units, `output` must be writable for `capacity` units, and neither pointer is stored beyond the call.
         #[link(name="kernel32")] unsafe extern "system" {fn LCMapStringW(locale: u32, flags: u32, source: *const u16, length: i32, output: *mut u16, capacity: i32) -> i32;}
         let input: Vec<u16> = value.encode_utf16().collect();
         let mut output = vec![0u16; input.len()*2+1];
-        let count = unsafe {LCMapStringW(0x800, 0x04000000, input.as_ptr(), input.len() as i32, output.as_mut_ptr(), output.len() as i32)};
-        if count > 0 {return String::from_utf16_lossy(&output[..count as usize]);}
+        // SAFETY: `input` is a live `Vec<u16>` whose pointer/length pair describes an initialized, properly aligned region, and `output` holds `input.len()*2+1` units; LCMapStringW writes at most `capacity` units and returns 0 if that is too small, so the success count always fits for the slice below.
+        let count = unsafe {LCMapStringW(0x800, 0x04000000, input.as_ptr(), i32::try_from(input.len()).unwrap_or(0), output.as_mut_ptr(), i32::try_from(output.len()).unwrap_or(0))};
+        if count > 0 {return String::from_utf16_lossy(&output[..usize::try_from(count).unwrap_or(0)]);}
     }
     value.to_string()
 }

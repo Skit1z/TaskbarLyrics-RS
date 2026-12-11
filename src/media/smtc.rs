@@ -243,6 +243,26 @@ fn valid_track_title(title: &str) -> bool {
 // 时间轴策略
 // ---------------------------------------------------------------------------
 
+/// 会话播放状态：正在播放或已暂停。
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum Playback {
+    Playing,
+    Paused,
+}
+
+impl Playback {
+    fn is_playing(self) -> bool {
+        matches!(self, Self::Playing)
+    }
+}
+
+/// 快照读取对播放状态的要求：缓存快速路径必须正在播放，枚举挑选路径不限。
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum PlayingRequirement {
+    RequirePlaying,
+    AnyState,
+}
+
 /// 策略选择所需的一帧输入；`age_ms` 是 SMTC LastUpdatedTime 距今的毫秒数。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TimelineInput {
@@ -271,7 +291,7 @@ impl TimelineInput {
 }
 
 pub trait TimelinePositionStrategy: Send {
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "part of the strategy trait contract: implementations expose a diagnostic name")]
     fn name(&self) -> &'static str;
     fn can_apply(&self, source: &str) -> bool;
     fn extrapolate(&mut self, input: &TimelineInput) -> u64;
@@ -288,8 +308,8 @@ fn clamp_position(pos: u64, duration_ms: Option<u64>) -> u64 {
     }
 }
 
-fn extrapolate_position(raw_ms: u64, playing: bool, age_ms: u64) -> u64 {
-    raw_ms.saturating_add(if playing { age_ms } else { 0 })
+fn extrapolate_position(raw_ms: u64, playing: Playback, age_ms: u64) -> u64 {
+    raw_ms.saturating_add(if playing.is_playing() { age_ms } else { 0 })
 }
 
 /// 兜底策略：播放中按 LastUpdatedTime 龄外推，暂停时用原样位置。
@@ -301,7 +321,7 @@ impl TimelinePositionStrategy for DefaultExtrapolatedTimelinePositionStrategy {
     fn can_apply(&self, _source: &str) -> bool { true }
     fn extrapolate(&mut self, input: &TimelineInput) -> u64 {
         clamp_position(
-            extrapolate_position(input.raw_ms, input.playing, input.age_ms),
+            extrapolate_position(input.raw_ms, if input.playing { Playback::Playing } else { Playback::Paused }, input.age_ms),
             input.duration_ms,
         )
     }
@@ -326,7 +346,7 @@ impl TimelinePositionStrategy for CommonExtrapolatedTimelinePositionStrategy {
     fn can_apply(&self, source: &str) -> bool { Self::can_apply_source(source) }
     fn extrapolate(&mut self, input: &TimelineInput) -> u64 {
         clamp_position(
-            extrapolate_position(input.raw_ms, input.playing, input.age_ms),
+            extrapolate_position(input.raw_ms, if input.playing { Playback::Playing } else { Playback::Paused }, input.age_ms),
             input.duration_ms,
         )
     }
@@ -384,13 +404,13 @@ impl AppleMusicTimelinePositionStrategy {
         self.raw_ms = input.raw_ms;
         self.age_ms = input.age_ms;
         self.reset_correction();
-        self.commit(input.raw_ms.saturating_add(age), now, input.playing, input.duration_ms)
+        self.commit(input.raw_ms.saturating_add(age), now, if input.playing { Playback::Playing } else { Playback::Paused }, input.duration_ms)
     }
 
-    fn commit(&mut self, position: u64, now: Instant, playing: bool, duration: Option<u64>) -> u64 {
+    fn commit(&mut self, position: u64, now: Instant, playing: Playback, duration: Option<u64>) -> u64 {
         self.position_ms = clamp_position(position, duration);
         self.sample_at = now;
-        self.playing = playing;
+        self.playing = playing.is_playing();
         self.position_ms
     }
 
@@ -417,7 +437,7 @@ impl AppleMusicTimelinePositionStrategy {
         self.drift_direction = direction;
         if self.drift_samples >= 3 {
             let error_s = error_ms as f64 / 1_000.0;
-            self.rate = (1.0 + (error_s - direction as f64) / 5.0).clamp(0.95, 1.05);
+            self.rate = (1.0 + (error_s - f64::from(direction)) / 5.0).clamp(0.95, 1.05);
         }
     }
 
@@ -457,14 +477,14 @@ impl TimelinePositionStrategy for AppleMusicTimelinePositionStrategy {
                 self.seek_target = None;
                 self.raw_ms = input.raw_ms;
                 self.age_ms = input.age_ms;
-                return self.commit(projected, now, input.playing, input.duration_ms);
+                return self.commit(projected, now, if input.playing { Playback::Playing } else { Playback::Paused }, input.duration_ms);
             }
             if now.saturating_duration_since(self.seek_at) >= Self::SEEK_CONFIRMATION {
                 self.seek_target = None;
                 return self.reanchor(input, now);
             }
             let position = if self.playing { projected } else { target };
-            return self.commit(position, now, self.playing && input.playing, input.duration_ms);
+            return self.commit(position, now, if self.playing && input.playing { Playback::Playing } else { Playback::Paused }, input.duration_ms);
         }
 
         if !input.playing {
@@ -479,12 +499,12 @@ impl TimelinePositionStrategy for AppleMusicTimelinePositionStrategy {
                 self.raw_ms = input.raw_ms;
                 self.age_ms = input.age_ms;
             }
-            return self.commit(self.position_ms, now, false, input.duration_ms);
+            return self.commit(self.position_ms, now, Playback::Paused, input.duration_ms);
         }
 
         if !self.playing {
             if !refreshed {
-                return self.commit(self.position_ms, now, false, input.duration_ms);
+                return self.commit(self.position_ms, now, Playback::Paused, input.duration_ms);
             }
             if input.raw_ms < self.raw_ms
                 || (input.raw_ms as i64 - self.position_ms as i64).unsigned_abs()
@@ -494,7 +514,7 @@ impl TimelinePositionStrategy for AppleMusicTimelinePositionStrategy {
             }
             self.raw_ms = input.raw_ms;
             self.age_ms = input.age_ms;
-            return self.commit(self.position_ms, now, true, input.duration_ms);
+            return self.commit(self.position_ms, now, Playback::Playing, input.duration_ms);
         }
 
         if refreshed {
@@ -508,7 +528,7 @@ impl TimelinePositionStrategy for AppleMusicTimelinePositionStrategy {
             }
             self.age_ms = input.age_ms;
         }
-        self.commit(projected, now, true, input.duration_ms)
+        self.commit(projected, now, Playback::Playing, input.duration_ms)
     }
 
     fn on_seek(&mut self, target_ms: u64) {
@@ -632,7 +652,7 @@ impl TimelineStrategyRegistry {
     pub fn new() -> Self { Self::default() }
 
     pub fn select(&self, input: &TimelineInput) -> u64 {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if !state.strategy.can_apply(&input.source) {
             state.strategy.reset();
             state.strategy = strategy_for(
@@ -669,7 +689,7 @@ impl TimelineStrategyRegistry {
     }
 
     pub fn notify_seek(&self, target_ms: u64) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         state.strategy.on_seek(target_ms);
         state.last_position = Some(target_ms);
     }
@@ -937,7 +957,7 @@ impl Smtc {
                 playing,
                 raw_position_ms,
                 age_ms,
-                extrapolated_ms: extrapolate_position(raw_position_ms, playing, age_ms),
+                extrapolated_ms: extrapolate_position(raw_position_ms, if playing { Playback::Playing } else { Playback::Paused }, age_ms),
                 duration_ms,
                 song_id,
             });
@@ -965,37 +985,37 @@ impl Smtc {
                 continue;
             }
             if disabled_custom.iter().any(|key| key.eq_ignore_ascii_case(&app_id)) {continue;}
-            let playing = playback_status(&session).unwrap_or(false);
+            let playing = playback_status(&session).unwrap_or(Playback::Paused).is_playing();
             candidates.push((session, SessionCandidate { app_id, playing }));
         }
         while let Some(index) = choose_session_index(
             &candidates.iter().map(|(_, c)| c.clone()).collect::<Vec<_>>(), &order,
         ) {
             let (session, candidate) = candidates.remove(index);
-            if let Some(snapshot) = self.snapshot_for(&session, candidate.app_id, false).await {
-                *self.current.lock().unwrap() = Some(session.clone());
+            if let Some(snapshot) = self.snapshot_for(&session, candidate.app_id, PlayingRequirement::AnyState).await {
+                *self.current.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(session.clone());
                 return Some(snapshot);
             }
         }
-        *self.current.lock().unwrap() = None;
+        *self.current.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         None
     }
 
     /// 快速路径：缓存的会话仍在播放时，只读播放状态与时间轴，避免每轮枚举会话和重取媒体属性。
     async fn poll_cached_session(&self) -> Option<TrackSnapshot> {
         let (session, source) = {
-            let mut polls = self.polls.lock().unwrap();
+            let mut polls = self.polls.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             *polls = polls.wrapping_add(1);
             if (*polls).is_multiple_of(ENUM_SESSIONS_EVERY) {
                 return None;
             }
-            let cache = self.cache.lock().unwrap();
+            let cache = self.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let cache = cache.as_ref()?;
             if cache.config_revision != crate::config::revision() { return None; }
             (cache.session.clone(), cache.app_id.clone())
         };
-        let snapshot = self.snapshot_for(&session, source, true).await?;
-        *self.current.lock().unwrap() = Some(session);
+        let snapshot = self.snapshot_for(&session, source, PlayingRequirement::RequirePlaying).await?;
+        *self.current.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(session);
         Some(snapshot)
     }
 
@@ -1005,29 +1025,29 @@ impl Smtc {
         &self,
         session: &GlobalSystemMediaTransportControlsSession,
         source: String,
-        require_playing: bool,
+        require_playing: PlayingRequirement,
     ) -> Option<TrackSnapshot> {
         let config_revision = crate::config::revision();
         let cached = {
-            let cache = self.cache.lock().unwrap();
+            let cache = self.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             cache.as_ref().filter(|cache| cache.session == *session && cache.app_id == source)
                 .map(|cache| (cache.props.clone(), cache.position_ms, cache.duration_ms, cache.media_age))
         };
         let Some(playing) = playback_status(session) else {
-            *self.cache.lock().unwrap() = None;
+            *self.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
             return None;
         };
-        if require_playing && !playing {
+        if require_playing == PlayingRequirement::RequirePlaying && !playing.is_playing() {
             return None;
         }
         let Some((raw_position_ms, age_ms, duration_ms, has_anchor)) = read_timeline(session) else {
-            *self.cache.lock().unwrap() = None;
+            *self.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
             return None;
         };
         // 幽灵会话（常见于 InfLink 重建）：既没有有效时间轴锚点，也没有总时长。
         // 播放中会把几百年的“播放龄”外推进度；跳过后让调用方尝试下一个会话。
-        if !timeline_is_usable(has_anchor, duration_ms) {
-            *self.cache.lock().unwrap() = None;
+        if !timeline_is_usable(if has_anchor { Anchor::HasAnchor } else { Anchor::NoAnchor }, duration_ms) {
+            *self.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
             return None;
         }
         let (mut media_age, props) = match &cached {
@@ -1049,7 +1069,7 @@ impl Smtc {
             },
         };
         let snapshot = self.build_snapshot(playing, raw_position_ms, age_ms, duration_ms, &props, source.clone())?;
-        *self.cache.lock().unwrap() = Some(SessionCache {
+        *self.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(SessionCache {
             session: session.clone(),
             app_id: source,
             position_ms: raw_position_ms,
@@ -1063,7 +1083,7 @@ impl Smtc {
 
     fn build_snapshot(
         &self,
-        playing: bool,
+        playing: Playback,
         raw_position_ms: u64,
         age_ms: u64,
         duration_ms: Option<u64>,
@@ -1084,7 +1104,7 @@ impl Smtc {
                 title: props.title.clone(),
                 artist: props.artist.clone(),
                 raw_ms: raw_position_ms,
-                playing,
+                playing: playing.is_playing(),
                 age_ms,
                 duration_ms,
             };
@@ -1094,7 +1114,7 @@ impl Smtc {
             title: props.title.clone(),
             artist: props.artist.clone(),
             song_id: props.song_id,
-            playing,
+            playing: playing.is_playing(),
             position_ms,
             duration_ms,
             source,
@@ -1105,7 +1125,7 @@ impl Smtc {
 
     /// 当前会话是否允许 seek（windows-rs 0.61: PlaybackInfo.Controls.IsPlaybackPositionEnabled）。
     pub fn seek_supported(&self) -> bool {
-        let Some(session) = self.current.lock().unwrap().clone() else { return false };
+        let Some(session) = self.current.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone() else { return false };
         let Ok(info) = session.GetPlaybackInfo() else { return false };
         let Ok(controls) = info.Controls() else { return false };
         controls.IsPlaybackPositionEnabled().unwrap_or(false)
@@ -1113,7 +1133,7 @@ impl Smtc {
 
     /// 进度条跳转（SMTC 位置以 100ns 为单位）；clamp 到时间轴的 [start,end]。
     pub async fn change_position(&self, pos_ms: u64) {
-        let Some(session) = self.current.lock().unwrap().clone() else { return };
+        let Some(session) = self.current.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone() else { return };
         if !self.seek_supported() {
             return;
         }
@@ -1140,7 +1160,7 @@ impl Smtc {
     }
 
     pub async fn send_command(&self, cmd: MediaCmd) {
-        let session = self.current.lock().unwrap().clone();
+        let session = self.current.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
         let Some(session) = session else { return };
         let op = match cmd {
             MediaCmd::Toggle => session.TryTogglePlayPauseAsync(),
@@ -1163,7 +1183,7 @@ fn timeline_age_from_ticks(now_ticks: u128, updated_ticks: i64) -> u64 {
         return 0;
     }
     let age = now_ticks.saturating_sub(updated_ticks as u128) / 10_000;
-    if age > MAX_PLAUSIBLE_TIMELINE_AGE_MS as u128 {
+    if age > u128::from(MAX_PLAUSIBLE_TIMELINE_AGE_MS) {
         0
     } else {
         age as u64
@@ -1172,8 +1192,15 @@ fn timeline_age_from_ticks(now_ticks: u128, updated_ticks: i64) -> u64 {
 
 /// 没有时间轴锚点且没有总时长的会话是 InfLink 等插件重建后残留的幽灵会话，
 /// 不能用来显示进度；有其他会话时应当跳过。
-fn timeline_is_usable(has_anchor: bool, duration_ms: Option<u64>) -> bool {
-    has_anchor || duration_ms.is_some()
+/// 时间轴是否有有效锚点：有锚点或有总时长时时间轴可用。
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum Anchor {
+    HasAnchor,
+    NoAnchor,
+}
+
+fn timeline_is_usable(has_anchor: Anchor, duration_ms: Option<u64>) -> bool {
+    has_anchor == Anchor::HasAnchor || duration_ms.is_some()
 }
 
 fn timeline_age_ms(timeline: &windows::Media::Control::GlobalSystemMediaTransportControlsSessionTimelineProperties) -> u64 {
@@ -1188,11 +1215,11 @@ fn timeline_age_ms(timeline: &windows::Media::Control::GlobalSystemMediaTranspor
         .unwrap_or(0)
 }
 
-fn playback_status(session: &GlobalSystemMediaTransportControlsSession) -> Option<bool> {
-    Some(matches!(
+fn playback_status(session: &GlobalSystemMediaTransportControlsSession) -> Option<Playback> {
+    Some(if matches!(
         session.GetPlaybackInfo().ok()?.PlaybackStatus().ok()?,
         GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing
-    ))
+    ) { Playback::Playing } else { Playback::Paused })
 }
 
 /// 原始进度、时间轴距今的毫秒数、总时长，以及时间轴是否有有效锚点。
@@ -1256,30 +1283,30 @@ mod tests {
         assert_eq!(timeline_age_from_ticks(now, -1), 0);
         let one_second_ago = (now - 10_000_000) as i64;
         assert_eq!(timeline_age_from_ticks(now, one_second_ago), 1_000);
-        let too_old = (now - (MAX_PLAUSIBLE_TIMELINE_AGE_MS as u128 + 1) * 10_000) as i64;
+        let too_old = (now - (u128::from(MAX_PLAUSIBLE_TIMELINE_AGE_MS) + 1) * 10_000) as i64;
         assert_eq!(timeline_age_from_ticks(now, too_old), 0);
     }
 
     #[test]
     fn ghost_sessions_without_anchor_or_duration_are_rejected() {
-        assert!(!timeline_is_usable(false, None));
-        assert!(timeline_is_usable(true, None));
-        assert!(timeline_is_usable(false, Some(200_000)));
+        assert!(!timeline_is_usable(Anchor::NoAnchor, None));
+        assert!(timeline_is_usable(Anchor::HasAnchor, None));
+        assert!(timeline_is_usable(Anchor::NoAnchor, Some(200_000)));
     }
 
     #[test]
     fn repeated_timeline_samples_do_not_rewind_the_scan() {
         let positions: Vec<_> = (0..4)
-            .map(|poll| extrapolate_position(10_000, true, poll * 300))
+            .map(|poll| extrapolate_position(10_000, Playback::Playing, poll * 300))
             .collect();
         assert_eq!(positions, [10_000, 10_300, 10_600, 10_900]);
-        assert_eq!(extrapolate_position(11_000, true, 200), 11_200);
+        assert_eq!(extrapolate_position(11_000, Playback::Playing, 200), 11_200);
     }
 
     #[test]
     fn pause_and_seek_use_the_reported_position() {
-        assert_eq!(extrapolate_position(10_000, false, 9_000), 10_000);
-        assert_eq!(extrapolate_position(2_000, true, 20), 2_020);
+        assert_eq!(extrapolate_position(10_000, Playback::Paused, 9_000), 10_000);
+        assert_eq!(extrapolate_position(2_000, Playback::Playing, 20), 2_020);
     }
 
     #[test]

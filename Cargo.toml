@@ -26,7 +26,6 @@ windows-core = "0.61"
 windows-numerics = "0.2"
 windows = { version = "0.61", features = [
     "Foundation",
-    "Foundation_Collections",
     "Media_Control",
     "Storage_Streams",
     "Win32_Foundation",
@@ -38,6 +37,7 @@ windows = { version = "0.61", features = [
     "Win32_System_Ole",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Dwm",
+    # Win32_Security 虽无直接命名引用，但 CreateFileW 等 API 的 SECURITY_ATTRIBUTES 参数依赖它，不可删
     "Win32_Security",
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
@@ -46,6 +46,7 @@ windows = { version = "0.61", features = [
     "Win32_System_IO",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    # 同理：PROPVARIANT 等类型依赖 StructuredStorage 的类型定义，不可删（IMMDevice::Activate 的方法集亦依赖它）
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Variant",
     "Win32_System_Threading",
@@ -76,3 +77,56 @@ lto = "thin"
 strip = true
 opt-level = "s"
 codegen-units = 1
+
+# 开发构建只保留行号级调试信息：PDB 从约 550MB 降至几十 MB，链接更快、target 膨胀大减；
+# 回溯仍保留文件:行号。需要完整变量级调试时临时改回 debug = 2。
+# incremental 保持开启（小改重编快）；其缓存膨胀由 scripts/gc-target.ps1 与 ohmyrust clean 定期回收。
+[profile.dev]
+debug = "line-tables-only"
+incremental = true
+
+# 本地快速迭代专用，勿用于发布与性能基准（scripts/benchmark-perf.ps1 请用 release）：
+# 无 LTO + 多 codegen-units，构建时间显著短于 codegen-units=1 的 release；
+# 发布/CI 仍走 [profile.release]（thin LTO + opt-level=s），`cargo build --release` 不受影响。
+[profile.release-fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+opt-level = 2
+debug = false
+
+# Copy into Cargo.toml (or [workspace.lints] in a workspace)
+
+[lints.rust]
+# 本项目大量使用 Windows FFI，unsafe_code 的 rustc 级 warn 会对每个 FFI 块刷一条警告（310 条）淹没真实问题；
+# SAFETY 文档要求改由 clippy 的 undocumented_unsafe_blocks = "deny" 在 clippy 检查中强制（见下方 [lints.clippy]）。
+unsafe_code = "allow"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+# Safety & explicitness
+undocumented_unsafe_blocks = "deny"
+allow_attributes = "warn"
+allow_attributes_without_reason = "deny"
+redundant_clone = "warn"
+
+# No panics in production paths (tests exempted via clippy.toml)
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+
+# Prevent silent lossy casts
+cast_possible_truncation = "warn"
+cast_precision_loss = "warn"
+cast_sign_loss = "warn"
+cast_lossless = "warn"
+
+# Readability, async safety & hygiene
+await_holding_lock = "deny"
+large_futures = "warn"
+# 裸 bool 参数已基本清零（ohmyrust audit RAW_BOOL_PARAM 原 79 处）：多 bool 改命名输入结构体、单 bool 改双态枚举；
+# 仅剩 8 处保留内联豁免（From<bool> trait 适配 ×2、config::with、AtomicBool 镜像 setter ×4、未纳入构建的 _argus 草稿文件 ×1）。
+# 本条降为 warn 保持可见（clippy 不认 ohmyrust 内联豁免，这 5 处源码签名仍会 warn）；新增代码不应再用裸 bool 参数。
+fn_params_excessive_bools = "warn"
+dbg_macro = "deny"
+todo = "warn"

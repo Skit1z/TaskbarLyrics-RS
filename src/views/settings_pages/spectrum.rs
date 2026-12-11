@@ -7,16 +7,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use gpui_kit as gpui;
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     px, rgb, rgba, Context, InteractiveElement, IntoElement, ParentElement, Styled, TextAlign,
 };
 
 use crate::config::{SpectrumParam, SPECTRUM_PARAMS};
 use crate::settings::SettingsWindow;
-
-const CARD_BORDER: u32 = 0x333333;
-const TEXT_MAIN: u32 = 0xF4F4F5;
-const TEXT_SUB: u32 = 0x9A9A9A;
 
 /// 菜单开合与预览状态只属于设置窗口，用原子量保存，避免改动 SettingsWindow 结构。
 static PRESET_MENU_OPEN: AtomicBool = AtomicBool::new(false);
@@ -188,25 +185,55 @@ fn reset_one(
     cx.notify();
 }
 
-/// 工具栏小按钮；active 用于标记“暂停 / 对比”等开关状态。
+/// 工具栏小按钮的激活状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToolButtonState {
+    Active,
+    Inactive,
+}
+
+impl ToolButtonState {
+    fn is_active(self) -> bool {
+        matches!(self, Self::Active)
+    }
+}
+
+/// 工具栏小按钮；state 用于标记“暂停 / 对比”等开关状态。
 fn tool_button(
     label: String,
-    active: bool,
+    state: ToolButtonState,
     cx: &mut Context<SettingsWindow>,
-    on_click: impl Fn(&mut SettingsWindow, &gpui::ClickEvent, &mut gpui::Window, &mut Context<SettingsWindow>) + 'static,
+    on_click: impl Fn(&mut SettingsWindow, &mut gpui::Window, &mut Context<SettingsWindow>) + 'static,
 ) -> gpui::AnyElement {
+    let c = crate::settings::colors();
+    let active = state.is_active();
+    let action = std::rc::Rc::new(on_click);
+    let click_action = action.clone();
+    let key_action = action;
     gpui::div()
         .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .min_h(px(28.0))
         .px_2()
         .py_1()
         .rounded(px(6.0))
         .border_1()
-        .border_color(rgba((CARD_BORDER << 8) | 0xFF))
-        .bg(if active { rgb(0x3A3A3A) } else { rgb(0x2C2C2C) })
+        .border_color(rgba((c.card_border << 8) | 0xFF))
+        .bg(if active { rgba(c.selected_bg) } else { rgb(c.card_bg) })
         .text_size(px(11.0))
-        .text_color(if active { rgb(0xFFCC66) } else { rgb(TEXT_MAIN) })
-        .hover(|s| s.bg(rgb(0x3F3F3F)))
-        .id(gpui_kit::SharedString::new(format!("spectrum-command-231-{}", label))).tab_index(0).focus_visible(|s| s.border_1().border_color(crate::settings::focus_color())).on_click( cx.listener(on_click))
+        .text_color(if active { rgb(c.toggle_on) } else { rgb(c.text_main) })
+        .when(!active, |s| s.hover(|s| s.bg(rgba(c.sidebar_item_hover))))
+        .cursor_pointer()
+        .id(gpui_kit::SharedString::new(format!("spectrum-command-231-{}", label))).tab_index(0).focus_visible(|s| s.border_1().border_color(crate::settings::focus_color()))
+        .on_click(cx.listener(move |this, _, window, cx| click_action(this, window, cx)))
+        .on_key_down(cx.listener(move |this, ev: &gpui::KeyDownEvent, window, cx| {
+            if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                window.prevent_default();
+                key_action(this, window, cx);
+            }
+        }))
         .child(crate::i18n::text(label))
         .into_any_element()
 }
@@ -240,6 +267,7 @@ pub(crate) fn spectrum_tuning_page(
     }
 
     let cfg = crate::config::peek(|c| c.clone());
+    let c = crate::settings::colors();
     let tuned = crate::config::spectrum_params();
     let paused = PREVIEW_PAUSED.load(Ordering::Relaxed);
     let comparing = COMPARE_DEFAULT.load(Ordering::Relaxed);
@@ -263,13 +291,13 @@ pub(crate) fn spectrum_tuning_page(
             .child(
                 gpui::div()
                     .text_size(px(13.0))
-                    .text_color(rgb(TEXT_MAIN))
+                    .text_color(rgb(c.text_main))
                     .child(crate::i18n::text("频谱调参（23 项）")),
             )
             .child(
                 gpui::div()
                     .text_size(px(11.0))
-                    .text_color(rgb(TEXT_SUB))
+                    .text_color(rgb(c.text_sub))
                     .child(crate::i18n::text(format!(
                         "当前 {} 条 / {} - {} Hz / 刷新 {:.0}ms；改动自动保存，采集线程下一帧生效。",
                         tuned.bar_count,
@@ -300,12 +328,12 @@ pub(crate) fn spectrum_tuning_page(
     ));
     toolbar = toolbar.child(tool_button(
         if paused { "▶ 继续预览" } else { "⏸ 暂停预览" }.to_string(),
-        paused,
+        if paused { ToolButtonState::Active } else { ToolButtonState::Inactive },
         cx,
-        |_, _, _, cx| {
+        |_, _, cx| {
             let next = !PREVIEW_PAUSED.load(Ordering::Relaxed);
             if next {
-                *FROZEN_BARS.lock().unwrap() = crate::spectrum::bars();
+                *FROZEN_BARS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = crate::spectrum::bars();
             }
             PREVIEW_PAUSED.store(next, Ordering::Relaxed);
             cx.notify();
@@ -313,9 +341,9 @@ pub(crate) fn spectrum_tuning_page(
     ));
     toolbar = toolbar.child(tool_button(
         if comparing { "对比中：默认" } else { "对比默认外观" }.to_string(),
-        comparing,
+        if comparing { ToolButtonState::Active } else { ToolButtonState::Inactive },
         cx,
-        |_, _, _, cx| {
+        |_, _, cx| {
             let next = !COMPARE_DEFAULT.load(Ordering::Relaxed);
             COMPARE_DEFAULT.store(next, Ordering::Relaxed);
             cx.notify();
@@ -323,9 +351,9 @@ pub(crate) fn spectrum_tuning_page(
     ));
     toolbar = toolbar.child(tool_button(
         "重置全部".to_string(),
-        false,
+        ToolButtonState::Inactive,
         cx,
-        |this, _, window, cx| {
+        |this, window, cx| {
             crate::config::reset_spectrum_tuning();
             this.sync_spectrum_controls(window, cx);
             cx.notify();
@@ -336,8 +364,8 @@ pub(crate) fn spectrum_tuning_page(
             .flex_1()
             .min_w_0()
             .text_align(TextAlign::Right)
-            .text_size(px(10.5))
-            .text_color(rgb(TEXT_SUB))
+            .text_size(px(11.0))
+            .text_color(rgb(c.text_sub))
             .child(crate::i18n::text("提示：悬停标签可查看参数说明，点击“重置”只恢复该项。")),
     );
     header = header.child(toolbar);
@@ -346,7 +374,7 @@ pub(crate) fn spectrum_tuning_page(
 
     // ===== 实时柱状预览（暂停时冻结，对比时使用默认外观参数） =====
     let bars = if paused {
-        FROZEN_BARS.lock().unwrap().clone()
+        FROZEN_BARS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
     } else {
         crate::spectrum::bars()
     };
@@ -364,7 +392,7 @@ pub(crate) fn spectrum_tuning_page(
     } else {
         ((tuned.bar_opacity.clamp(0.0, 1.0) * 255.0) as u32).max(0x33)
     };
-    let bar_color = (TEXT_MAIN << 8) | alpha;
+    let bar_color = (c.text_main << 8) | alpha;
     let preview_values = bars.clone();
     let preview = gpui::canvas(
         move |_, _, _| {},
@@ -394,7 +422,7 @@ pub(crate) fn spectrum_tuning_page(
     .h(px(132.0))
     .w_full()
     .rounded(px(6.0))
-    .bg(rgb(0x141414));
+    .bg(rgb(c.bg));
     col = col.child(
         card()
             .p_3()
@@ -413,20 +441,20 @@ pub(crate) fn spectrum_tuning_page(
                             .py_0p5()
                             .rounded(px(99.0))
                             .border_1()
-                            .border_color(rgba((CARD_BORDER << 8) | 0xFF))
-                            .bg(rgb(0x1C1C1C))
-                            .text_size(px(10.5))
+                            .border_color(rgba((c.card_border << 8) | 0xFF))
+                            .bg(rgba(c.selected_bg))
+                            .text_size(px(11.0))
                             .text_color(rgb(if paused || comparing {
-                                0xFFCC66
+                                c.toggle_on
                             } else {
-                                TEXT_SUB
+                                c.text_sub
                             }))
                             .child(badge),
                     )
                     .child(
                         gpui::div()
-                            .text_size(px(10.5))
-                            .text_color(rgb(TEXT_SUB))
+                            .text_size(px(11.0))
+                            .text_color(rgb(c.text_sub))
                             .child(crate::i18n::text(format!(
                                 "{} 条 · 峰值 {:.2}",
                                 bars.len(),
@@ -465,7 +493,7 @@ pub(crate) fn spectrum_tuning_page(
                     .flex_none()
                     .h(px(6.0))
                     .rounded_full()
-                    .bg(if modified { rgb(0xFFCC66) } else { rgb(0x303030) }),
+                    .bg(if modified { rgb(c.toggle_on) } else { rgb(c.card_border) }),
             )
             .child(
                 gpui::div()
@@ -476,14 +504,14 @@ pub(crate) fn spectrum_tuning_page(
                     .gap_0p5()
                     .child(
                         gpui::div()
-                            .text_size(px(11.5))
-                            .text_color(rgb(TEXT_MAIN))
+                            .text_size(px(12.0))
+                            .text_color(rgb(c.text_main))
                             .child(param.label().to_string()),
                     )
                     .child(
                         gpui::div()
-                            .text_size(px(10.0))
-                            .text_color(rgb(TEXT_SUB))
+                            .text_size(px(11.0))
+                            .text_color(rgb(c.text_sub))
                             .child(description(*param)),
                     ),
             )
@@ -493,18 +521,18 @@ pub(crate) fn spectrum_tuning_page(
                     .min_w(px(100.0))
                     .child(
                         this.spectrum_control(idx)
-                            .bg(rgb(0x454545))
+                            .bg(rgb(0x52525B))
                             .text_color(rgb(0xFFFFFF))
                             .w_full(),
                     ),
             )
             .child(
                 gpui::div()
-                    .w(px(76.0))
+                    .w(px(58.0))
                     .flex_none()
                     .text_align(TextAlign::Right)
                     .text_size(px(11.0))
-                    .text_color(if modified { rgb(0x64A8F0) } else { rgb(TEXT_SUB) })
+                    .text_color(if modified { rgb(c.toggle_on) } else { rgb(c.text_sub) })
                     .child(format_value(*param, value)),
             );
         row = if modified {
@@ -512,19 +540,30 @@ pub(crate) fn spectrum_tuning_page(
                 gpui::div()
                     .w(px(36.0))
                     .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .min_h(px(28.0))
                     .py_0p5()
                     .rounded(px(4.0))
                     .border_1()
-                    .border_color(rgba((CARD_BORDER << 8) | 0xFF))
+                    .border_color(rgba((c.card_border << 8) | 0xFF))
                     .text_align(TextAlign::Center)
-                    .text_size(px(10.0))
-                    .text_color(rgb(TEXT_SUB))
-                    .hover(|s| s.bg(rgb(0x3F3F3F)).text_color(rgb(TEXT_MAIN)))
+                    .text_size(px(11.0))
+                    .text_color(rgb(c.text_sub))
+                    .hover(|s| s.bg(rgba(c.sidebar_item_hover)).text_color(rgb(c.text_main)))
+                    .cursor_pointer()
                     .id(gpui_kit::SharedString::new(format!("spectrum-reset-{p:?}"))).tab_index(0).focus_visible(|s| s.border_1().border_color(crate::settings::focus_color())).on_click(
                         cx.listener(move |this, _, window, cx| {
                             reset_one(p, this, window, cx)
                         }),
                     )
+                    .on_key_down(cx.listener(move |this, ev: &gpui::KeyDownEvent, window, cx| {
+                        if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                            window.prevent_default();
+                            reset_one(p, this, window, cx);
+                        }
+                    }))
                     .child(crate::i18n::text("重置")),
             )
         } else {
@@ -541,6 +580,7 @@ pub(crate) fn spectrum_tuning_page(
 
 /// 单个参数分组卡片：标题 + 说明 + 参数行。
 fn group_card(group: &str, rows: Vec<gpui::AnyElement>) -> gpui::AnyElement {
+    let c = crate::settings::colors();
     let mut card = card()
         .p_3()
         .flex()
@@ -555,13 +595,13 @@ fn group_card(group: &str, rows: Vec<gpui::AnyElement>) -> gpui::AnyElement {
                 .child(
                     gpui::div()
                         .text_size(px(12.0))
-                        .text_color(rgb(TEXT_MAIN))
+                        .text_color(rgb(c.text_main))
                         .child(group.to_string()),
                 )
                 .child(
                     gpui::div()
-                        .text_size(px(10.5))
-                        .text_color(rgb(TEXT_SUB))
+                        .text_size(px(11.0))
+                        .text_color(rgb(c.text_sub))
                         .child(group_description(group)),
                 ),
         );

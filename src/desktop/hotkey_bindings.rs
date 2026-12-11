@@ -125,7 +125,7 @@ pub fn parse_binding(text: &str) -> Option<HotkeyBinding> {
                 }
                 let bytes = upper.as_bytes();
                 if bytes.len() == 1 && bytes[0].is_ascii_alphanumeric() {
-                    key = Some(bytes[0] as u32);
+                    key = Some(u32::from(bytes[0]));
                 } else {
                     let number = upper.strip_prefix('F')?;
                     let n = number.parse::<u32>().ok()?;

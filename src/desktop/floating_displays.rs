@@ -13,15 +13,18 @@ pub(crate) struct Display {
 }
 
 pub(crate) fn connected() -> Vec<Display> {
+    // SAFETY: `data` carries the `&mut Vec<Display>` that connected() cast into LPARAM, and EnumDisplayMonitors runs this callback synchronously while that vector is still alive and exclusively borrowed.
     unsafe extern "system" fn collect(
         monitor: HMONITOR,
         _: HDC,
         _: *mut RECT,
         data: LPARAM,
     ) -> BOOL {
+        // SAFETY: `data` was produced from a live `&mut Vec<Display>` in connected() and the enumeration is synchronous, so the pointer stays valid, aligned and unaliased for the whole callback.
         let displays = unsafe { &mut *(data.0 as *mut Vec<Display>) };
         let mut info = MONITORINFOEXW::default();
         info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        // SAFETY: `monitor` is a handle supplied by EnumDisplayMonitors and `info` is a local MONITORINFOEXW whose cbSize was set to its full size, which is exactly what the API fills in.
         if unsafe { GetMonitorInfoW(monitor, &mut info.monitorInfo) }.as_bool() {
             let id = String::from_utf16_lossy(&info.szDevice)
                 .trim_end_matches('\0')
@@ -38,6 +41,7 @@ pub(crate) fn connected() -> Vec<Display> {
         BOOL(1)
     }
     let mut displays = Vec::<Display>::new();
+    // SAFETY: `displays` is a stack local that outlives this synchronous enumeration, its address is passed as the LPARAM, and collect is a valid extern callback for the duration of the call.
     unsafe {
         let _ = EnumDisplayMonitors(
             None,

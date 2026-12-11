@@ -79,6 +79,7 @@ const CLASS_NAME: &str = "tlr-hotkey-msg";
 /// 句柄以 usize 保存，避免 windows-rs HWND（裸指针）无法满足静态 Sync。
 static HOTKEY_HWND: OnceLock<usize> = OnceLock::new();
 
+// SAFETY: A window procedure registered for our own class; the system passes a live HWND plus the message words, which are forwarded unchanged to DefWindowProcW after the WM_HOTKEY branch.
 unsafe extern "system" fn hotkey_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == WM_HOTKEY && wparam.0 != 0 {
         if let Some(action) = MediaHotkeyAction::from_id(wparam.0 as i32) {
@@ -164,6 +165,7 @@ pub fn install() -> anyhow::Result<()> {
     let hwnd = if let Some(raw) = HOTKEY_HWND.get() {
         HWND(*raw as *mut std::ffi::c_void)
     } else {
+        // SAFETY: The block registers a class from a fully initialized stack WNDCLASSW and creates one message-only window, and every pointer handed to Win32 points at locals or statics that outlive each call.
         unsafe {
             let hinstance = GetModuleHandleW(None)?;
             let class_name = HSTRING::from(CLASS_NAME);
@@ -196,6 +198,7 @@ pub fn install() -> anyhow::Result<()> {
         }
     };
 
+    // SAFETY: hwnd is the message window created or cached just above and lives for the process lifetime, so UnregisterHotKey and RegisterHotKey always receive a valid handle and take only scalar arguments.
     unsafe {
         for action in MediaHotkeyAction::ALL {
             let _ = UnregisterHotKey(Some(hwnd), action.id());
@@ -215,6 +218,7 @@ pub fn install() -> anyhow::Result<()> {
 }
 
 fn register(hwnd: HWND, action: MediaHotkeyAction, binding: HotkeyBinding) -> anyhow::Result<()> {
+    // SAFETY: hwnd is the caller's live message window and the id, modifiers and virtual key are plain integers, so RegisterHotKey only records process-wide state and errors become anyhow errors via map_err.
     unsafe {
         RegisterHotKey(
             Some(hwnd),
@@ -259,7 +263,7 @@ mod tests {
         for (_, binding, label) in default_bindings() {
             assert_eq!(parse_binding(label), Some(binding), "binding label: {label}");
         }
-        assert_eq!(parse_binding("Alt+Shift+9"), Some(HotkeyBinding::alt_shift(b'9' as u32)));
+        assert_eq!(parse_binding("Alt+Shift+9"), Some(HotkeyBinding::alt_shift(u32::from(b'9'))));
         assert_eq!(parse_binding("Alt"), None);
     }
 

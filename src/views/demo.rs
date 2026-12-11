@@ -7,6 +7,14 @@ use gpui_kit::RenderImage;
 
 enum DemoCommand { Play(bool, u64), Stop, Wake }
 
+/// 演示视图是否落在可视区内：区内才允许解码呈现当前帧。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ViewportPresence { InViewport, OutOfViewport }
+
+/// 演示播放器可见性：可见时唤醒工作线程继续解码。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Visibility { Visible, Hidden }
+
 pub struct DemoPlayer {
     commands: Sender<DemoCommand>,
     latest: Arc<Mutex<Option<(u64, image::Frame)>>>,
@@ -20,6 +28,7 @@ pub struct DemoPlayer {
 }
 impl DemoPlayer {
     pub fn new() -> Self {
+        // ohmyrust:allow UNBOUNDED_CHANNEL reason="演示命令仅由设置页低频切换/重播下发且工作线程顺序消费，无界可避免 UI 线程发送阻塞"
         let (commands, rx) = mpsc::channel();
         let latest = Arc::new(Mutex::new(None));
         let output = latest.clone();
@@ -56,11 +65,11 @@ impl DemoPlayer {
                     }
                     let Some(Ok(frame)) = frames.next() else { break; };
                     let (num, den) = frame.delay().numer_denom_ms();
-                    let delay = Duration::from_millis((num as u64 / den.max(1) as u64).max(10));
+                    let delay = Duration::from_millis((u64::from(num) / u64::from(den.max(1))).max(10));
                     // RenderImage expects BGRA, while the image decoder emits RGBA.
                     let mut buffer = frame.into_buffer();
                     for pixel in buffer.pixels_mut() { pixel.0.swap(0, 2); }
-                    *output.lock().unwrap() = Some((generation, image::Frame::new(buffer)));
+                    *output.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((generation, image::Frame::new(buffer)));
                     match rx.recv_timeout(delay) {
                         Ok(DemoCommand::Wake) => {}
                         Ok(cmd) => { pending = Some(cmd); continue 'player; }
@@ -80,8 +89,8 @@ impl DemoPlayer {
         true
     }
 
-    fn should_present(&self, window: &gpui_kit::Window, in_viewport: bool) -> bool {
-        self.active.is_some() && window.is_visible() && in_viewport
+    fn should_present(&self, window: &gpui_kit::Window, in_viewport: ViewportPresence) -> bool {
+        self.active.is_some() && window.is_visible() && matches!(in_viewport, ViewportPresence::InViewport)
     }
 
     fn preview_image(&self) -> Option<Arc<RenderImage>> { self.image.clone() }
@@ -89,13 +98,20 @@ impl DemoPlayer {
         self.generation = self.generation.wrapping_add(1);
         self.generation_shared.store(self.generation, Ordering::Relaxed);
         self.finished.store(self.active.is_none(), Ordering::Relaxed);
-        self.latest.lock().unwrap().take();
+        self.latest.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
         if let Some(old) = self.image.take() { self.expired.push(old); }
         let command = self.active.map(|mode| DemoCommand::Play(mode, self.generation)).unwrap_or(DemoCommand::Stop);
-        let _ = self.commands.send(command);
+        if let Err(error) = self.commands.send(command) {
+            crate::log_warn!("demo playback worker is gone; command dropped: {error}");
+        }
     }
-    fn set_visible(&self, visible: bool) {
-        if self.visible.swap(visible, Ordering::Relaxed) != visible { let _ = self.commands.send(DemoCommand::Wake); }
+    fn set_visible(&self, visible: Visibility) {
+        let visible = matches!(visible, Visibility::Visible);
+        if self.visible.swap(visible, Ordering::Relaxed) != visible {
+            if let Err(error) = self.commands.send(DemoCommand::Wake) {
+                crate::log_warn!("demo playback worker is gone; visibility change dropped: {error}");
+            }
+        }
     }
     fn release_gpu(&self, window: &mut gpui_kit::Window) {
         // Retain one CPU frame so visibility restoration can reupload it without
@@ -106,10 +122,10 @@ impl DemoPlayer {
         for old in self.expired.drain(..) { let _ = window.drop_image(old); }
     }
     pub fn poll(&self) -> bool {
-        self.latest.lock().unwrap().as_ref().is_some_and(|(generation, _)| *generation == self.generation)
+        self.latest.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_ref().is_some_and(|(generation, _)| *generation == self.generation)
     }
     pub fn present(&mut self, window: &mut gpui_kit::Window) {
-        if let Some((generation, frame)) = self.latest.lock().unwrap().take() {
+        if let Some((generation, frame)) = self.latest.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take() {
             if generation == self.generation {
                 if let Some(old) = self.image.replace(Arc::new(RenderImage::new(vec![frame]))) { let _ = window.drop_image(old); }
             }
@@ -143,10 +159,13 @@ impl DemoView {
         cx.notify();
     }
     fn sync_visibility(&mut self, window: &mut gpui_kit::Window, cx: &mut Context<Self>) {
-        let visible = self.player.should_present(window, self.viewport_visible.get());
-        self.player.set_visible(visible);
-        if visible {
+        let visible = self.player.should_present(window, if self.viewport_visible.get() { ViewportPresence::InViewport } else { ViewportPresence::OutOfViewport });
+        self.player.set_visible(if visible { Visibility::Visible } else { Visibility::Hidden });
+        if visible && !crate::motion::reduces_motion(cx) {
             if self.pump.is_none() && !self.player.finished.load(Ordering::Relaxed) { self.start_pump(cx); }
+        } else if visible {
+            // reduced：不泵动、停在首帧（不释放 GPU 首帧，等待后续帧由 render 的 present 落地）。
+            self.pump.take();
         } else {
             self.pump.take();
             self.player.release_gpu(window);
@@ -157,6 +176,7 @@ impl DemoView {
         self.pump = Some(cx.spawn(async move |entity, cx| loop {
             cx.background_executor().timer(Duration::from_millis(33)).await;
             let keep_running = entity.update(cx, |view, cx| {
+                if crate::motion::reduces_motion(cx) { view.pump.take(); return false; }
                 if view.player.poll() { cx.notify(); }
                 if view.player.finished.load(Ordering::Relaxed) { view.pump.take(); false } else { true }
             });
@@ -166,7 +186,7 @@ impl DemoView {
 }
 impl Render for DemoView {
     fn render(&mut self, window: &mut gpui_kit::Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let visible = self.player.should_present(window, self.viewport_visible.get());
+        let visible = self.player.should_present(window, if self.viewport_visible.get() { ViewportPresence::InViewport } else { ViewportPresence::OutOfViewport });
         if visible { self.player.present(window); }
         self.player.release_expired(window);
         let observed = self.viewport_visible.clone();

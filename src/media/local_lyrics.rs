@@ -20,7 +20,7 @@ pub enum LocalLyricKind {
 #[derive(Debug, Clone)]
 pub struct LocalLyricFile {
     pub path: PathBuf,
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "kept on the public file record so callers can tell lrc and txt sources apart")]
     pub kind: LocalLyricKind,
 }
 

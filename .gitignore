@@ -1,3 +1,6 @@
 /target
 *.log
 publish/
+# ohmyrust 项目记忆（豁免等决策）入库共享，验证收据仅本地保留
+.ohmyrust/*
+!.ohmyrust/project.json

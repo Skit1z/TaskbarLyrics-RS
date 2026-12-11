@@ -14,7 +14,7 @@ use gpui_kit::{
     ParentElement, Styled, TextAlign,
 };
 
-use crate::settings::{self, SettingsWindow};
+use crate::settings::{self, SettingsWindow, SwitchState};
 
 // ============================================================================
 // 页内快照：外观字段读取持久配置，折叠与演示字段仅属于当前会话
@@ -58,7 +58,7 @@ fn local_state() -> &'static Mutex<LocalAppearance> {
 }
 
 fn local_read() -> LocalAppearance {
-    let mut state = *local_state().lock().unwrap();
+    let mut state = *local_state().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     crate::config::peek(|c| {
         let a = &c.appearance;
         state.x_anchor = a.x_anchor; state.y_anchor = a.y_anchor;
@@ -73,7 +73,7 @@ fn local_read() -> LocalAppearance {
 fn local_write(f: impl FnOnce(&mut LocalAppearance)) {
     let mut state = local_read();
     f(&mut state);
-    *local_state().lock().unwrap() = state;
+    *local_state().lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = state;
     crate::config::with(false, |c| {
         c.appearance = crate::config::Appearance { x_anchor: state.x_anchor, y_anchor: state.y_anchor,
             blur: state.blur, brightness: state.brightness, opacity: state.opacity,
@@ -165,13 +165,13 @@ fn metric(label: &'static str, value: String) -> gpui_kit::AnyElement {
         .whitespace_nowrap()
         .child(
             div()
-                .text_size(px(10.5))
+                .text_size(px(11.0))
                 .text_color(rgb(c.text_sub))
                 .child(crate::i18n::text(label)),
         )
         .child(
             div()
-                .text_size(px(10.5))
+                .text_size(px(11.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(c.text_main))
                 .child(value),
@@ -179,9 +179,9 @@ fn metric(label: &'static str, value: String) -> gpui_kit::AnyElement {
         .into_any_element()
 }
 
-fn switch_row(label: &'static str, desc: &'static str, on: bool, cx: &mut Context<SettingsWindow>, on_toggle: Arc<dyn Fn() + Send + Sync>) -> gpui_kit::AnyElement {
+fn switch_row(label: &'static str, desc: &'static str, state: SwitchState, cx: &mut Context<SettingsWindow>, on_toggle: Arc<dyn Fn() + Send + Sync>) -> gpui_kit::AnyElement {
     setting_row(label, desc,
-        Switch::new(gpui_kit::SharedString::new(format!("appearance-switch-{label}"))).checked(on).accessibility_label(crate::i18n::text(label))
+        Switch::new(gpui_kit::SharedString::new(format!("appearance-switch-{label}"))).checked(state.is_on()).accessibility_label(crate::i18n::text(label))
             .on_change(cx.listener(move |_, _, _, cx| {on_toggle(); cx.notify();})).into_any_element())
 }
 
@@ -208,25 +208,18 @@ where
         .border_color(rgb(c.card_border));
     for (display, value) in options {
         let selected = current == &value;
-        let value = value.clone();
         let on_select = on_select.clone();
-        group = group.child(
-            div()
-                .px_2()
-                .py_1()
-                .rounded(px(5.0))
-                .text_size(px(11.0))
-                .text_color(rgb(c.text_main))
-                .when(selected, |s| s.bg(rgba(c.sidebar_item_active)).shadow_sm())
-                .when(!selected, |s| s.hover(|s| s.bg(rgba(c.sidebar_item_hover))))
-                .id(gpui_kit::SharedString::new(format!("appearance-segment-{label}-{display}"))).tab_index(0).focus_visible(|s| s.border_1().border_color(crate::settings::focus_color())).on_click(
-                    cx.listener(move |_, _, _, cx| {
-                        on_select(value.clone());
-                        cx.notify();
-                    }),
-                )
-                .child(crate::i18n::text(display)),
-        );
+        group = group.child(super::selectable_item(
+            format!("appearance-segment-{label}-{display}"),
+            crate::i18n::text(display),
+            if selected { super::RadioMark::Selected } else { super::RadioMark::Unselected },
+            super::ItemBorder::Borderless,
+            cx,
+            move |_, _, cx| {
+                on_select(value.clone());
+                cx.notify();
+            },
+        ));
     }
     setting_row(label, desc, group.into_any_element())
 }
@@ -273,33 +266,50 @@ fn slider_row(
                     .flex_none()
                     .w(px(58.0))
                     .text_align(TextAlign::Right)
-                    .text_size(px(11.5))
+                    .text_size(px(12.0))
                     .child(value),
             )
             .into_any_element(),
     )
 }
 
+/// 折叠区标题的展开状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SectionState {
+    Expanded,
+    Collapsed,
+}
+
 fn collapsed_header(
     title: &'static str,
     summary: String,
-    open: bool,
+    state: SectionState,
     cx: &mut Context<SettingsWindow>,
     on_toggle: Arc<dyn Fn() + Send + Sync>,
 ) -> gpui_kit::AnyElement {
     let c = settings::colors();
+    let click_toggle = on_toggle.clone();
+    let key_toggle = on_toggle;
     div()
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
         .cursor_pointer()
-        .id(gpui_kit::SharedString::new(format!("appearance-section-{title}"))).tab_index(0).focus_visible(|s| s.border_1().border_color(crate::settings::focus_color())).on_click(
+        .id(gpui_kit::SharedString::new(format!("appearance-section-{title}"))).tab_index(0).focus_visible(|s| s.border_1().border_color(crate::settings::focus_color()))
+        .on_click(
             cx.listener(move |_, _, _, cx| {
-                on_toggle();
+                click_toggle();
                 cx.notify();
             }),
         )
+        .on_key_down(cx.listener(move |_, ev: &gpui_kit::KeyDownEvent, window, cx| {
+            if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                window.prevent_default();
+                key_toggle();
+                cx.notify();
+            }
+        }))
         .child(
             div()
                 .flex()
@@ -308,7 +318,7 @@ fn collapsed_header(
                 .child(div().text_size(px(12.0)).child(crate::i18n::text(title)))
                 .child(
                     div()
-                        .text_size(px(10.5))
+                        .text_size(px(11.0))
                         .text_color(rgb(c.text_sub))
                         .child(summary),
                 ),
@@ -317,7 +327,7 @@ fn collapsed_header(
             div()
                 .text_size(px(11.0))
                 .text_color(rgb(c.text_sub))
-                .child(if open { "⌃" } else { "⌄" }.to_string()),
+                .child(if state == SectionState::Expanded { "⌃" } else { "⌄" }.to_string()),
         )
         .into_any_element()
 }
@@ -350,8 +360,9 @@ pub(crate) fn appearance_page(
     let cfg = crate::config::peek(|c| c.clone());
     let local = local_read();
     // 原版 settings.css：视口 <1100px 时模式演示与设置列改为单列，<720px 时行/模式卡片再堆叠。
-    let display_narrow = this.viewport_width() <= 1100.0;
-    let page_narrow = this.viewport_width() <= 720.0;
+    // 内容宽口径：1100 - 220（侧栏）- 56（横向内边距）= 824；720 与全局窄布局阈值一致。
+    let display_narrow = this.content_width() < 824.0;
+    let page_narrow = this.content_width() < settings::LAYOUT_NARROW_CONTENT;
     let sliders = this.appearance_controls(cx, build_appearance_controls);
     let layout_scale = cfg.layout_scale_percent();
     this.sync_overlay_scale(layout_scale as f32, window, cx);
@@ -413,6 +424,7 @@ pub(crate) fn appearance_page(
                          cx: &mut Context<SettingsWindow>,
                          on_select: Arc<dyn Fn() + Send + Sync>| {
         let invoke = on_select.clone();
+        let key_select = on_select.clone();
         let owner = cx.weak_entity();
         let taskbar = badge == "任务栏";
         let mut diagram = div()
@@ -507,6 +519,13 @@ pub(crate) fn appearance_page(
                     cx.notify();
                 }),
             )
+            .on_key_down(cx.listener(move |_, ev: &gpui_kit::KeyDownEvent, window, cx| {
+                if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                    window.prevent_default();
+                    key_select();
+                    cx.notify();
+                }
+            }))
             .child(diagram)
             .child(
                 div()
@@ -530,28 +549,7 @@ pub(crate) fn appearance_page(
                             .child(crate::i18n::text(desc)),
                     ),
             )
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(16.0))
-                    .h(px(16.0))
-                    .rounded_full()
-                    .border_1()
-                    .border_color(if selected {
-                        rgba(c.toggle_on << 8 | 0xFF)
-                    } else {
-                        rgba(c.text_sub << 8 | 0xCC)
-                    })
-                    .when(selected, |dot| {
-                        dot.bg(rgb(c.toggle_on)).flex().items_center().justify_center().child(
-                            div()
-                                .w(px(6.0))
-                                .h(px(6.0))
-                                .rounded_full()
-                                .bg(rgb(c.card_bg)),
-                        )
-                    }),
-            )
+            .child(super::radio_dot(if selected { super::RadioMark::Selected } else { super::RadioMark::Unselected }))
     };
 
     // 左侧设置列固定宽度：窗口横向缩放时只让右侧「模式演示」吸收宽度变化，
@@ -581,7 +579,7 @@ pub(crate) fn appearance_page(
                         .gap_2()
                         .child(
                             div()
-                                .text_size(px(10.5))
+                                .text_size(px(11.0))
                                 .text_color(rgb(c.text_sub))
                                 .child(crate::i18n::text("模式设置分别保留")),
                         )
@@ -652,7 +650,7 @@ pub(crate) fn appearance_page(
     // 尺寸
     let mut size_card = card_base().flex().flex_col().gap_2().child(
         div()
-            .text_size(px(12.5))
+            .text_size(px(13.0))
             .child(crate::i18n::text("尺寸")),
     );
     if !cfg.floating_mode {
@@ -672,7 +670,7 @@ pub(crate) fn appearance_page(
                         .child(div().text_size(px(12.0)).child(crate::i18n::text("窗口长度")))
                         .child(
                             div()
-                                .text_size(px(10.5))
+                                .text_size(px(11.0))
                                 .text_color(rgb(c.text_sub))
                                 .child(crate::i18n::text("横向任务栏调整宽度")),
                         ),
@@ -722,7 +720,7 @@ pub(crate) fn appearance_page(
                     .child(div().text_size(px(12.0)).child(crate::i18n::text("整体缩放")))
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(px(11.0))
                             .text_color(rgb(c.text_sub))
                             .child(crate::i18n::text("字号、封面与间距同步缩放")),
                     ),
@@ -810,10 +808,10 @@ pub(crate) fn appearance_page(
                     .flex()
                     .flex_col()
                     .gap_0p5()
-                    .child(div().text_size(px(11.5)).child(crate::i18n::text("高级尺寸微调")))
+                    .child(div().text_size(px(12.0)).child(crate::i18n::text("高级尺寸微调")))
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(px(11.0))
                             .text_color(rgb(c.text_sub))
                             .child(crate::i18n::text("字号 14 / 封面 34 / 间距 8；在整体缩放前生效")),
                     ),
@@ -856,7 +854,7 @@ pub(crate) fn appearance_page(
                             .child(div().text_size(px(12.0)).child(crate::i18n::text("基础封面间距")))
                             .child(
                                 div()
-                                    .text_size(px(10.5))
+                                    .text_size(px(11.0))
                                     .text_color(rgb(c.text_sub))
                                     .child(crate::i18n::text("缩放前封面与歌词的距离")),
                             ),
@@ -892,12 +890,12 @@ pub(crate) fn appearance_page(
         .flex()
         .flex_col()
         .gap_1()
-        .child(div().text_size(px(12.5)).child(crate::i18n::text("位置")));
+        .child(div().text_size(px(13.0)).child(crate::i18n::text("位置")));
     if !cfg.floating_mode {
         position_card = position_card.child(switch_row(
             "自动避让任务栏图标",
             "歌词自动避开任务栏已占用区域",
-            cfg.taskbar_avoidance_enabled,
+            if cfg.taskbar_avoidance_enabled { SwitchState::On } else { SwitchState::Off },
             cx,
             Arc::new(|| {
                 crate::config::with(true, |cfg| {
@@ -921,7 +919,7 @@ pub(crate) fn appearance_page(
     if cfg.floating_mode {
         position_card = position_card.child(
             div()
-                .text_size(px(10.5))
+                .text_size(px(11.0))
                 .text_color(rgb(c.text_sub))
                 .child(crate::i18n::text("悬浮窗口按住歌词区拖动摆放，位置自动记住。")),
         );
@@ -933,15 +931,15 @@ pub(crate) fn appearance_page(
         .flex()
         .flex_col()
         .gap_1()
-        .child(div().text_size(px(12.5)).child(crate::i18n::text("播放控制面板")));
+        .child(div().text_size(px(13.0)).child(crate::i18n::text("播放控制面板")));
     if cfg.floating_mode {
         use crate::config::FloatingWindowLayer;
         panel_card = panel_card
-            .child(switch_row("启用播放控制面板", "悬停时显示播放控件。", cfg.enable_floating_control_panel, cx,
+            .child(switch_row("启用播放控制面板", "悬停时显示播放控件。", if cfg.enable_floating_control_panel { SwitchState::On } else { SwitchState::Off }, cx,
                 Arc::new(|| crate::config::with(false, |c| c.enable_floating_control_panel = !c.enable_floating_control_panel))))
-            .child(switch_row("锁定悬浮窗口", "锁定后鼠标可穿透歌词区域。", cfg.floating_locked, cx,
+            .child(switch_row("锁定悬浮窗口", "锁定后鼠标可穿透歌词区域。", if cfg.floating_locked { SwitchState::On } else { SwitchState::Off }, cx,
                 Arc::new(|| crate::config::with(false, |c| c.floating_locked = !c.floating_locked))))
-            .child(switch_row("始终显示悬浮背景", "收起播放控件后也保留背景。", cfg.show_floating_background, cx,
+            .child(switch_row("始终显示悬浮背景", "收起播放控件后也保留背景。", if cfg.show_floating_background { SwitchState::On } else { SwitchState::Off }, cx,
                 Arc::new(|| crate::config::with(false, |c| c.show_floating_background = !c.show_floating_background))))
             .child(setting_row("悬浮窗口层级", "选择悬浮歌词覆盖的窗口范围。", super::choice(
                 "悬浮窗口层级",
@@ -962,7 +960,7 @@ pub(crate) fn appearance_page(
         panel_card = panel_card.child(switch_row(
             "启用播放控制面板",
             "点击或悬停歌词时展开播放控制",
-            cfg.enable_control_panel,
+            if cfg.enable_control_panel { SwitchState::On } else { SwitchState::Off },
             cx,
             Arc::new(|| {
                 crate::config::with(false, |cfg| {
@@ -991,45 +989,25 @@ pub(crate) fn appearance_page(
             ("封面", cover_trigger, true),
             ("歌词", lyrics_trigger, false),
         ] {
-            chips = chips.child(
-                div()
-                    .px_3()
-                    .py_1()
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(if checked {
-                        rgba(c.text_main << 8 | 0xFF)
-                    } else {
-                        rgba(c.card_border << 8 | 0xFF)
-                    })
-                    .bg(if checked {
-                        rgba(c.selected_bg)
-                    } else {
-                        rgba(0x00000000)
-                    })
-                    .text_size(px(11.0))
-                    .text_color(if checked {
-                        rgb(c.text_main)
-                    } else {
-                        rgb(c.text_sub)
-                    })
-                    .cursor_pointer()
-                    .id(gpui_kit::SharedString::new(format!("panel-trigger-{is_cover}"))).tab_index(0).focus_visible(|s| s.border_1().border_color(crate::settings::focus_color())).on_click(
-                        cx.listener(move |_, _, _, cx| {
-                            crate::config::with(false, |cfg| {
-                                if is_cover {
-                                    cfg.control_panel_trigger_cover = !cfg.control_panel_trigger_cover;
-                                } else {
-                                    cfg.control_panel_trigger_lyrics =
-                                        !cfg.control_panel_trigger_lyrics;
-                                }
-                                cfg.normalize_control_panel_triggers();
-                            });
-                            cx.notify();
-                        }),
-                    )
-                    .child(format!("{}  {}", if checked { "☑" } else { "☐" }, label)),
-            );
+            chips = chips.child(super::selectable_item(
+                format!("panel-trigger-{is_cover}"),
+                format!("{}  {}", if checked { "☑" } else { "☐" }, label),
+                if checked { super::RadioMark::Selected } else { super::RadioMark::Unselected },
+                super::ItemBorder::Bordered,
+                cx,
+                move |_, _, cx| {
+                    crate::config::with(false, |cfg| {
+                        if is_cover {
+                            cfg.control_panel_trigger_cover = !cfg.control_panel_trigger_cover;
+                        } else {
+                            cfg.control_panel_trigger_lyrics =
+                                !cfg.control_panel_trigger_lyrics;
+                        }
+                        cfg.normalize_control_panel_triggers();
+                    });
+                    cx.notify();
+                },
+            ));
         }
         panel_card = panel_card.child(setting_row(
             "触发区域",
@@ -1066,7 +1044,7 @@ pub(crate) fn appearance_page(
             if cfg.show_background { "开" } else { "关" },
             if cfg.show_border { "开" } else { "关" }
         ),
-        local.background_open,
+        if local.background_open { SectionState::Expanded } else { SectionState::Collapsed },
         cx,
         Arc::new(|| local_write(|l| l.background_open = !l.background_open)),
     ));
@@ -1075,7 +1053,7 @@ pub(crate) fn appearance_page(
             .child(switch_row(
                 "显示背景",
                 "歌词区域加半透明底色面板",
-                cfg.show_background,
+                if cfg.show_background { SwitchState::On } else { SwitchState::Off },
                 cx,
                 Arc::new(|| {
                     crate::config::with(true, |cfg| cfg.show_background = !cfg.show_background)
@@ -1090,7 +1068,7 @@ pub(crate) fn appearance_page(
             .child(switch_row(
                 "显示边框",
                 "歌词区域加 1px 描边",
-                cfg.show_border,
+                if cfg.show_border { SwitchState::On } else { SwitchState::Off },
                 cx,
                 Arc::new(|| {
                     crate::config::with(true, |cfg| cfg.show_border = !cfg.show_border)
@@ -1112,9 +1090,15 @@ pub(crate) fn appearance_page(
             .child(div().text_size(px(12.0)).child(crate::i18n::text(if cfg.floating_mode { "悬浮窗口" } else { "任务栏嵌入" })))
             .child(div().id("demo-replay").cursor_pointer().px_2().py_1().rounded(px(6.0)).border_1()
                 .border_color(rgba(c.card_border << 8 | 0xFF)).text_size(px(11.0)).child(crate::i18n::text("⟳ 重播演示"))
-                .tab_index(0).focus_visible(|s| s.border_1().border_color(crate::settings::focus_color())).on_click( cx.listener(|this, _, window, cx| { this.replay_demo(window, cx); }))))
+                .tab_index(0).focus_visible(|s| s.border_1().border_color(crate::settings::focus_color())).on_click( cx.listener(|this, _, window, cx| { this.replay_demo(window, cx); }))
+                .on_key_down(cx.listener(|this, ev: &gpui_kit::KeyDownEvent, window, cx| {
+                    if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                        window.prevent_default();
+                        this.replay_demo(window, cx);
+                    }
+                })))
         .child(div().text_size(px(11.0)).text_color(rgb(c.text_sub))
-            .child(crate::i18n::text("打开页面或切换模式时播放一次；演示使用固定示例，实际效果请查看歌词窗口。")));
+            .child(crate::i18n::text("打开页面或切换模式时播放一次；演示使用固定示例，实际效果请查看歌词窗口。"))));
     let section = std::rc::Rc::new(std::cell::Cell::new(None));
     let measure = section.clone();
     let preview = if display_narrow { preview.into_any_element() } else {
@@ -1277,7 +1261,7 @@ pub(crate) fn appearance_page(
                 .child(color_swatch(&swatch_value, 22.0))
                 .child(
                     div()
-                        .text_size(px(10.5))
+                        .text_size(px(11.0))
                         .text_color(rgb(c.text_sub))
                         .child(crate::i18n::text(format!(
                             "{} {}",
@@ -1295,7 +1279,7 @@ pub(crate) fn appearance_page(
     text_card = text_card.child(switch_row(
         "文字阴影",
         "在复杂背景上增强歌词轮廓",
-        local.text_shadow,
+        if local.text_shadow { SwitchState::On } else { SwitchState::Off },
         cx,
         Arc::new(|| local_write(|l| l.text_shadow = !l.text_shadow)),
     ));
@@ -1365,7 +1349,7 @@ pub(crate) fn typography_page(
             .child(switch_row(
                 "文字阴影",
                 "在复杂背景上增强歌词轮廓",
-                local.text_shadow,
+                if local.text_shadow { SwitchState::On } else { SwitchState::Off },
                 cx,
                 Arc::new(|| local_write(|l| l.text_shadow = !l.text_shadow)),
             )),
@@ -1419,7 +1403,7 @@ pub(crate) fn typography_page(
                         ))
                         .child(
                             div()
-                                .text_size(px(10.5))
+                                .text_size(px(11.0))
                                 .text_color(if preview.is_some() {
                                     rgb(c.text_sub)
                                 } else {
@@ -1439,6 +1423,16 @@ pub(crate) fn typography_page(
     for preset in &cfg.color_palette {
         let value = preset.clone();
         let selected = value.eq_ignore_ascii_case(&cfg.foreground_color);
+        let swatch_id = format!("appearance-color-{value}");
+        let apply_color: Arc<dyn Fn(&mut SettingsWindow, &mut gpui_kit::Window, &mut Context<SettingsWindow>) + Send + Sync> = Arc::new(move |_, _, cx| {
+            crate::config::with(false, |cfg| {
+                cfg.foreground_color_mode = "Custom".into();
+                cfg.foreground_color = value.clone();
+            });
+            cx.notify();
+        });
+        let click_apply = apply_color.clone();
+        let key_apply = apply_color;
         palette_row = palette_row.child(
             div()
                 .w(px(26.0))
@@ -1450,18 +1444,17 @@ pub(crate) fn typography_page(
                 } else {
                     rgba(c.card_border << 8 | 0xFF)
                 })
-                .bg(settings::parse_hex_rgb(&value))
+                .bg(settings::parse_hex_rgb(preset))
                 .cursor_pointer()
                 .hover(|s| s.border_color(rgb(c.text_main)))
-                .id(gpui_kit::SharedString::new(format!("appearance-color-{value}"))).tab_index(0).focus_visible(|s| s.border_1().border_color(crate::settings::focus_color())).on_click(
-                    cx.listener(move |_, _, _, cx| {
-                        crate::config::with(false, |cfg| {
-                            cfg.foreground_color_mode = "Custom".into();
-                            cfg.foreground_color = value.clone();
-                        });
-                        cx.notify();
-                    }),
-                ),
+                .id(gpui_kit::SharedString::new(swatch_id)).tab_index(0).focus_visible(|s| s.border_1().border_color(crate::settings::focus_color()))
+                .on_click(cx.listener(move |this, _, window, cx| click_apply(this, window, cx)))
+                .on_key_down(cx.listener(move |this, ev: &gpui_kit::KeyDownEvent, window, cx| {
+                    if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                        window.prevent_default();
+                        key_apply(this, window, cx);
+                    }
+                })),
         );
     }
     col = col.child(
@@ -1476,7 +1469,7 @@ pub(crate) fn typography_page(
             .child(palette_row)
             .child(
                 div()
-                    .text_size(px(10.5))
+                    .text_size(px(11.0))
                     .text_color(rgb(c.text_sub))
                     .child(crate::i18n::text(format!("当前前景色：{}", cfg.foreground_color))),
             ),
@@ -1510,6 +1503,13 @@ pub(crate) fn theme_page(cx: &mut Context<SettingsWindow>) -> gpui_kit::AnyEleme
     ] {
         let selected = theme == value;
         let v = value.to_string();
+        let theme_id = format!("appearance-theme-{v}");
+        let apply_theme: Arc<dyn Fn(&mut SettingsWindow, &mut gpui_kit::Window, &mut Context<SettingsWindow>) + Send + Sync> = Arc::new(move |_, _, cx| {
+            crate::config::with(false, |cfg| cfg.tool_window_theme = v.clone());
+            cx.notify();
+        });
+        let click_apply = apply_theme.clone();
+        let key_apply = apply_theme;
         theme_row = theme_row.child(
             card_base()
                 .flex()
@@ -1519,12 +1519,14 @@ pub(crate) fn theme_page(cx: &mut Context<SettingsWindow>) -> gpui_kit::AnyEleme
                 .w(px(150.0))
                 .cursor_pointer()
                 .when(selected, |s| s.border_color(rgba(c.text_main << 8 | 0xFF)))
-                .id(gpui_kit::SharedString::new(format!("appearance-theme-{v}"))).tab_index(0).focus_visible(|s| s.border_1().border_color(crate::settings::focus_color())).on_click(
-                    cx.listener(move |_, _, _, cx| {
-                        crate::config::with(false, |cfg| cfg.tool_window_theme = v.clone());
-                        cx.notify();
-                    }),
-                )
+                .id(gpui_kit::SharedString::new(theme_id)).tab_index(0).focus_visible(|s| s.border_1().border_color(crate::settings::focus_color()))
+                .on_click(cx.listener(move |this, _, window, cx| click_apply(this, window, cx)))
+                .on_key_down(cx.listener(move |this, ev: &gpui_kit::KeyDownEvent, window, cx| {
+                    if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                        window.prevent_default();
+                        key_apply(this, window, cx);
+                    }
+                }))
                 .child(
                     div()
                         .w(px(44.0))
@@ -1548,7 +1550,7 @@ pub(crate) fn theme_page(cx: &mut Context<SettingsWindow>) -> gpui_kit::AnyEleme
                 )
                 .child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(12.0))
                         .text_color(if selected {
                             rgb(c.text_main)
                         } else {
@@ -1615,7 +1617,7 @@ pub(crate) fn theme_page(cx: &mut Context<SettingsWindow>) -> gpui_kit::AnyEleme
                     .child(div().text_size(px(12.0)).child(name.to_string()))
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(px(11.0))
                             .text_color(rgb(c.text_sub))
                             .child(crate::i18n::text(if selected {
                                 "当前色板".to_string()
@@ -1703,10 +1705,10 @@ pub(crate) fn display_page(cx: &mut Context<SettingsWindow>) -> gpui_kit::AnyEle
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .child(div().text_size(px(12.5)).child(crate::i18n::text("已连接显示器")))
+                    .child(div().text_size(px(13.0)).child(crate::i18n::text("已连接显示器")))
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(px(11.0))
                             .text_color(rgb(c.text_sub))
                             .child(crate::i18n::text(if all_mode {
                                 format!(
@@ -1735,6 +1737,25 @@ pub(crate) fn display_page(cx: &mut Context<SettingsWindow>) -> gpui_kit::AnyEle
         let value = id.clone();
         let displays_for_selection = displays.clone();
         let primary = index == 0;
+        let monitor_id = format!("appearance-monitor-{value}");
+        let toggle_display: Arc<dyn Fn(&mut SettingsWindow, &mut gpui_kit::Window, &mut Context<SettingsWindow>) + Send + Sync> = Arc::new(move |_, _, cx| {
+            crate::config::with(true, |cfg| {
+                if !cfg.selected_displays_only() {
+                    cfg.selected_displays_only = Some(true);
+                    cfg.selected_display_ids = displays_for_selection.clone();
+                }
+                if let Some(pos) =
+                    cfg.selected_display_ids.iter().position(|s| s.eq_ignore_ascii_case(&value))
+                {
+                    cfg.selected_display_ids.remove(pos);
+                } else {
+                    cfg.selected_display_ids.push(value.clone());
+                }
+            });
+            cx.notify();
+        });
+        let click_toggle = toggle_display.clone();
+        let key_toggle = toggle_display;
         col = col.child(
             card_base()
                 .flex()
@@ -1744,24 +1765,14 @@ pub(crate) fn display_page(cx: &mut Context<SettingsWindow>) -> gpui_kit::AnyEle
                 .gap_3()
                 .cursor_pointer()
                 .when(checked, |card| card.border_color(rgba(c.text_main << 8 | 0xFF)))
-                .id(gpui_kit::SharedString::new(format!("appearance-monitor-{value}"))).tab_index(0).focus_visible(|s| s.border_1().border_color(crate::settings::focus_color())).on_click(
-                    cx.listener(move |_, _, _, cx| {
-                        crate::config::with(true, |cfg| {
-                            if !cfg.selected_displays_only() {
-                                cfg.selected_displays_only = Some(true);
-                                cfg.selected_display_ids = displays_for_selection.clone();
-                            }
-                            if let Some(pos) =
-                                cfg.selected_display_ids.iter().position(|s| s.eq_ignore_ascii_case(&value))
-                            {
-                                cfg.selected_display_ids.remove(pos);
-                            } else {
-                                cfg.selected_display_ids.push(value.clone());
-                            }
-                        });
-                        cx.notify();
-                    }),
-                )
+                .id(gpui_kit::SharedString::new(monitor_id)).tab_index(0).focus_visible(|s| s.border_1().border_color(crate::settings::focus_color()))
+                .on_click(cx.listener(move |this, _, window, cx| click_toggle(this, window, cx)))
+                .on_key_down(cx.listener(move |this, ev: &gpui_kit::KeyDownEvent, window, cx| {
+                    if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                        window.prevent_default();
+                        key_toggle(this, window, cx);
+                    }
+                }))
                 .child(
                     div()
                         .flex()
@@ -1774,7 +1785,7 @@ pub(crate) fn display_page(cx: &mut Context<SettingsWindow>) -> gpui_kit::AnyEle
                         )
                         .child(
                             div()
-                                .text_size(px(10.5))
+                                .text_size(px(11.0))
                                 .text_color(rgb(c.text_sub))
                                 .child(crate::i18n::text(if primary {
                                     "主显示器 · 系统默认"

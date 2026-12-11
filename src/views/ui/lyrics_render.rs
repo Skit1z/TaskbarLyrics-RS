@@ -2,7 +2,15 @@
 use super::*;
 
 /// 原版频谱场景的门控：`Always` 模式忽略检索状态；纯音乐/无歌词模式只在非检索时显示。
-fn next_scene_spectrum(custom_policy: bool, mode: u8, spectrum_on: bool, searching: bool) -> bool {
+#[derive(Clone, Copy, Debug, Default)]
+struct SceneSpectrumInputs {
+    custom_policy: bool,
+    spectrum_on: bool,
+    searching: bool,
+}
+
+fn next_scene_spectrum(inputs: SceneSpectrumInputs, mode: u8) -> bool {
+    let SceneSpectrumInputs { custom_policy, spectrum_on, searching } = inputs;
     if custom_policy {
         return spectrum_on && !searching;
     }
@@ -45,15 +53,15 @@ impl Render for LyricOverlay {
             "Background" => self.material_light(),
             _ => self.light_ui,
         };
-        let mut pal = palette(light_background);
+        let mut pal = palette(if light_background { crate::config::SystemTheme::Light } else { crate::config::SystemTheme::Dark });
         if color_mode.eq_ignore_ascii_case("Custom") {
             if let Some(rgb) = parse_hex_color(&custom_color) {
                 pal.sung = rgb;
-                let background: u32 = if light_background { 0xFFFFFF } else { 0 };
+                // dim 派生参照由纯黑/纯白改为实际背景常量（深 #1C1C1C、浅 #F5F5F5），3:1 公式不变。
+                let background: u32 = if light_background { 0xF5F5F5 } else { 0x1C1C1C };
                 let channel = |shift: u32| (((rgb >> shift) & 255) * 3_u32 + ((background >> shift) & 255)) / 4_u32;
                 let dim = (channel(16) << 16) | (channel(8) << 8) | channel(0);
                 pal.unsung = dim;
-                pal.dim = dim;
             }
         }
         let track = self.track.clone();
@@ -76,16 +84,22 @@ impl Render for LyricOverlay {
                 c.appearance.cover_position == "Right",
             )
         });
-        let cover_px = px(cover_base * scale);
         let content_height = f32::from(window.viewport_size().height);
+        // 任务栏模式封面尺寸钳制为不超过窗口可用高度；浮窗维持配置尺寸。
+        let cover_display = if floating {
+            cover_base * scale
+        } else {
+            (cover_base * scale).min(content_height.max(1.0))
+        };
+        let cover_px = px(cover_display);
         let lyric_height = content_height.max(1.0);
         let gap_px = gap_base * scale;
-        let radius_px = radius_base.min(cover_base / 2.0) * scale;
+        let radius_px = (radius_base.min(cover_base / 2.0) * scale).min(cover_display / 2.0);
         let now = Instant::now();
         let cover_progress = self.cover_changed.map(|start| {
             (now.duration_since(start).as_secs_f32() / 0.44).min(1.0)
         }).unwrap_or(if self.previous_cover.is_some() { 0.0 } else { 1.0 });
-        let cover_progress = if cx.reduce_motion() { 1.0 } else { cover_progress };
+        let cover_progress = if crate::motion::reduces_motion(cx) { 1.0 } else { cover_progress };
         if cover_progress >= 1.0 {
             if let Some(old) = self.previous_cover.take() { self.retired_covers.push(old); }
             self.cover_changed = None;
@@ -93,9 +107,9 @@ impl Render for LyricOverlay {
         self.release_retired_covers(window);
         let highlighted = self.cover_hovered || self.panel_open || (locked && crate::floating_lock::hovered_for(self.lyrics_title()));
         self.cover_mask.target(if highlighted { 1.0 } else { 0.0 },
-            if highlighted { 200 } else { 180 }, Easing::Linear, now, cx.reduce_motion());
+            if highlighted { 200 } else { 180 }, Easing::Linear, now, if crate::motion::reduces_motion(cx) { TargetTiming::Immediate } else { TargetTiming::Animated });
         self.cover_icon.target(if self.cover_pressed { 0.9 } else if highlighted { 1.0 } else { 0.92 },
-            150, Easing::EaseOut, now, cx.reduce_motion());
+            150, Easing::EaseOut, now, if crate::motion::reduces_motion(cx) { TargetTiming::Immediate } else { TargetTiming::Animated });
         let mask_opacity = self.cover_mask.value(now);
         let icon_scale = self.cover_icon.value(now);
 
@@ -106,7 +120,7 @@ impl Render for LyricOverlay {
             .flex_none()
             .w(cover_px)
             .h(cover_px)
-            .mt(px(overlay::cover_vertical_offset(lyric_height, cover_base * scale)))
+            .mt(px(overlay::cover_vertical_offset(lyric_height, cover_display, if single_line { -1.0 } else { 1.5 } * scale)))
             .ml(px(if cover_right { gap_px } else { 0.0 }))
             .mr(px(if cover_right { 0.0 } else { gap_px }))
             .rounded(px(radius_px))
@@ -173,7 +187,7 @@ impl Render for LyricOverlay {
                         .path("note.svg")
                         .size(px(20.0 * scale))
                         .opacity(cover_progress)
-                        .text_color(rgba(pal.dim << 8 | ALPHA_DIM)),
+                        .text_color(rgba(pal.unsung << 8 | ALPHA_DIM)),
                 );
             }
         }
@@ -187,7 +201,7 @@ impl Render for LyricOverlay {
                 .bg(rgba(0x000000A8)).opacity(mask_opacity)
                 .flex().items_center().justify_center()
                 .child(gpui::svg().path(if floating { if locked { "lock.svg" } else { "unlock.svg" } } else { "cover-panel.svg" })
-                    .size(px(19.0_f32.min(cover_base * 0.58) * scale * icon_scale))
+                    .size(px((19.0 * scale).min(cover_display * 0.58) * icon_scale))
                     .text_color(rgb(0xFFFFFF))),
         );
 
@@ -243,7 +257,7 @@ impl Render for LyricOverlay {
             }
         }
         let policy = config::peek(|c| c.lyric_policy);
-        let fallback = policy.and_then(|p| p.resolve(self.fetching || hold_searching, self.pure_music, lyrics.is_some())).unwrap_or(255);
+        let fallback = policy.and_then(|p| p.resolve(config::LyricResolveInputs { searching: self.fetching || hold_searching, instrumental: self.pure_music, has_lyrics: lyrics.is_some() })).unwrap_or(255);
         if fallback != 255 {
             frame = Frame::placeholder(match fallback {
                 0 => if self.fetching || hold_searching { "正在检索歌词…" } else if self.pure_music { "纯音乐" } else { "暂未找到歌词" }.into(),
@@ -268,7 +282,7 @@ impl Render for LyricOverlay {
             }
             _ => false,
         }};
-        let next_scene = if next_scene_spectrum(policy.is_some(), mode, spectrum_on, self.fetching || hold_searching) {
+        let next_scene = if next_scene_spectrum(SceneSpectrumInputs { custom_policy: policy.is_some(), spectrum_on, searching: self.fetching || hold_searching }, mode) {
             2
         } else if self.fetching || hold_searching {
             1
@@ -279,11 +293,11 @@ impl Render for LyricOverlay {
         };
         if next_scene != self.scene_kind {
             self.scene_kind = next_scene;
-            if cx.reduce_motion() {
+            if crate::motion::reduces_motion(cx) {
                 self.scene_fade = Motion::new(1.0);
             } else {
                 self.scene_fade = Motion::new(0.0);
-                self.scene_fade.target(1.0, 180, Easing::EaseOut, now, false);
+                self.scene_fade.target(1.0, 180, Easing::EaseOut, now, TargetTiming::Animated);
             }
         }
         let scene_opacity = self.scene_fade.value(now);
@@ -311,7 +325,7 @@ impl Render for LyricOverlay {
             else if !moving && !scanning && playing && !floating_controls {
                 // Timed LRC needs a frame at the next line, metadata needs none.
                 next_line_ms.map(|ms| Duration::from_millis(ms.clamp(1, 1000)))
-            } else { crate::performance::lyric_frame_interval(moving, scanning, playing) };
+            } else { crate::performance::lyric_frame_interval(crate::performance::LyricFrameInputs { transition: moving, scanning, playing }) };
         // A static lyric may have no next frame to notice newly arriving audio.
         // While silent, check at 4 Hz instead of indefinitely running at 30 Hz.
         let cadence = if spectrum_on && playing && !spectrum_active {
@@ -333,27 +347,32 @@ impl Render for LyricOverlay {
                 let (min_h, range, opacity) = crate::spectrum::bar_style();
                 let alpha = (opacity.clamp(0.0, 1.0) * 255.0).round() as u32;
                 let dim_alpha = ((if light_background { 0x2B2B2Bu32 } else { 0xFFFFFFu32 }) << 8) | alpha;
-                let mut strip = gpui::div()
+                // 平滑在 media 层（前端 rise/fall）已做；reduced 时渲染层把条高量化到 4px 步长。
+                let reduced = crate::motion::reduces_motion(cx);
+                let strip = gpui::div()
                     .absolute()
                     .left_0()
                     .bottom_0()
                     .w_full()
                     .h(px(48.0 * scale))
-                    .flex()
-                    .flex_row()
-                    .items_end()
-                    .gap(px(1.0));
-                for v in bars {
-                    let bar_h = px((min_h + v * range) * scale);
-                    strip = strip.child(
-                        gpui::div()
-                            .flex_1()
-                            .min_w_0()
-                            .h(bar_h)
-                            .rounded_t(px(1.0))
-                            .bg(rgba(dim_alpha)),
-                    );
-                }
+                    .child(gpui::canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _| {
+                            let n = bars.len();
+                            if n == 0 { return; }
+                            let total = f32::from(bounds.size.width);
+                            let gap = 1.0_f32;
+                            let bw = ((total - gap * (n as f32 - 1.0).max(0.0)) / n as f32).max(0.0);
+                            let bottom = f32::from(bounds.origin.y + bounds.size.height);
+                            for (i, v) in bars.iter().enumerate() {
+                                let raw_h = (min_h + v * range) * scale;
+                                let bh = if reduced { (raw_h / 4.0).floor() * 4.0 } else { raw_h };
+                                let x = f32::from(bounds.origin.x) + i as f32 * (bw + gap);
+                                let bar = Bounds::new(point(px(x), px(bottom - bh)), size(px(bw), px(bh)));
+                                window.paint_quad(gpui::fill(bar, rgba(dim_alpha)));
+                            }
+                        },
+                    ).w_full().h_full());
                 lyrics_col = lyrics_col.child(strip);
             }
         }
@@ -361,7 +380,7 @@ impl Render for LyricOverlay {
         // 原版 spectrum-mode 会整体隐藏歌词层，只保留频谱条；纯音乐模式不再叠加“纯音乐”文字。
         if next_scene != 2 {
             lyrics_col = lyrics_col.child(self.presentation.element(Colors {
-                base: pal.unsung, sung: pal.sung, secondary: pal.dim,
+                base: pal.unsung, sung: pal.sung, secondary: pal.unsung,
             }.with_font_weight(weight), scale, now));
         }
 
@@ -373,7 +392,8 @@ impl Render for LyricOverlay {
                 }))
                 .on_click(cx.listener(|this, _, _, cx| {
                     if config::peek(|c| c.control_panel_trigger_method != "Hover") { this.toggle_panel(cx); }
-                }));
+                }))
+                .cursor_pointer();
         }
         let mut root = gpui::div()
             .when(!floating, |root| root.on_mouse_up(MouseButton::Right, |_, _, _| overlay::show_taskbar_context_menu()))
@@ -381,7 +401,7 @@ impl Render for LyricOverlay {
                 crate::context_menu::open_at_cursor(
                     cx,
                     window.scale_factor(),
-                    crate::settings::tool_window_is_light(),
+                    if crate::settings::tool_window_is_light() { crate::config::SystemTheme::Light } else { crate::config::SystemTheme::Dark },
                 );
             })))
             .flex()
@@ -396,15 +416,17 @@ impl Render for LyricOverlay {
         let (bg_on, bg_opacity, border_on) = config::peek(|c| {
             (c.show_background, c.background_opacity.clamp(0.0, 1.0), c.show_border)
         });
+        // 背景/边框极性与文字同源：Background 模式跟随采样 material_light()，消除同帧不一致。
+        let sampled_light = self.material_light();
         if bg_on {
             // 明暗主题自适应底色（浅色任务栏配浅底、深色配深底），透明度按配置
-            let base = if self.light_ui { 0xF5F5F5u32 } else { 0x1C1C1C };
+            let base = if sampled_light { 0xF5F5F5u32 } else { 0x1C1C1C };
             root = root.bg(rgba(
                 (base << 8) | (bg_opacity * 255.0).round() as u32,
             ));
         }
         if border_on {
-            let border = if self.light_ui { 0x00000026 } else { 0xFFFFFF33 };
+            let border = if sampled_light { 0x00000026 } else { 0xFFFFFF33 };
             root = root
                 .rounded(px(6.0))
                 .border_1()
@@ -426,23 +448,24 @@ impl Render for LyricOverlay {
 
 #[cfg(test)]
 mod tests {
-    use super::next_scene_spectrum;
+    use super::{SceneSpectrumInputs, next_scene_spectrum};
 
     #[test]
     fn spectrum_scene_matches_original_gating() {
+        let inputs = |custom_policy, spectrum_on, searching| SceneSpectrumInputs { custom_policy, spectrum_on, searching };
         // 关闭：永远不进入频谱场景。
-        assert!(!next_scene_spectrum(false, 0, false, false));
+        assert!(!next_scene_spectrum(inputs(false, false, false), 0));
         // 仅纯音乐：纯音乐且不在检索时。
-        assert!(next_scene_spectrum(false, 1, true, false));
-        assert!(!next_scene_spectrum(false, 1, true, true));
+        assert!(next_scene_spectrum(inputs(false, true, false), 1));
+        assert!(!next_scene_spectrum(inputs(false, true, true), 1));
         // 纯音乐或没有找到歌词：非检索时。
-        assert!(next_scene_spectrum(false, 2, true, false));
-        assert!(!next_scene_spectrum(false, 2, true, true));
+        assert!(next_scene_spectrum(inputs(false, true, false), 2));
+        assert!(!next_scene_spectrum(inputs(false, true, true), 2));
         // 始终：即使有歌词或正在检索也显示频谱。
-        assert!(next_scene_spectrum(false, 3, true, false));
-        assert!(next_scene_spectrum(false, 3, true, true));
+        assert!(next_scene_spectrum(inputs(false, true, false), 3));
+        assert!(next_scene_spectrum(inputs(false, true, true), 3));
         // 新版歌词回退规则仍让检索态优先。
-        assert!(!next_scene_spectrum(true, 3, true, true));
+        assert!(!next_scene_spectrum(inputs(true, true, true), 3));
     }
 }
 
